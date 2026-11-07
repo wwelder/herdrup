@@ -424,6 +424,11 @@ struct ChatMockTransport: HerdrTransport {
     static let paneID = "w9:p1"
     private let base = MockTransport()
 
+    /// `HERDR_MOCK_CHAT_OLDER_DELAY=<seconds>`: older pages (`before`) answer that much later,
+    /// so a test can act while one is still on the way.
+    private static let olderDelay = ProcessInfo.processInfo.environment["HERDR_MOCK_CHAT_OLDER_DELAY"]
+        .flatMap(Double.init) ?? 0
+
     func roundTrip(_ requestLine: String) async throws -> String {
         if let response = await ChatUXSmoke.reply(requestLine) { return response }
         let request = ChatMockConversation.requestObject(requestLine)
@@ -438,6 +443,9 @@ struct ChatMockTransport: HerdrTransport {
             let target = params["target"] as? String
             guard target == Self.paneID || target == "herdr-app" else {
                 return ChatMockConversation.error(id: id, code: "transcript_unsupported", message: "not an omp agent")
+            }
+            if Self.olderDelay > 0, params["before"] is String {
+                try? await Task.sleep(for: .seconds(Self.olderDelay))
             }
             return ChatMockConversation.owner.transcript(id: id, params: params)
         case "agent.answer":
