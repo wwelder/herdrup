@@ -998,6 +998,11 @@ public actor HerdrClient {
                 await onProgress?(offset, max(total, offset))
             }
         }
+        // Frames ride ahead of their acks (`GramUploadChannel.maxFramesInFlight`), so
+        // the last few are not known to be staged — or rejected — until every ack is in.
+        if streaming, let channel {
+            try await channel.finish()
+        }
         // One terminal report at the bytes ACTUALLY read, so a determinate bar always
         // lands on 100%. `(offset, offset)`, not `max(total, offset)`: a file that
         // SHRANK after the stat would otherwise leave the bar at `offset/total` — 50%
@@ -1826,8 +1831,8 @@ public actor HerdrClient {
     /// advertises `ServerCapabilities.eventsV2`: an older daemon rejects the entries
     /// without `pane_id`, which surfaces here as a thrown `APIError`.
     ///
-    /// The stream holds its own transport stream (a dedicated SSH connection on
-    /// `CitadelTransport`). Ending iteration or cancelling the consuming task closes
+    /// The stream holds its own transport stream (a channel on `CitadelTransport`'s
+    /// shared SSH connection). Ending iteration or cancelling the consuming task closes
     /// it. It finishes normally when the daemon closes the connection, and throws
     /// `AgentStatusStreamError.silent` when no line (event or heartbeat, which the
     /// daemon writes every 15 s) arrives within `silenceTimeout`, so a half-open
