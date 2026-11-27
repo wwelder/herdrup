@@ -495,6 +495,9 @@ struct ChatView: View {
     let live: Bool
     /// The agent's status as the page knows it: a change prompts a refresh.
     let agentStatus: String?
+    /// The pane's agent harness (`"omp"`, `"agy"`, etc.), used as a fallback prefix for the
+    /// model footer when an older herdr does not yet include `model.harness`.
+    var agentKind: String? = nil
     /// The page's ground, for the top fade.
     let ground: Color
     let onOpenTerminal: () -> Void
@@ -800,7 +803,7 @@ struct ChatView: View {
         if !model.currentPlan.isEmpty { planCard(model.currentPlan) }
         if !model.subagents.isEmpty { subagentsCard(model.subagents) }
         if live, model.failure == nil,
-           agentStatus == "working" || (agentStatus == nil && model.working != nil) {
+           agentStatus == "working" || model.working != nil {
             ChatWorkingDots(intent: model.working?.intent)
         }
         if waitsInTerminal {
@@ -826,11 +829,11 @@ struct ChatView: View {
         }
         recapDivider
         if let sessionModel = model.sessionModel {
-            Text(sessionModel.label)
+            Text(sessionModel.label(harness: agentKind))
                 .font(Typography.machine(11.5 * textScale))
                 .foregroundStyle(Palette.textFaint)
                 .padding(.leading, 4).padding(.vertical, 4)
-                .accessibilityLabel(sessionModel.accessibilityLabel)
+                .accessibilityLabel(sessionModel.accessibilityLabel(harness: agentKind))
                 .accessibilityIdentifier("chat-model")
         }
         if let failure = model.failure {
@@ -892,15 +895,18 @@ struct ChatView: View {
         var keys = Set<String>()
         if !expanded.isEmpty, case .item(.work(let work)) = row {
             for key in ["t:" + work.id, "s:" + work.id] where expanded.contains(key) { keys.insert(key) }
-            if keys.contains("s:" + work.id) {
-                for step in work.steps where expanded.contains("d:" + step.id) { keys.insert("d:" + step.id) }
+            let summaryOpen = keys.contains("s:" + work.id)
+            for step in work.steps where expanded.contains("d:" + step.id) {
+                if summaryOpen || ChatRowView.showsCollapsedRunningStep(step, in: work, paneLive: live) {
+                    keys.insert("d:" + step.id)
+                }
             }
         }
         var recorded = false
         if case .prompt(let prompt) = row { recorded = model.store.outbox.recordedPromptIDs.contains(prompt.id) }
         let askID = row.askID
         return ChatRowView(
-            row: row, viewer: viewer, client: client, expanded: keys, recorded: recorded,
+            row: row, viewer: viewer, client: client, live: live, expanded: keys, recorded: recorded,
             answering: askID != nil && model.answeringAskID == askID,
             problem: askID != nil && model.answerProblem?.askID == askID ? model.answerProblem : nil,
             hits: hits, query: hits.isEmpty ? "" : searchKey.query,
@@ -1469,6 +1475,7 @@ extension ChatView: Equatable {
                 && lhs.isActive == rhs.isActive
                 && lhs.live == rhs.live
                 && lhs.agentStatus == rhs.agentStatus
+                && lhs.agentKind == rhs.agentKind
                 && lhs.ground == rhs.ground
                 && lhs.findRequest == rhs.findRequest
         }
@@ -1494,6 +1501,8 @@ private struct ChatRowView: View, Equatable {
     let row: ChatRow
     let viewer: ChatViewer
     let client: HerdrClient
+    /// The pane is live (not a paused share), so active work steps may animate.
+    let live: Bool
     /// This row's open thought, step list and step details (`t:`, `s:`, `d:` keys).
     let expanded: Set<String>
     /// The prompt is one this device sent ("In transcript").
@@ -1517,6 +1526,7 @@ private struct ChatRowView: View, Equatable {
         lhs.row == rhs.row
             && lhs.viewer == rhs.viewer
             && lhs.client === rhs.client
+            && lhs.live == rhs.live
             && lhs.expanded == rhs.expanded
             && lhs.recorded == rhs.recorded
             && lhs.answering == rhs.answering
@@ -1762,10 +1772,30 @@ private struct ChatRowView: View, Equatable {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("chat-steps")
                 if expanded.contains(stepsKey) {
-                    stepList(work)
+                    stepList(work.steps, workLive: live && work.live, compact: false)
+                } else {
+                    let runningSteps = work.steps.filter { Self.showsCollapsedRunningStep($0, in: work, paneLive: live) }
+                    if !runningSteps.isEmpty {
+                        stepList(runningSteps, workLive: true, compact: true)
+                    }
                 }
             }
         }
+    }
+
+    /// Single source of truth for whether a step renders inline beneath a collapsed work summary
+    /// (and therefore needs its detail toggle key forwarded by `ChatView.chatRow`).
+    static func showsCollapsedRunningStep(_ step: TranscriptStepRow, in work: TranscriptWork, paneLive: Bool) -> Bool {
+        paneLive && work.live && step.status == .running
+    }
+
+    private static func runningCommandPreview(_ detail: String?) -> String? {
+        guard let detail else { return nil }
+        for line in detail.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 
     private func stepsSummary(_ work: TranscriptWork) -> some View {
@@ -1780,50 +1810,67 @@ private struct ChatRowView: View, Equatable {
         }
     }
 
-    private func stepList(_ work: TranscriptWork) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(work.steps) { step in
-                let running = step.status == .running && work.live
-                let detailKey = "d:" + step.id
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Circle()
-                            .fill(step.status == .error ? Palette.died : running ? Palette.working : Palette.hairline)
-                            .frame(width: 5, height: 5)
-                            .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
-                        // The tool omp ran, in the theme's accent, as omp's terminal titles it.
-                        if !step.tool.isEmpty {
-                            // ponytail: a character cap keeps a long tool name from widening the row.
-                            Text(step.tool.count > 20 ? step.tool.prefix(19) + "…" : step.tool)
-                                .font(Typography.machine(11.5 * textScale, .semibold))
-                                .foregroundStyle(Color(hex: ChatPalette.current.toolTitle))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .frame(minWidth: 46 * textScale, alignment: .leading)
-                        }
-                        Text(step.intent).font(Typography.app(13.5 * textScale))
-                            .foregroundStyle(running ? Palette.textDim : Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if expanded.contains(detailKey), let detail = step.detail, !detail.isEmpty {
-                        Text(detail).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .padding(.leading, 12)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { if step.detail != nil { toggle(detailKey) } }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(Self.stepLabel(step, running: running))
-                .accessibilityIdentifier(running ? "chat-step-running" : "chat-step")
+    private func stepList(_ steps: [TranscriptStepRow], workLive: Bool, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 5) {
+            ForEach(steps) { step in
+                stepRow(step, running: step.status == .running && workLive, compact: compact)
             }
         }
-        .padding(.vertical, 1).padding(.leading, 12)
+        .padding(.vertical, compact ? 2 : 1).padding(.leading, 12)
         .overlay(alignment: .leading) { Rectangle().fill(Palette.hairlineQuiet).frame(width: 2) }
         .padding(.leading, 5)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("chat-steplist")
+        .accessibilityIdentifier(compact ? "chat-steplist-running" : "chat-steplist")
+    }
+
+    private func stepRow(_ step: TranscriptStepRow, running: Bool, compact: Bool) -> some View {
+        let detailKey = "d:" + step.id
+        let detailOpen = expanded.contains(detailKey)
+        let preview = compact ? Self.runningCommandPreview(step.detail) : nil
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                if running {
+                    ChatWorkingWave(dotSize: 4, spacing: 3)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                } else {
+                    Circle()
+                        .fill(step.status == .error ? Palette.died : Palette.hairline)
+                        .frame(width: 5, height: 5)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
+                }
+                // The tool the agent ran, in the theme's accent, as the terminal titles it.
+                if !step.tool.isEmpty {
+                    // ponytail: a character cap keeps a long tool name from widening the row.
+                    Text(step.tool.count > 20 ? step.tool.prefix(19) + "…" : step.tool)
+                        .font(Typography.machine(11.5 * textScale, .semibold))
+                        .foregroundStyle(Color(hex: ChatPalette.current.toolTitle))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: compact ? 0 : 46 * textScale, alignment: .leading)
+                }
+                Text(step.intent).font(Typography.app(13.5 * textScale))
+                    .foregroundStyle(running ? Palette.textDim : Palette.textFaint)
+                    .lineLimit(compact ? 1 : nil)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: !compact)
+            }
+            if detailOpen, let detail = step.detail, !detail.isEmpty {
+                Text(detail).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(.leading, running ? 22 : 12)
+            } else if let preview, preview != step.intent {
+                Text(preview).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 22)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if step.detail != nil { toggle(detailKey) } }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.stepLabel(step, running: running))
+        .accessibilityIdentifier(compact ? "chat-step-running-preview" : running ? "chat-step-running" : "chat-step")
     }
 
     /// A step for VoiceOver: its tool, then what it did.
