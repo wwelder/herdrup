@@ -387,7 +387,10 @@ struct FeedView: View {
             guard let card else { return }
             store.opening = nil
             // A push names the card `source/id`; the timeline names it by its machine too.
-            path = [store.entry(id: card)?.id ?? card]
+            // "" (a Live Activity tap that names no card) closes any open reader, so the
+            // unanswered cards on top of the timeline show rather than an old card.
+            path = card.isEmpty ? [] : [store.entry(id: card)?.id ?? card]
+            if card.isEmpty, store.filter == .starred { store.filter = .all }
             Task { await store.load() }
         }
         .modifier(FeedAnswerPrompts(shown: path.isEmpty))

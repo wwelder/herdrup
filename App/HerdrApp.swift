@@ -2333,8 +2333,8 @@ struct TerminalHomeView: View {
         // Drop any fronted terminal so the tab is visible (the pane stays MOUNTED,
         // so reopening it later is instant).
         frontID = nil
-        // "" is the Feed tab alone (a Live Activity tap without a card).
-        FeedStore.shared.opening = push.pendingFeed?.isEmpty == true ? nil : push.pendingFeed
+        // "" is the Feed timeline itself (a Live Activity tap without a card).
+        FeedStore.shared.opening = push.pendingFeed
         push.pendingFeed = nil
         select(.feed)
     }
