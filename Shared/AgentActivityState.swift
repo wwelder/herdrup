@@ -72,6 +72,9 @@ struct AgentActivityState: Codable, Hashable {
     /// Feed cards still waiting for the owner's answer (the Feed tab's badge). Nil until the
     /// app or a herdr that counts them has set it. The compact island shows only this.
     var pendingCards: Int?
+    /// The newest of those cards (`FeedEntry.id`), which a tap on the activity opens. Only
+    /// the app knows it; a herdr push leaves it out, and the tap then opens the Feed tab.
+    var feedCard: String?
 
     /// Hand-written because additive metadata and enum cases must not make an existing
     /// Live Activity undecodable. ActivityKit drops an undecodable activity, so it could
@@ -105,6 +108,7 @@ struct AgentActivityState: Codable, Hashable {
         updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
         apm = try c.decodeIfPresent(Double.self, forKey: .apm)
         pendingCards = try c.decodeIfPresent(Int.self, forKey: .pendingCards)
+        feedCard = try c.decodeIfPresent(String.self, forKey: .feedCard)
     }
 
     /// Restored because writing `init(from:)` suppresses the synthesized memberwise
@@ -113,7 +117,7 @@ struct AgentActivityState: Codable, Hashable {
          workingCount: Int, totalCount: Int, workingSince: Double?, blockedSince: Double? = nil,
          question: String? = nil, defaultAnswer: String? = nil, agentID: String? = nil,
          session: String? = nil, updatedAt: Double? = nil, apm: Double? = nil,
-         pendingCards: Int? = nil) {
+         pendingCards: Int? = nil, feedCard: String? = nil) {
         self.headline = headline
         self.status = status
         self.needsYouCount = needsYouCount
@@ -129,6 +133,7 @@ struct AgentActivityState: Codable, Hashable {
         self.updatedAt = updatedAt
         self.apm = apm
         self.pendingCards = pendingCards
+        self.feedCard = feedCard
     }
 
     /// Whether the status mark should render HOLLOW: every waiting agent rests on a state
@@ -190,6 +195,22 @@ struct AgentActivityState: Codable, Hashable {
 
 enum AgentActivityDeepLink {
     private static let fallback = URL(string: "herdrup://agents")!
+
+    /// `herdrup://feed/<card>`, or the Feed tab itself when `card` is nil.
+    static func feedURL(card: String?) -> URL {
+        var components = URLComponents()
+        components.scheme = "herdrup"
+        components.host = "feed"
+        if let card, !card.isEmpty { components.path = "/" + card }
+        return components.url ?? URL(string: "herdrup://feed")!
+    }
+
+    /// Nil when `url` is not a feed link; "" for the Feed tab; otherwise the card's id.
+    static func feedCard(from url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == "herdrup", components.host == "feed" else { return nil }
+        return String(components.path.dropFirst())
+    }
 
     /// `session` names the herdr session the pane lives in (pane ids repeat across
     /// sessions); nil is whichever session the app is on.

@@ -37,7 +37,10 @@ final class FeedStore: ObservableObject {
 
     @Published private(set) var entries: [FeedEntry] = [] {
         // The Live Activity's island shows this count; the lock screen calls it Unhandled.
-        didSet { LiveActivityController.shared.setPendingCards(pendingCount) }
+        didSet {
+            LiveActivityController.shared.setPendingCards(
+                pendingCount, newest: entries.first { $0.isPending() }?.id)
+        }
     }
     @Published private(set) var sources: [Source] = []
     /// Cards the machine could not serve or that are not cards, as "source/id: why".

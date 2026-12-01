@@ -10,7 +10,7 @@ struct AgentLiveActivity: Widget {
                 hostLabel: context.attributes.hostLabel,
                 state: context.state
             )
-            .widgetURL(context.state.deepLinkURL)
+            .widgetURL(context.state.tapURL)
             // Match the card's bottom stop at the system-owned edges.
             .activityBackgroundTint(WidgetPalette.cardBottom)
             .activitySystemActionForegroundColor(WidgetPalette.text)
@@ -48,7 +48,7 @@ struct AgentLiveActivity: Widget {
             } minimal: {
                 CompactCards(state: context.state)
             }
-            .widgetURL(context.state.deepLinkURL)
+            .widgetURL(context.state.tapURL)
             .keylineTint(context.state.markColor)
         }
     }
@@ -427,6 +427,8 @@ private extension AgentActivityState {
 
 
     var deepLinkURL: URL { AgentActivityDeepLink.url(agentID: agentID, session: session) }
+    /// A tap on the activity: the waiting card it counts (the "Open" button keeps the agent).
+    var tapURL: URL { AgentActivityDeepLink.feedURL(card: feedCard) }
 }
 
 private extension Int {

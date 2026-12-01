@@ -29,7 +29,7 @@ final class LiveActivityController: ObservableObject {
     func start(hostLabel: String, state: AgentActivityAttributes.ContentState) { self.hostLabel = hostLabel }
     func recoverIfEnded(_ state: AgentActivityAttributes.ContentState) {}
     func update(_ state: AgentActivityAttributes.ContentState) {}
-    func setPendingCards(_ count: Int) {}
+    func setPendingCards(_ count: Int, newest: String?) {}
     func end() { hostLabel = nil }
     #else
 
@@ -135,6 +135,7 @@ final class LiveActivityController: ObservableObject {
         guard let pendingCards, pendingCards > 0 else { return }
         var state = state
         state.pendingCards = pendingCards
+        state.feedCard = newestCard
         let attributes = AgentActivityAttributes(hostLabel: hostLabel)
         do {
             // pushType: .token so ActivityKit issues a per-activity push token — the server uses
@@ -215,6 +216,7 @@ final class LiveActivityController: ObservableObject {
         if state.apm == nil { state.apm = activity.content.state.apm }
         // The roster knows nothing of the Feed: carry the count FeedStore last reported.
         if state.pendingCards == nil { state.pendingCards = pendingCards ?? activity.content.state.pendingCards }
+        if state.feedCard == nil { state.feedCard = newestCard }
         // Nothing left to answer: the activity goes. Only the app ends it (herdr's push
         // just carries the count, since a push could not start it again), and only on a
         // KNOWN zero; before FeedStore's first load it stays.
@@ -226,17 +228,21 @@ final class LiveActivityController: ObservableObject {
 
     /// The Feed tab's badge, as FeedStore last counted it (every saved machine).
     private var pendingCards: Int?
+    /// The newest of them, which a tap on the activity opens.
+    private var newestCard: String?
     /// The roster's last state, to mint an activity from when a card arrives.
     private var lastState: AgentActivityAttributes.ContentState?
 
     /// Called whenever FeedStore's cards change: starts the activity at the first card,
     /// updates it, and ends it at zero.
-    func setPendingCards(_ count: Int) {
-        guard count != pendingCards else { return }
+    func setPendingCards(_ count: Int, newest: String?) {
+        guard count != pendingCards || newest != newestCard else { return }
         pendingCards = count
+        newestCard = newest
         if let activity = liveActivity {
             var state = activity.content.state
             state.pendingCards = count
+            state.feedCard = newest
             update(state)
         } else if count > 0, let hostLabel, let lastState {
             start(hostLabel: hostLabel, state: lastState)

@@ -40,7 +40,12 @@ struct HerdrApp: App {
                         GuestInviteRouter.shared.open(url.absoluteString)
                         return
                     }
-                    // A Live Activity or home-screen widget tap; the widget names the session.
+                    // A Live Activity tap: the Feed card it counts, or the Feed tab.
+                    if let card = AgentActivityDeepLink.feedCard(from: url) {
+                        PushCenter.shared.pendingFeed = card
+                        return
+                    }
+                    // An agent button or home-screen widget tap; the widget names the session.
                     guard let paneID = AgentActivityDeepLink.agentID(from: url) else { return }
                     PushCenter.shared.tapped(paneID: paneID, session: AgentActivityDeepLink.session(from: url))
                 }
@@ -1912,14 +1917,12 @@ struct TerminalHomeView: View {
     @State private var activeCover: ActiveCover?
     /// The selected bottom tab (Agents / Feed / Settings). Terminal is NOT a tab — it
     /// fronts a keep-mounted pane OVER the tabs (see PaneKeepAliveContainer).
-    @State private var selectedTab: HomeTab = Self.takeLaunchTab()
+    @State private var selectedTab: HomeTab = Self.opensOnFeed ? .feed : .agents
     /// Set by `RootView` for the first home of a launch, which opens on Feed: the Feed
     /// shows its cached cards at once, while the agent list takes its time behind it.
+    /// Cleared on APPEAR, not when read: SwiftUI may build and discard this view's struct
+    /// before the one it mounts, and that throwaway must not use the flag up.
     static var opensOnFeed = false
-    private static func takeLaunchTab() -> HomeTab {
-        defer { opensOnFeed = false }
-        return opensOnFeed ? .feed : .agents
-    }
     /// On iPad (regular width) the app becomes a NavigationSplitView (sidebar + detail);
     /// on iPhone / narrow it stays the tab bar + terminal-over layout. Same views either way.
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -2330,7 +2333,8 @@ struct TerminalHomeView: View {
         // Drop any fronted terminal so the tab is visible (the pane stays MOUNTED,
         // so reopening it later is instant).
         frontID = nil
-        FeedStore.shared.opening = push.pendingFeed
+        // "" is the Feed tab alone (a Live Activity tap without a card).
+        FeedStore.shared.opening = push.pendingFeed?.isEmpty == true ? nil : push.pendingFeed
         push.pendingFeed = nil
         select(.feed)
     }
@@ -3157,6 +3161,8 @@ struct TerminalHomeView: View {
         }
         // DEBUG mock knob: a home redraw at every touch-down (DebugTouchRedraw).
         .onAppear { DebugTouchRedraw.installIfEnabled() }
+        // The launch's Feed opening is spent once a home is actually on screen.
+        .onAppear { Self.opensOnFeed = false }
         .onReceive(NotificationCenter.default.publisher(for: DebugTouchRedraw.touchDown)) { _ in
             rosterNow = Self.rosterClockNow()
         }
