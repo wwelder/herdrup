@@ -5,8 +5,9 @@ import ActivityKit
 #endif
 import HerdrKit
 
-/// Owns the single agent-session Live Activity: starts it when a session connects,
-/// updates it as the agent list changes, ends it on disconnect. Every entry point is
+/// Owns the single agent-session Live Activity. It exists only while Feed cards wait
+/// for the owner during a session: starts at the first card, updates as the agent list
+/// and the count change, ends at zero cards or on disconnect. Every entry point is
 /// a no-op when the user has Live Activities turned off (Settings) or the platform
 /// can't run them, so callers never have to guard.
 ///
@@ -28,6 +29,7 @@ final class LiveActivityController: ObservableObject {
     func start(hostLabel: String, state: AgentActivityAttributes.ContentState) { self.hostLabel = hostLabel }
     func recoverIfEnded(_ state: AgentActivityAttributes.ContentState) {}
     func update(_ state: AgentActivityAttributes.ContentState) {}
+    func setPendingCards(_ count: Int) {}
     func end() { hostLabel = nil }
     #else
 
@@ -127,7 +129,12 @@ final class LiveActivityController: ObservableObject {
             }
         }
         self.hostLabel = hostLabel
+        lastState = state
         if liveActivity != nil { observePushToken(); update(state); return }
+        // The activity exists only while Feed cards wait for the owner.
+        guard let pendingCards, pendingCards > 0 else { return }
+        var state = state
+        state.pendingCards = pendingCards
         let attributes = AgentActivityAttributes(hostLabel: hostLabel)
         do {
             // pushType: .token so ActivityKit issues a per-activity push token — the server uses
@@ -202,23 +209,54 @@ final class LiveActivityController: ObservableObject {
             if let hostLabel { start(hostLabel: hostLabel, state: state) }
             return
         }
+        lastState = state
         // Only herdr's push measures APM, so the app's own roster updates keep its last one.
         var state = state
         if state.apm == nil { state.apm = activity.content.state.apm }
+        // The roster knows nothing of the Feed: carry the count FeedStore last reported.
+        if state.pendingCards == nil { state.pendingCards = pendingCards ?? activity.content.state.pendingCards }
+        // Nothing left to answer: the activity goes (herdr ends it the same way in the
+        // background). Only a KNOWN zero ends it; before FeedStore's first load it stays.
+        if state.pendingCards == 0 { endActivities(); return }
         // staleDate nil for the same reason as in `start`: nothing re-pushes on a cadence,
         // so an elapsed window would mean "the roster did not change", not "the host is gone".
         Task { await activity.update(ActivityContent(state: state, staleDate: nil)) }
+    }
+
+    /// The Feed tab's badge, as FeedStore last counted it (every saved machine).
+    private var pendingCards: Int?
+    /// The roster's last state, to mint an activity from when a card arrives.
+    private var lastState: AgentActivityAttributes.ContentState?
+
+    /// Called whenever FeedStore's cards change: starts the activity at the first card,
+    /// updates it, and ends it at zero.
+    func setPendingCards(_ count: Int) {
+        guard count != pendingCards else { return }
+        pendingCards = count
+        if let activity = liveActivity {
+            var state = activity.content.state
+            state.pendingCards = count
+            update(state)
+        } else if count > 0, let hostLabel, let lastState {
+            start(hostLabel: hostLabel, state: lastState)
+        }
     }
 
     /// End and clear the activity immediately (on disconnect / sign-out). Ends EVERY
     /// activity of this type, not just the tracked one, so an orphan left by a prior
     /// process (killed mid-session) can't survive as a stuck banner.
     func end() {
+        hostLabel = nil
+        lastState = nil
+        endActivities()
+    }
+
+    /// End every activity but stay in the session, so the next card starts a new one.
+    private func endActivities() {
         tokenTask?.cancel()
         tokenTask = nil
         pushToken = nil
         activity = nil
-        hostLabel = nil
         Task {
             for a in Activity<AgentActivityAttributes>.activities {
                 await a.end(nil, dismissalPolicy: .immediate)

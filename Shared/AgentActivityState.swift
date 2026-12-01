@@ -69,6 +69,9 @@ struct AgentActivityState: Codable, Hashable {
     /// The machine's tool calls per minute over the last five minutes, as the wezterm status
     /// bar shows it. Only herdr's push measures it; nil until a push carries it.
     var apm: Double?
+    /// Feed cards still waiting for the owner's answer (the Feed tab's badge). Nil until the
+    /// app or a herdr that counts them has set it. The compact island shows only this.
+    var pendingCards: Int?
 
     /// Hand-written because additive metadata and enum cases must not make an existing
     /// Live Activity undecodable. ActivityKit drops an undecodable activity, so it could
@@ -101,6 +104,7 @@ struct AgentActivityState: Codable, Hashable {
         session = try c.decodeIfPresent(String.self, forKey: .session)
         updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
         apm = try c.decodeIfPresent(Double.self, forKey: .apm)
+        pendingCards = try c.decodeIfPresent(Int.self, forKey: .pendingCards)
     }
 
     /// Restored because writing `init(from:)` suppresses the synthesized memberwise
@@ -108,7 +112,8 @@ struct AgentActivityState: Codable, Hashable {
     init(headline: String, status: AgentActivityStatus, needsYouCount: Int, unconfirmedCount: Int = 0,
          workingCount: Int, totalCount: Int, workingSince: Double?, blockedSince: Double? = nil,
          question: String? = nil, defaultAnswer: String? = nil, agentID: String? = nil,
-         session: String? = nil, updatedAt: Double? = nil, apm: Double? = nil) {
+         session: String? = nil, updatedAt: Double? = nil, apm: Double? = nil,
+         pendingCards: Int? = nil) {
         self.headline = headline
         self.status = status
         self.needsYouCount = needsYouCount
@@ -123,6 +128,7 @@ struct AgentActivityState: Codable, Hashable {
         self.session = session
         self.updatedAt = updatedAt
         self.apm = apm
+        self.pendingCards = pendingCards
     }
 
     /// Whether the status mark should render HOLLOW: every waiting agent rests on a state
@@ -158,19 +164,19 @@ struct AgentActivityState: Codable, Hashable {
 
     var showsMetricsHeadline: Bool {
         needsYouCount == 0 && totalCount > 0 && (status == .idle || status == .working)
+            && !metricsLine.isEmpty
     }
 
-    /// "APM:3.2 Running:4 Blocked:0", the owner's wording; APM drops out until herdr has
-    /// pushed one.
+    /// "Unhandled: 2, APM: 3.2", the owner's wording: unhandled is the Feed cards waiting
+    /// for them. Either part drops out until something has set it.
     var metricsLine: String {
-        let counts = "Running:\(workingCount) Blocked:\(needsYouCount)"
-        guard let apmText else { return counts }
-        return "APM:\(apmText) \(counts)"
+        [pendingCards.map { "Unhandled: \($0)" }, apmText.map { "APM: \($0)" }]
+            .compactMap { $0 }.joined(separator: ", ")
     }
 
     /// The faint line under the headline: the metrics, unless the headline already is them.
     var fleetLine: String {
-        showsMetricsHeadline ? "\(totalCount) agents" : metricsLine
+        showsMetricsHeadline || metricsLine.isEmpty ? "\(totalCount) agents" : metricsLine
     }
 
     var apmText: String? { Self.apmText(apm) }

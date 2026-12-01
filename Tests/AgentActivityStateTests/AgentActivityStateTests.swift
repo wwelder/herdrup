@@ -31,6 +31,9 @@ final class AgentActivityStateTests: XCTestCase {
         XCTAssertNil(s.agentID)
         XCTAssertNil(s.updatedAt)
         XCTAssertNil(s.apm)
+        XCTAssertNil(s.pendingCards)
+        XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"pendingCards":2}"#).pendingCards, 2,
+                       "herdr's push carries the unanswered Feed cards")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"apm":4.6}"#).apm, 4.6,
                        "herdr's push carries the host APM")
         let pushed = try decode(#"{"headline":"h","status":"needsYou","needsYouCount":1,"workingCount":0,"totalCount":1,"agentID":"w1-2","session":"bot-r"}"#)
@@ -177,11 +180,14 @@ final class AgentActivityStateTests: XCTestCase {
         var state = AgentActivityState(
             headline: "index-rebuild", status: .working, needsYouCount: 0,
             workingCount: 7, totalCount: 31, workingSince: nil)
-        XCTAssertEqual(state.presentationHeadline, "Running:7 Blocked:0",
-                       "no APM until herdr pushes one")
+        XCTAssertEqual(state.presentationHeadline, "index-rebuild",
+                       "no metrics until something sets them")
+        XCTAssertEqual(state.fleetLine, "31 agents")
+        state.pendingCards = 0
+        XCTAssertEqual(state.presentationHeadline, "Unhandled: 0", "no APM until herdr pushes one")
         XCTAssertEqual(state.fleetLine, "31 agents", "the headline already carries the metrics")
         state.apm = 3.2
-        XCTAssertEqual(state.presentationHeadline, "APM:3.2 Running:7 Blocked:0")
+        XCTAssertEqual(state.presentationHeadline, "Unhandled: 0, APM: 3.2")
         state.apm = 123.4
         XCTAssertEqual(state.apmText, "123")
 
@@ -201,8 +207,8 @@ final class AgentActivityStateTests: XCTestCase {
     func testDemandKeepsTheAgentNameAsTheHeadline() {
         let state = AgentActivityState(
             headline: "prod-deploy", status: .needsYou, needsYouCount: 23,
-            workingCount: 7, totalCount: 31, workingSince: nil, apm: 2)
+            workingCount: 7, totalCount: 31, workingSince: nil, apm: 2, pendingCards: 4)
         XCTAssertEqual(state.presentationHeadline, "prod-deploy")
-        XCTAssertEqual(state.fleetLine, "APM:2.0 Running:7 Blocked:23")
+        XCTAssertEqual(state.fleetLine, "Unhandled: 4, APM: 2.0")
     }
 }

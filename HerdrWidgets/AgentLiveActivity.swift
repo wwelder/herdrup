@@ -42,16 +42,11 @@ struct AgentLiveActivity: Widget {
                     )
                 }
             } compactLeading: {
-                CompactAPM(state: context.state)
+                EmptyView()
             } compactTrailing: {
-                CompactCount(state: context.state)
+                CompactCards(state: context.state)
             } minimal: {
-                StatusMark(
-                    status: context.state.status,
-                    diameter: 14,
-                    isUnconfirmed: context.state.markIsUnconfirmed
-                )
-                .frame(width: 36, height: 36)
+                CompactCards(state: context.state)
             }
             .widgetURL(context.state.deepLinkURL)
             .keylineTint(context.state.markColor)
@@ -60,33 +55,19 @@ struct AgentLiveActivity: Widget {
 }
 #endif
 
-/// The owner's compact island: APM on the left, and on the right the running count, or
-/// the blocked count once anything is blocked. Both turn amber while anything is blocked.
-private struct CompactAPM: View {
+/// The owner's compact island: the unhandled Feed card count on the right, and nothing
+/// at all otherwise, so the island stays its normal size.
+private struct CompactCards: View {
     let state: AgentActivityAttributes.ContentState
 
     @ViewBuilder
     var body: some View {
-        if let apm = state.apmText {
-            Text(verbatim: apm)
+        if let cards = state.pendingCards, cards > 0 {
+            Text(verbatim: cards.compactCount)
                 .font(WidgetFont.plexSemiBold(13))
                 .monospacedDigit()
-                .foregroundStyle(WidgetPalette.fleet(state))
-        } else {
-            // An older herdr pushes no APM; keep the mark rather than an empty corner.
-            StatusMark(status: state.status, diameter: 10, isUnconfirmed: state.markIsUnconfirmed)
+                .foregroundStyle(WidgetPalette.waiting)
         }
-    }
-}
-
-private struct CompactCount: View {
-    let state: AgentActivityAttributes.ContentState
-
-    var body: some View {
-        Text(verbatim: (state.needsYouCount > 0 ? state.needsYouCount : state.workingCount).compactCount)
-            .font(WidgetFont.plexSemiBold(13))
-            .monospacedDigit()
-            .foregroundStyle(WidgetPalette.fleet(state))
     }
 }
 
@@ -427,11 +408,6 @@ enum WidgetPalette {
     static let died = Color(hex6: 0xE2584E)
     static let working = Color(hex6: 0x5B9BE8)
 
-    /// Amber while anything is blocked, blue while anything runs, faint otherwise.
-    static func fleet(_ state: AgentActivityAttributes.ContentState) -> Color {
-        state.needsYouCount > 0 ? waiting : state.workingCount > 0 ? working : textFaint
-    }
-
     static func color(_ status: AgentActivityAttributes.Status) -> Color {
         switch status {
         case .needsYou: return waiting
@@ -518,7 +494,8 @@ struct WidgetGallery: View {
             workingCount: 0, totalCount: 31, workingSince: nil, agentID: "a6")),
         ("working · many", AgentActivityState(
             headline: "index-rebuild", status: .working, needsYouCount: 0,
-            workingCount: 7, totalCount: 31, workingSince: nil, agentID: "a8", apm: 14.6)),
+            workingCount: 7, totalCount: 31, workingSince: nil, agentID: "a8", apm: 14.6,
+            pendingCards: 3)),
         ("needsYou · unconfirmed", AgentActivityState(
             headline: "remote-build", status: .needsYou, needsYouCount: 3,
             unconfirmedCount: 3, workingCount: 0, totalCount: 3, workingSince: nil,
@@ -614,21 +591,11 @@ struct WidgetGallery: View {
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
             HStack(spacing: 16) {
-                HStack(spacing: 8) {
-                    CompactAPM(state: item.1)
-                    CompactCount(state: item.1)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(Color.black))
-
-                StatusMark(
-                    status: item.1.status,
-                    diameter: 14,
-                    isUnconfirmed: item.1.markIsUnconfirmed
-                )
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(Color.black))
+                CompactCards(state: item.1)
+                    .frame(minWidth: 60, minHeight: 20, alignment: .trailing)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color.black))
             }
         }
     }
