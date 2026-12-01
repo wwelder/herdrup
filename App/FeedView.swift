@@ -297,8 +297,16 @@ final class FeedStore: ObservableObject {
                                                   action: choice.action?.id, text: choice.text)
             generation += 1
             let next = FeedCards.next(after: entry.id, in: pending)?.id
+            let reply = FeedReply(action: choice.action?.id, text: choice.text, at: Date())
             if let index = entries.firstIndex(where: { $0.id == entry.id }) {
-                entries[index].reply = FeedReply(action: choice.action?.id, text: choice.text, at: Date())
+                entries[index].reply = reply
+            }
+            // Into what the machine served too, which `merge` rebuilds from and the cache
+            // keeps: a refresh that fails or loses the race must not reopen the question.
+            if let machine = entry.machine,
+               let index = machines[machine]?.entries.firstIndex(where: { $0.id == entry.id }) {
+                machines[machine]?.entries[index].reply = reply
+                saveCache()
             }
             outputs[entry.id] = output
             setRead([entry], true)
