@@ -215,8 +215,9 @@ final class LiveActivityController: ObservableObject {
         if state.apm == nil { state.apm = activity.content.state.apm }
         // The roster knows nothing of the Feed: carry the count FeedStore last reported.
         if state.pendingCards == nil { state.pendingCards = pendingCards ?? activity.content.state.pendingCards }
-        // Nothing left to answer: the activity goes (herdr ends it the same way in the
-        // background). Only a KNOWN zero ends it; before FeedStore's first load it stays.
+        // Nothing left to answer: the activity goes. Only the app ends it (herdr's push
+        // just carries the count, since a push could not start it again), and only on a
+        // KNOWN zero; before FeedStore's first load it stays.
         if state.pendingCards == 0 { endActivities(); return }
         // staleDate nil for the same reason as in `start`: nothing re-pushes on a cadence,
         // so an elapsed window would mean "the roster did not change", not "the host is gone".
