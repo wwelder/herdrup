@@ -73,22 +73,19 @@ final class PushCenter: ObservableObject {
         guestGramArrival = (hostID, (guestGramArrival?.seq ?? 0) + 1)
     }
 
-    /// The user's per-category push preferences (the existing Settings toggles), sent to the server
-    /// alongside the token so it only pushes the kinds they want. Defaults match SettingsView.
+    /// The push preferences sent to the server alongside the token. HerdrUp's one notification is a
+    /// new Feed card (herdr sends it under `needs_input`), the Settings toggle "A new card arrives";
+    /// the other kinds are always off, so a herdr that still sends them sends this phone none.
+    // ponytail: the toggle keeps its old storage key, so an owner who had turned it off stays off.
     struct Prefs: Equatable {
         var needsInput: Bool
-        var dies: Bool
-        var finishes: Bool
-        var gram: Bool
+        var dies = false
+        var finishes = false
+        var gram = false
         static var current: Prefs {
-            let d = UserDefaults.standard
-            return Prefs(
-                needsInput: d.object(forKey: "notify.needsInput") as? Bool ?? true,
-                dies:       d.object(forKey: "notify.dies") as? Bool ?? true,
-                finishes:   d.object(forKey: "notify.finishes") as? Bool ?? false,
-                gram:       d.object(forKey: "notify.gram") as? Bool ?? true)
+            Prefs(needsInput: UserDefaults.standard.object(forKey: "notify.needsInput") as? Bool ?? true)
         }
-        var anyEnabled: Bool { needsInput || dies || finishes || gram }
+        var anyEnabled: Bool { needsInput }
     }
 }
 

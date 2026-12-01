@@ -95,9 +95,6 @@ struct RootView: View {
     // SettingsView exactly; @AppStorage observes UserDefaults app-wide, so SettingsView's writes fire
     // the onChange handlers below even though they live on different views.
     @AppStorage("notify.needsInput") private var notifyNeedsInput = true
-    @AppStorage("notify.dies") private var notifyDies = true
-    @AppStorage("notify.finishes") private var notifyFinishes = false
-    @AppStorage("notify.gram") private var notifyGram = true
     /// UI text-size multiplier (the "Text size" setting). Applied to `Typography`
     /// so all app chrome scales; the terminal has its own font control.
     @AppStorage("ui.fontScale") private var uiFontScale: Double = 1.0
@@ -211,9 +208,6 @@ struct RootView: View {
             // A push-category toggle flipped in Settings while connected: re-register the new prefs
             // (and prompt if a category was just enabled), instead of waiting for a reconnect.
             .onChange(of: notifyNeedsInput) { _, _ in pushPrefsChanged() }
-            .onChange(of: notifyDies) { _, _ in pushPrefsChanged() }
-            .onChange(of: notifyFinishes) { _, _ in pushPrefsChanged() }
-            .onChange(of: notifyGram) { _, _ in pushPrefsChanged() }
             // A per-agent mute toggled in the terminal header: re-register the new set
             // so the daemon starts/stops skipping that pane's pushes immediately.
             .onChange(of: mute.mutedPanes) { _, _ in registerPush() }
@@ -7623,9 +7617,6 @@ struct SettingsView: View {
     var serverUpdate: ServerUpdateModel? = nil
 
     @AppStorage("notify.needsInput") private var notifyNeedsInput = true
-    @AppStorage("notify.dies") private var notifyDies = true
-    @AppStorage("notify.finishes") private var notifyFinishes = false
-    @AppStorage("notify.gram") private var notifyGram = true
     @State private var copied = false
     /// The credential accounts (subscriptions) for the Accounts section. Fetched by
     /// this view itself (`.task` below) via the injected `client`, mirroring how the
@@ -8342,17 +8333,15 @@ struct SettingsView: View {
     }
     private var accountsHeaderTint: Color { exhaustedAccounts.isEmpty ? Palette.textFaint : Palette.waiting }
 
-    private var notifyOnCount: Int { [notifyNeedsInput, notifyDies, notifyFinishes, notifyGram].filter { $0 }.count }
-
-    /// iOS is blocking the alerts the user asked for (at least one on, permission denied).
+    /// iOS is blocking the alerts the user asked for (on, permission denied).
     private var notifyBlocked: Bool { anyNotifyOn && notifyAuth == .denied }
 
-    /// "N of 4 alerts on" — the Notifications detail-header subtitle.
-    private var notifyHeaderSubtitle: String { "\(notifyOnCount) of 4 alerts on" }
+    /// "New cards on" / "off" — the Notifications detail-header subtitle.
+    private var notifyHeaderSubtitle: String { anyNotifyOn ? "New cards on" : "New cards off" }
 
-    /// "N on · blocked" (amber) when iOS is blocking, else "N of 4 on".
+    /// "On · blocked" (amber) when iOS is blocking, else "On" or "Off".
     private var notifyManageValue: String {
-        notifyBlocked ? "\(notifyOnCount) on · blocked" : "\(notifyOnCount) of 4 on"
+        notifyBlocked ? "On · blocked" : anyNotifyOn ? "On" : "Off"
     }
     private var notifyManageTint: Color { notifyBlocked ? Palette.waiting : Palette.textDim }
 
@@ -8927,17 +8916,11 @@ struct SettingsView: View {
     private var notifySection: some View {
         VStack(alignment: .leading, spacing: 0) {
             sectionLabel("NOTIFY ME WHEN")
-            // One bordered card holds the four toggles AND the honest status row, so
-            // the group reads as a single feature rather than four stray rows plus a
-            // shrinking-violet footnote.
+            // One bordered card holds the toggle AND the honest status row, so the group
+            // reads as a single feature rather than stray rows plus a footnote. A new Feed
+            // card is the one notification (the owner, 2026-12-01).
             VStack(spacing: 0) {
-                groupedToggleRow("An agent needs input", $notifyNeedsInput)
-                rowDivider
-                groupedToggleRow("An agent dies", $notifyDies)
-                rowDivider
-                groupedToggleRow("An agent finishes", $notifyFinishes)
-                rowDivider
-                groupedToggleRow("A gram message arrives", $notifyGram)
+                groupedToggleRow("A new card arrives", $notifyNeedsInput)
                 if let fix = notifyPermissionFix {
                     rowDivider
                     notifyPermissionRow(fix)
@@ -9080,10 +9063,10 @@ struct SettingsView: View {
         pushAvailability = await client.pushAvailability()
     }
 
-    /// At least one alert category is on. A permission FIX is only surfaced when this is
-    /// true — if every toggle is off the system permission is moot, so we neither prompt
-    /// nor point to Settings (matching AppDelegate.requestAuthorizationIfWanted's gating).
-    private var anyNotifyOn: Bool { notifyNeedsInput || notifyDies || notifyFinishes || notifyGram }
+    /// The new-card alert is on. A permission FIX is only surfaced when this is true — if
+    /// it is off the system permission is moot, so we neither prompt nor point to Settings
+    /// (matching AppDelegate.requestAuthorizationIfWanted's gating).
+    private var anyNotifyOn: Bool { notifyNeedsInput }
 
     private enum NotifyPermissionFix { case needAllow, denied }
     private var notifyPermissionFix: NotifyPermissionFix? {
