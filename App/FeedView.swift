@@ -91,6 +91,28 @@ final class FeedStore: ObservableObject {
         readIDs = Set(readOrder)
         starred = defaults.data(forKey: "feed.starred")
             .flatMap { try? JSONDecoder().decode([FeedEntry].self, from: $0) } ?? []
+        // Last launch's cards, so the Feed is full the moment the app opens; `load` refreshes.
+        if let data = try? Data(contentsOf: Self.cacheURL),
+           let cached = try? JSONDecoder().decode([String: Cached].self, from: data) {
+            machines = cached.mapValues { Served(entries: $0.entries, sources: Set($0.sources), served: true) }
+            merge()
+        }
+    }
+
+    /// What each machine served last, kept on the phone between launches.
+    private struct Cached: Codable {
+        var entries: [FeedEntry]
+        var sources: [String]
+    }
+    private static let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("feed-cache.json")
+
+    // ponytail: rewrites the whole cache after every load (about once a minute).
+    private func saveCache() {
+        let cached = machines.filter { $0.value.served }
+            .mapValues { Cached(entries: $0.entries, sources: $0.sources.sorted()) }
+        guard let data = try? JSONEncoder().encode(cached) else { return }
+        try? data.write(to: Self.cacheURL, options: .atomic)
     }
 
     /// The cards that wait for the owner, newest first: "Needs you", above the timeline.
@@ -171,6 +193,7 @@ final class FeedStore: ObservableObject {
             }
         }
         merge()
+        saveCache()
     }
 
     private func load(_ host: SavedHost) async {

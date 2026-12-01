@@ -68,6 +68,7 @@ struct RootView: View {
     /// "Connecting…") until the first agent list arrives, the attempt fails, or a short
     /// cap passes; only then does the Agents screen slide in. `homeShown` gates that.
     @State private var homeShown = false
+    private static var openedHomeThisLaunch = false
     /// Bumped per connect, so a superseded attempt's reveal cannot fire late.
     @State private var connectGeneration = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -574,6 +575,17 @@ struct RootView: View {
         homeShown = false
         connectGeneration += 1
         let generation = connectGeneration
+        // The first home of a launch opens on Feed straight away, without the #377 wait:
+        // the Feed needs no agent list, and the Agents tab fills behind it.
+        var launchHome = !Self.openedHomeThisLaunch
+        #if DEBUG
+        if ScreenshotMock.mode != nil { launchHome = false }   // UI tests expect Agents
+        #endif
+        Self.openedHomeThisLaunch = true
+        if launchHome {
+            TerminalHomeView.opensOnFeed = true
+            homeShown = true
+        }
         // The fetch is an unstructured task that is only AWAITED, never cancelled: the home
         // view's own load() coalesces onto the same connection, so cancelling it when the cap
         // wins would tear down the attempt the Agents screen is about to use.
@@ -1900,7 +1912,14 @@ struct TerminalHomeView: View {
     @State private var activeCover: ActiveCover?
     /// The selected bottom tab (Agents / Feed / Settings). Terminal is NOT a tab — it
     /// fronts a keep-mounted pane OVER the tabs (see PaneKeepAliveContainer).
-    @State private var selectedTab: HomeTab = .agents
+    @State private var selectedTab: HomeTab = Self.takeLaunchTab()
+    /// Set by `RootView` for the first home of a launch, which opens on Feed: the Feed
+    /// shows its cached cards at once, while the agent list takes its time behind it.
+    static var opensOnFeed = false
+    private static func takeLaunchTab() -> HomeTab {
+        defer { opensOnFeed = false }
+        return opensOnFeed ? .feed : .agents
+    }
     /// On iPad (regular width) the app becomes a NavigationSplitView (sidebar + detail);
     /// on iPhone / narrow it stays the tab bar + terminal-over layout. Same views either way.
     @Environment(\.horizontalSizeClass) private var hSizeClass
