@@ -911,6 +911,10 @@ struct FeedReaderView: View {
                     if entry.isPending() { answerBar(entry) }
                 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
+            } else if store.loading {
+                // A new card's push opens it before the phone has fetched it.
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Text("This card is no longer in the feed.")
                     .font(Typography.app(15))
