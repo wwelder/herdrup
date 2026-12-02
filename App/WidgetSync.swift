@@ -3,43 +3,68 @@ import WidgetKit
 import HerdrKit
 
 /// Keeps the home-screen widgets' snapshot (`WidgetSnapshot`) in step with the machine. Usage and
-/// APM come from one `accounts.list` answer (`MachineNumbers`), whoever asked: the app's roster
-/// poll while it is open, or the widget's own refresh (`WidgetRefresh`) while it is not. The card
-/// count stays the Feed's (`update(pendingCards:)`): it covers the machines the Feed reads, which
-/// one machine's answer does not. Compiled into the app and the widget extension.
+/// APM are exactly one `accounts.list` answer (`MachineNumbers`) and the time it was read, whoever
+/// asked: the app's roster poll while it is open, or the widget's own refresh (`WidgetRefresh`)
+/// while it is not. Nothing from an earlier answer or another source is carried over, so the time
+/// on the widget is the age of every number beside it. The card count stays the Feed's
+/// (`update(pendingCards:)`): it covers the machines the Feed reads, which one answer does not.
+///
+/// The app and the widget extension both write, from different processes: every write runs
+/// under one file lock in the app group, and the answer read last wins.
+/// Compiled into the app and the widget extension.
 @MainActor
 enum WidgetSync {
-    /// One `accounts.list` answer, read at `readAt` from `machine` (`SessionChoice.widgetKey`).
-    /// `liveAPM` is the Live Activity's figure, fresher than a poll while an activity runs.
-    static func update(_ numbers: MachineNumbers, readAt: Date, machine: String, liveAPM: Double? = nil,
-                       reload: Bool = true) {
+    /// One `accounts.list` answer from `machine` (`SessionChoice.widgetKey`), read at `readAt`.
+    /// Dropped if a newer answer is already saved, or, with `onlyFor`, if the snapshot has since
+    /// moved to another machine. Returns the snapshot as saved.
+    @discardableResult
+    static func update(_ numbers: MachineNumbers, readAt: Date, machine: String, onlyFor expected: String? = nil,
+                       reload: Bool = true) -> WidgetSnapshot? {
         let usage = accountUsage(accounts: numbers.accounts).map {
             WidgetSnapshot.Usage(provider: $0.provider, name: $0.name, remainingPercent: $0.remainingPercent,
                                  window: $0.window, resetsAt: $0.resetsAt)
         }
-        write(reload: reload) {
-            // nil = no server measured it in the last minute: show "–", never an old figure.
-            $0.apm = liveAPM ?? numbers.apm
-            // accounts.list can lag the first agent list; keep the last usage until it lands.
-            if !usage.isEmpty { $0.usage = usage }
-            if !machine.isEmpty { $0.machine = machine }
-            // The time the answer was read, not now: a cached answer republished must not look fresh.
+        return write(reload: reload) {
+            if let saved = $0.machine, let expected, saved != expected { return false }
+            guard readAt > $0.updatedAt else { return false }
+            $0.apm = numbers.apm   // nil = no server measured it in the last minute: "–"
+            $0.usage = usage
+            $0.machine = machine.isEmpty ? $0.machine : machine
             $0.updatedAt = readAt
+            return true
         }
     }
 
     /// The Feed's side: cards waiting for the owner, as the Live Activity counts them.
     static func update(pendingCards: Int) {
-        write(reload: true) { $0.pendingCards = pendingCards }
+        write(reload: true) {
+            $0.pendingCards = pendingCards
+            return true
+        }
     }
 
-    private static func write(reload: Bool, _ change: (inout WidgetSnapshot) -> Void) {
-        let previous = WidgetSnapshot.load()
-        var snapshot = previous ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: .distantPast)
-        change(&snapshot)
-        // The read time is on screen, so it is part of what changed.
-        if previous == snapshot { return }
-        snapshot.save()
-        if reload { WidgetCenter.shared.reloadAllTimelines() }
+    /// Loads, changes and saves under the lock; `change` returns false to leave it as it is.
+    @discardableResult
+    private static func write(reload: Bool, _ change: (inout WidgetSnapshot) -> Bool) -> WidgetSnapshot? {
+        let (saved, changed): (WidgetSnapshot?, Bool) = locked {
+            let previous = WidgetSnapshot.load()
+            var snapshot = previous ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: .distantPast)
+            guard change(&snapshot), snapshot != previous else { return (previous, false) }
+            snapshot.save()
+            return (snapshot, true)
+        }
+        if changed, reload { WidgetCenter.shared.reloadAllTimelines() }
+        return saved
+    }
+
+    /// `flock` on a file in the app group: shared by the app and the widget extension.
+    private static func locked<T>(_ body: () -> T) -> T {
+        guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: WidgetSnapshot.appGroup)
+        else { return body() }
+        let fd = open(dir.appendingPathComponent("widget-snapshot.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return body() }
+        defer { close(fd) }   // closing releases the lock
+        flock(fd, LOCK_EX)
+        return body()
     }
 }

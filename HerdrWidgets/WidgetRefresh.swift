@@ -31,12 +31,10 @@ enum WidgetRefresh {
             orNilAfter: deadline)
         // Closing also unblocks a request still stuck in SSH setup after the deadline.
         await transport.close()
-        guard let numbers else { return saved }
-        // The app may have moved to another machine, or saved newer numbers, while this was out.
-        // ponytail: check-then-write across processes; the app re-saves on its next poll anyway.
-        let current = WidgetSnapshot.load()
-        guard current?.machine ?? key == key, (current?.updatedAt ?? .distantPast) < started else { return current }
-        await WidgetSync.update(numbers, readAt: Date(), machine: key, reload: false)
+        guard let numbers else { return WidgetSnapshot.load() }
+        // Read time = when the request started, so an answer the app saved meanwhile is newer and
+        // wins; and none of it lands if the app moved to another machine while this was out.
+        await WidgetSync.update(numbers, readAt: started, machine: key, onlyFor: saved?.machine, reload: false)
         return WidgetSnapshot.load()
     }
 

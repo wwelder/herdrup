@@ -3655,8 +3655,7 @@ struct TerminalHomeView: View {
     /// together (WidgetSync skips unchanged snapshots).
     private func syncWidgets() {
         guard let machineNumbers else { return }
-        WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine,
-                          liveAPM: LiveActivityController.shared.apm)
+        WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine)
     }
 
     /// The connected session's name as the pills show it.
