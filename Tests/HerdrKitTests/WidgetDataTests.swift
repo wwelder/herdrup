@@ -1,32 +1,39 @@
 import XCTest
 @testable import HerdrKit
 
-/// What the home-screen widgets take from the roster: each provider's remaining usage and a
-/// blocked agent's request.
+/// What the home-screen widgets take from the roster: every account's usage, and a blocked
+/// agent's request for the Live Activity.
 final class WidgetDataTests: XCTestCase {
     private func account(_ json: String) throws -> CredentialAccount {
         try JSONDecoder().decode(CredentialAccount.self, from: Data(json.utf8))
     }
 
-    func testUsageIsTheActiveAccountsTightestWindowPerProvider() throws {
+    func testUsageIsEveryAccountsTightestWindowClaudeCodexAgyFirst() throws {
         let accounts = try [
-            account(#"{"id":"c1","kind":"claude","label":"a","active":false,"usage":{"windows":[{"label":"weekly","used_percent":90}]}}"#),
-            account(#"{"id":"c2","kind":"claude","label":"b","active":true,"usage":{"windows":[{"label":"5h","used_percent":20,"resets_at":"1793620800"},{"label":"weekly","used_percent":45}]}}"#),
-            account(#"{"id":"x1","kind":"codex","label":"c","active":true,"usage":{"primary_used_percent":12}}"#),
-            account(#"{"id":"o1","kind":"omp","label":"d","active":true,"usage":{"windows":[{"label":"5h","used_percent":99}]}}"#),
+            account(#"{"id":"agy-qi","kind":"agy","label":"agy qi","active":true,"usage":{"windows":[{"label":"gemini 5h","used_percent":7,"resets_at":"2026-12-02T06:10:03Z"},{"label":"gemini weekly","used_percent":4}]}}"#),
+            account(#"{"id":"x1","kind":"codex","label":"Codex qi (Pro)","active":true,"usage":{"primary_used_percent":12}}"#),
+            account(#"{"id":"c1","kind":"claude","label":"Claude qi (Ultra)","active":false,"usage":{"windows":[{"label":"weekly","used_percent":90}]}}"#),
+            account(#"{"id":"o1","kind":"omp","label":"","active":true,"usage":{"windows":[{"label":"5h","used_percent":99}]}}"#),
+            account(#"{"id":"c2","kind":"claude","label":"Claude sd","active":true,"usage":{"windows":[{"label":"5h","used_percent":20,"resets_at":"1793620800"},{"label":"weekly","used_percent":45}]}}"#),
+            account(#"{"id":"c3","kind":"claude","label":"Claude bo","active":true}"#),
         ]
-        let usage = providerUsage(accounts: accounts)
-        XCTAssertEqual(usage.map(\.provider), ["claude", "codex"], "omp has no widget slot")
-        XCTAssertEqual(usage[0].remainingPercent, 55, "the active account, by its weekly window")
-        XCTAssertEqual(usage[0].window, "weekly")
-        XCTAssertNil(usage[0].resetsAt)
-        XCTAssertEqual(usage[1].remainingPercent, 88, "an older daemon's flat field still counts")
-        XCTAssertEqual(usage[1].window, "5h")
+        let usage = accountUsage(accounts: accounts)
+        XCTAssertEqual(usage.map(\.name), ["Claude qi", "Claude sd", "Codex qi", "agy qi", "o1"],
+                       "every account with usage, inactive ones too; no plan; the id when unlabelled")
+        XCTAssertEqual(usage[0].remainingPercent, 10)
+        XCTAssertEqual(usage[1].remainingPercent, 55, "by its tightest (weekly) window")
+        XCTAssertEqual(usage[1].window, "weekly")
+        XCTAssertNil(usage[1].resetsAt)
+        XCTAssertEqual(usage[2].remainingPercent, 88, "an older daemon's flat field still counts")
+        XCTAssertEqual(usage[2].window, "5h")
+        XCTAssertEqual(usage[3].provider, "agy")
+        XCTAssertEqual(usage[3].window, "gemini 5h")
+        XCTAssertEqual(usage[3].resetsAt, ISO8601DateFormatter().date(from: "2026-12-02T06:10:03Z"))
     }
 
-    func testAProviderWithoutUsageIsLeftOut() throws {
+    func testAnAccountWithoutUsageIsLeftOut() throws {
         let accounts = try [account(#"{"id":"c","kind":"claude","label":"a","active":true}"#)]
-        XCTAssertEqual(providerUsage(accounts: accounts), [])
+        XCTAssertEqual(accountUsage(accounts: accounts), [])
     }
 
     func testTheLiveActivityAsksOnlyWhileTheLeadNeedsYou() throws {

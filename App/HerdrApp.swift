@@ -3577,9 +3577,7 @@ struct TerminalHomeView: View {
 
     /// Hand the home-screen widgets what this home sees (WidgetSync skips unchanged snapshots).
     private func syncWidgets() {
-        WidgetSync.update(host: LiveActivityController.shared.currentHostLabel ?? hostKey,
-                          session: connectedSessionName, list: fullList, accounts: accounts,
-                          apm: LiveActivityController.shared.apm)
+        WidgetSync.update(accounts: accounts, apm: LiveActivityController.shared.apm)
     }
 
     /// The connected session's name as the pills show it.

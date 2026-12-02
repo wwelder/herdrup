@@ -37,9 +37,11 @@ final class FeedStore: ObservableObject {
 
     @Published private(set) var entries: [FeedEntry] = [] {
         // The Live Activity's island shows this count; the lock screen calls it Unhandled.
+        // The home-screen widget shows it too.
         didSet {
             LiveActivityController.shared.setPendingCards(
                 pendingCount, newest: entries.first { $0.isPending() }?.id)
+            WidgetSync.update(pendingCards: pendingCount)
         }
     }
     @Published private(set) var sources: [Source] = []

@@ -3,36 +3,33 @@ import WidgetKit
 import HerdrKit
 
 /// Keeps the home-screen widgets' snapshot (`WidgetSnapshot`) in step with what the app sees,
-/// and reloads the widgets when it changes. While the app is closed, the notification service
-/// extension updates the waiting agent from herdr's alerts instead.
+/// and reloads the widgets when it changes.
 @MainActor
 enum WidgetSync {
-    /// A snapshot whose content has not changed is still rewritten this often, so the
-    /// widgets' "updated" age stays honest while the app is open.
-    private static let refreshAge: TimeInterval = 10 * 60
-
-    static func update(host: String, session: String, list: AgentList,
-                       accounts: [CredentialAccount], apm: Double?) {
-        let previous = WidgetSnapshot.load()
-        let content = list.activityContent
-        var ask: WidgetSnapshot.Ask?
-        if content.statusWord == "needsYou", let lead = list.activityLead {
-            ask = .init(agent: lead.title, request: lead.info.pendingRequest,
-                        paneID: lead.info.paneID, session: lead.info.session ?? session,
-                        since: lead.info.statusSinceUnixMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? Date())
-        }
-        let usage = providerUsage(accounts: accounts).map {
-            WidgetSnapshot.Usage(provider: $0.provider, remainingPercent: $0.remainingPercent,
+    /// The roster's side: every account's usage and the host APM.
+    static func update(accounts: [CredentialAccount], apm: Double?) {
+        let usage = accountUsage(accounts: accounts).map {
+            WidgetSnapshot.Usage(provider: $0.provider, name: $0.name, remainingPercent: $0.remainingPercent,
                                  window: $0.window, resetsAt: $0.resetsAt)
         }
-        let snapshot = WidgetSnapshot(
-            host: host, apm: apm ?? previous?.apm, running: content.workingCount,
-            blocked: content.needsYouCount,
+        write {
+            $0.apm = apm ?? $0.apm
             // accounts.list can lag the first agent list; keep the last usage until it lands.
-            usage: usage.isEmpty ? previous?.usage ?? [] : usage,
-            ask: ask, updatedAt: Date())
-        if snapshot.sameContent(as: previous), let previous,
-           Date().timeIntervalSince(previous.updatedAt) < refreshAge { return }
+            if !usage.isEmpty { $0.usage = usage }
+        }
+    }
+
+    /// The Feed's side: cards waiting for the owner, as the Live Activity counts them.
+    static func update(pendingCards: Int) {
+        write { $0.pendingCards = pendingCards }
+    }
+
+    private static func write(_ change: (inout WidgetSnapshot) -> Void) {
+        let previous = WidgetSnapshot.load()
+        var snapshot = previous ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: Date())
+        change(&snapshot)
+        snapshot.updatedAt = Date()
+        if snapshot.sameContent(as: previous) { return }
         snapshot.save()
         WidgetCenter.shared.reloadAllTimelines()
     }

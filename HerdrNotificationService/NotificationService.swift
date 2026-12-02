@@ -1,10 +1,9 @@
 import UserNotifications
-import WidgetKit
 
 /// Gives an omp question push (#483) its answer buttons, and lets a critical gram fall back to
 /// time-sensitive while critical alerts are not allowed. iOS runs this for every push with
 /// `mutable-content`; only those two are changed, and every other push is delivered exactly
-/// as it arrived (agent alerts also update the home-screen widgets' snapshot).
+/// as it arrived.
 ///
 /// Buttons need a registered category, and each question's buttons are its own options, so
 /// each question registers a category of its own before its notification is shown. The
@@ -21,12 +20,6 @@ final class NotificationService: UNNotificationServiceExtension {
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         self.contentHandler = contentHandler
         original = request.content
-        // Any agent alert, answerable or not, moves the home-screen widgets' waiting agent.
-        if let next = WidgetSnapshot.applying(alert: request.content.userInfo,
-                                              to: WidgetSnapshot.load(), now: Date()) {
-            next.save()
-            WidgetCenter.shared.reloadAllTimelines()
-        }
         let ask = AskPush(userInfo: request.content.userInfo)
         let critical = (request.content.userInfo["aps"] as? [String: Any])?["interruption-level"] as? String == "critical"
         guard ask != nil || critical,
