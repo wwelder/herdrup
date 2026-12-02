@@ -20,6 +20,8 @@ first dictation it asks the page's machine, then every saved machine, for the co
 defaults).
 
 Contract: `herdrup-transcribe` reads 16 kHz mono s16le PCM on stdin and prints the words.
+Its one argument is the audio's byte count: an input that ends short of it was cut off (the
+phone gave up or lost its connection) and should be refused, not transcribed.
 It must be on the SSH account's `PATH` or in `~/.local/bin`. Any machine that provides the
 command is a voice host, whatever is behind it.
 
@@ -51,7 +53,8 @@ head -c 64000 /dev/zero | herdrup-transcribe        # silence: an empty line, ex
 journalctl --user -u herdrup-stt -n 20
 ```
 
-Tune it with `Environment=` lines in the unit, then `systemctl --user restart herdrup-stt`:
+Tune it with `Environment=` lines in the unit, then
+`systemctl --user daemon-reload && systemctl --user restart herdrup-stt`:
 
 | Variable | Default | For |
 |---|---|---|
@@ -82,7 +85,8 @@ old machine answers "not here" and the search runs again.
 | "Claude Code is not listening. Turn its voice on with /voice, in insert mode." | Claude's own voice (first row above) is off in that session. |
 | "Couldn't reach the machine that transcribes voice." | The voice host did not answer within half a minute plus the clip's length, or the connection dropped. |
 
-While a machine transcribes, the mic is a spinner. Tap it to give up on that recording.
+While a machine transcribes, the mic is a spinner. Tap it to give up on that recording: the
+attempt's SSH connection is closed, which ends the command on the machine.
 
 ## Checking the path without a microphone
 

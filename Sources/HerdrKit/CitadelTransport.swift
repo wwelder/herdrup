@@ -530,14 +530,32 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     /// was said, from the machine's `herdrup-transcribe`. Exits 127 on a machine without it.
     /// The count is there because finishing stdin closes this exec channel
     /// (`CitadelRequestLink`), reply and all: the command must know the audio's end itself.
+    /// The transcriber gets it too, so a recording cut short by a dropped or closed
+    /// connection is refused there instead of transcribed for nobody.
     /// `~/.local/bin` is added because an exec's PATH often lacks it.
     static let transcribeCommand =
-        #"/bin/sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v herdrup-transcribe >/dev/null || exit 127; read n; head -c "$n" | herdrup-transcribe'"#
+        #"/bin/sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v herdrup-transcribe >/dev/null || exit 127; read n; head -c "$n" | herdrup-transcribe "$n"'"#
 
     /// What was said in `pcm` (16 kHz mono s16le), or nil when this machine is not a voice
-    /// host. Throws the machine's note when its transcriber fails.
+    /// host. Throws the machine's note when its transcriber fails, `DeadlineExceeded` when
+    /// it takes longer than half a minute plus the clip's own length (a slow upload), and
+    /// ends at once when the caller's task is cancelled.
+    ///
+    /// It runs on a connection of its own. Closing a connection is the one abort that
+    /// always works (a cancel does not interrupt an await on a NIO promise, and a dead link
+    /// never answers a channel close), and it takes the remote command along, so nothing of
+    /// an attempt that was given up outlives it. The price is one SSH handshake a dictation.
     func transcribe(pcm: Data) async throws -> String? {
-        let link = backend.openStreamLink(Self.transcribeCommand)
+        let link = SharedFirstLink(
+            shared: { nil },
+            dedicated: { [connection] in try await connection.dedicatedChannel(running: Self.transcribeCommand) })
+        return try await Self.transcribe(pcm: pcm, over: link, limit: .seconds(30 + pcm.count / 32_000))
+    }
+
+    /// `transcribe(pcm:)` over `link`, whose `run` must end when its task is cancelled (a
+    /// connection of its own does: `SharedFirstLink`). The deadline and a cancel both end
+    /// it that way, and neither returns before the run has ended.
+    static func transcribe(pcm: Data, over link: RequestChannelLink, limit: Duration) async throws -> String? {
         let output = TranscribeOutput()
         // Left unfinished: the channel ends when the command exits, not when stdin does.
         let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
@@ -550,12 +568,14 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             sent = end
         }
         do {
-            // Raced against the clock, since a half-open link would otherwise wait for good
-            // (a cancel does not interrupt an await on a NIO promise): half a minute, plus
-            // the clip's own length for a slow upload. Throws `DeadlineExceeded`; the
-            // `defer` above then ends stdin, and with it the channel.
-            try await SerialDeadlineQueue.race(timeout: 30 + Double(pcm.count) / 32_000) {
-                try await link.run(stdin: stdin) { chunk in await output.append(chunk) }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await link.run(stdin: stdin) { chunk in await output.append(chunk) } }
+                group.addTask {
+                    try await Task.sleep(for: limit)
+                    throw DeadlineExceeded()
+                }
+                defer { group.cancelAll() }
+                try await group.next()   // the command's end, or the deadline
             }
         } catch let exit as RemoteExitError {
             if exit.remoteExitCode == 127 { return nil }

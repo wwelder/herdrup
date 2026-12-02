@@ -52,6 +52,8 @@ final class SpeechDictator: ObservableObject {
     private var agentAudio: AsyncStream<Data>.Continuation?
     /// The session a machine transcribes at stop (`start(transcribe:)`), nil otherwise.
     private var machineSession: (recording: PCMRecording, transcribe: @MainActor (Data) async throws -> String)?
+    /// That transcription while it is under way (`finishing`), so it can be cancelled.
+    private var transcription: Task<Void, Never>?
     /// Bumped on every stop/finalize/roll. An in-flight recognition callback captures its
     /// generation and no-ops if it no longer matches, so a stale callback from a retired
     /// task can't touch a newer one.
@@ -185,7 +187,7 @@ final class SpeechDictator: ObservableObject {
         guard pcm.count >= 9_600 else { return }   // under 0.3 s: a tap and a second thought
         state = .finishing
         let session = generation
-        Task { @MainActor in
+        transcription = Task { @MainActor in
             var words: String?, failure: String?
             do {
                 words = try await transcribe(pcm)
@@ -196,17 +198,21 @@ final class SpeechDictator: ObservableObject {
             }
             // Given up on meanwhile (`cancelFinishing`): the words have nowhere to go.
             guard generation == session else { return }
+            transcription = nil
             if let words { transcript = words }
             if let failure { note = failure }
             state = .idle
         }
     }
 
-    /// Give up on a transcription a machine is taking too long over (`finishing`). The
-    /// recording is dropped; the attempt runs out by itself (`CitadelTransport.transcribe`).
+    /// Give up on a transcription a machine is taking too long over (`finishing`): the
+    /// attempt is cancelled, which closes its connection (`CitadelTransport.transcribe`),
+    /// and the recording is dropped.
     func cancelFinishing() {
         guard state == .finishing else { return }
         generation &+= 1
+        transcription?.cancel()
+        transcription = nil
         state = .idle
     }
 
@@ -621,7 +627,10 @@ struct MicButton: View {
         .onChange(of: stopToken) { _, _ in dictator.stop() }
         .onChange(of: isActive) { _, active in if !active { dictator.stop() } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { dictator.stop() } }
-        .onDisappear { dictator.stop() }
+        .onDisappear {
+            dictator.stop()
+            dictator.cancelFinishing()   // nowhere left for the words to go
+        }
         .onChange(of: dictator.note) { _, n in showNote = n != nil }
         .alert("Dictation", isPresented: $showNote, presenting: dictator.note) { _ in
             Button("OK", role: .cancel) {}
@@ -656,6 +665,7 @@ enum VoiceTranscriber {
         }
         var failure: Error?
         for candidate in candidates {
+            try Task.checkCancellation()   // given up on: ask no further machine
             do {
                 guard let text = try await candidate.client.transcribe(pcm: pcm) else { continue }
                 if let id = candidate.id { UserDefaults.standard.set(id, forKey: machineKey) }

@@ -1,5 +1,7 @@
 import XCTest
 import Foundation
+import Citadel
+import NIOCore
 @testable import HerdrKit
 
 /// The agent-voice command under /bin/sh with fake herdr, pactl and pacat: it holds Space
@@ -68,10 +70,11 @@ final class AgentVoiceCommandTests: XCTestCase {
             String(CitadelTransport.transcribeCommand.dropFirst("/bin/sh -c '".count).dropLast())))
         // The fake reports how many bytes it was given; stdin stays open past the audio,
         // as the app's exec channel does, so only the count can end it.
-        try fake("herdrup-transcribe", #"printf "heard %s bytes\n" "$(wc -c | tr -d " ")""#)
+        // It is also told the count, to refuse a recording that arrives short of it.
+        try fake("herdrup-transcribe", #"printf "heard %s bytes of %s\n" "$(wc -c | tr -d " ")" "$1""#)
         let (status, stdout) = try transcribe(stdin: Data("32000\n".utf8) + Data(repeating: 7, count: 32_000) + Data("left over".utf8))
         XCTAssertEqual(status, 0)
-        XCTAssertEqual(stdout, "heard 32000 bytes\n")
+        XCTAssertEqual(stdout, "heard 32000 bytes of 32000\n")
     }
 
     func testTranscribeExits127OnAMachineThatIsNotAVoiceHost() throws {
@@ -127,5 +130,60 @@ final class AgentVoiceCommandTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         return (process.terminationStatus, try String(contentsOf: errors, encoding: .utf8))
+    }
+}
+
+/// `CitadelTransport.transcribe(pcm:over:limit:)` without SSH: the words come back, and a
+/// machine that never answers is given up on at the deadline or at a cancel, its channel's
+/// run ended before the call returns.
+final class TranscribeAttemptTests: XCTestCase {
+    /// Answers `words`, or (nil) never answers until its task is cancelled, which is how a
+    /// connection of its own ends on a close.
+    struct Link: RequestChannelLink {
+        let words: String?
+        let ended = Flag()
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            var isSet: Bool { lock.withLock { value } }
+        }
+        func run(
+            stdin: AsyncStream<ByteBuffer>,
+            onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
+        ) async throws {
+            defer { ended.set() }
+            guard let words else { return try await Task.sleep(for: .seconds(60)) }
+            await onOutput(.stdout(ByteBuffer(string: words + "\n")))
+        }
+    }
+
+    func testTheWordsComeBack() async throws {
+        let text = try await CitadelTransport.transcribe(
+            pcm: Data(count: 64), over: Link(words: " voice test "), limit: .seconds(5))
+        XCTAssertEqual(text, "voice test")
+    }
+
+    func testAMachineThatNeverAnswersIsGivenUpOnAtTheDeadline() async {
+        let link = Link(words: nil)
+        do {
+            _ = try await CitadelTransport.transcribe(pcm: Data(count: 64), over: link, limit: .milliseconds(50))
+            XCTFail("no deadline")
+        } catch {
+            XCTAssertTrue(error is DeadlineExceeded, "\(error)")
+        }
+        XCTAssertTrue(link.ended.isSet, "the attempt's channel outlived the deadline")
+    }
+
+    func testACancelEndsTheAttemptAndItsChannel() async {
+        let link = Link(words: nil)
+        let attempt = Task {
+            try await CitadelTransport.transcribe(pcm: Data(count: 64), over: link, limit: .seconds(60))
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        attempt.cancel()
+        let result = await attempt.result
+        XCTAssertThrowsError(try result.get())
+        XCTAssertTrue(link.ended.isSet, "the attempt's channel outlived the cancel")
     }
 }
