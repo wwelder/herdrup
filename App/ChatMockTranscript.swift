@@ -240,7 +240,33 @@ final class ChatMockConversation: @unchecked Sendable {
         for (index, sent) in prompted.enumerated() {
             turns.append([Self.entry("sent\(index)u", sent.ms, ["kind": "user", "text": sent.text, "author": "owner"])])
         }
+        if audience == .owner, let origins = Self.origins {
+            turns = turns.map { turn in turn.map { Self.marked($0, origins: origins) } }
+        }
         return turns
+    }
+
+    /// `HERDR_MOCK_CHAT_ORIGINS` (owner): which prompts a guest wrote, for the Chat's up arrow
+    /// (`chat-jump-previous-mine`), which skips them. `some`: synthetic questions 38-40 and the
+    /// CI question are a guest's, so the newest page holds only the newest owner prompt;
+    /// `none`: every prompt but the newest is. Unset: every prompt is the owner's. (Upstream
+    /// marks some of these `origin: "other"`; this fork's herdr sends no turn origins.)
+    static let origins = ProcessInfo.processInfo.environment["HERDR_MOCK_CHAT_ORIGINS"]
+
+    /// A user entry with the origin or author `origins` gives its turn; other entries as they are.
+    private static func marked(_ entry: [String: Any], origins: String) -> [String: Any] {
+        guard entry["kind"] as? String == "user", let id = entry["id"] as? String else { return entry }
+        let turn = String(id.dropLast())
+        var marked = entry
+        switch origins {
+        case "some":
+            if ["f38", "f39", "f40", "o1"].contains(turn) { marked["author"] = "guest"; marked["author_name"] = "sam" }
+        case "none":
+            if turn != "o2", !turn.hasPrefix("sent") { marked["author"] = "guest"; marked["author_name"] = "sam" }
+        default:
+            break
+        }
+        return marked
     }
 
     private static let ownerStepIntents = [
@@ -398,6 +424,11 @@ struct ChatMockTransport: HerdrTransport {
     static let paneID = "w9:p1"
     private let base = MockTransport()
 
+    /// `HERDR_MOCK_CHAT_OLDER_DELAY=<seconds>`: older pages (`before`) answer that much later,
+    /// so a test can act while one is still on the way.
+    private static let olderDelay = ProcessInfo.processInfo.environment["HERDR_MOCK_CHAT_OLDER_DELAY"]
+        .flatMap(Double.init) ?? 0
+
     func roundTrip(_ requestLine: String) async throws -> String {
         if let response = await ChatUXSmoke.reply(requestLine) { return response }
         let request = ChatMockConversation.requestObject(requestLine)
@@ -412,6 +443,9 @@ struct ChatMockTransport: HerdrTransport {
             let target = params["target"] as? String
             guard target == Self.paneID || target == "herdr-app" else {
                 return ChatMockConversation.error(id: id, code: "transcript_unsupported", message: "not an omp agent")
+            }
+            if Self.olderDelay > 0, params["before"] is String {
+                try? await Task.sleep(for: .seconds(Self.olderDelay))
             }
             return ChatMockConversation.owner.transcript(id: id, params: params)
         case "agent.answer":

@@ -372,6 +372,12 @@ private enum ChatRow: Identifiable, Equatable {
         return nil
     }
 
+    /// The turn whose prompt this row draws.
+    var promptTurnID: String? {
+        if case .prompt(let prompt) = self { return prompt.id }
+        return nil
+    }
+
     /// The row's searchable text before markdown is stripped (`plainSearchText`).
     var searchSource: String {
         switch self {
@@ -421,6 +427,57 @@ private final class ChatSearchTextCache {
         let text = ChatRow.plainSearchText(source)
         entries[row.id] = (source, text)
         return TranscriptSearchRow(id: row.id, text: text)
+    }
+}
+
+/// Where the drawn prompts are against the top of the screen, for the up arrow (owner decision
+/// 2026-11-06). Rows write it as they cross the top; reading it redraws nothing.
+private final class ChatPromptTops {
+    /// Turn id → its prompt's top is above the viewport. Only drawn rows report.
+    var above: [String: Bool] = [:]
+    /// The turn the up arrow last scrolled to, so a tap before the scroll has settled still
+    /// goes one further up. Valid only while the chat stays at the offset the jump left it at
+    /// (`TranscriptPreviousMine.LastJump`): a drag, search, Jump to latest or any other move
+    /// retires it.
+    var lastJump: TranscriptPreviousMine.LastJump?
+    /// Bumped per jump, so a superseded jump's settle does not record its offset.
+    var jumpGeneration = 0
+    /// Bumped by `cancelNavigation`. An up-arrow search reads it after every wait (an older
+    /// page, the top already fetching one): the view value it captured cannot see what
+    /// happened since, so this is how it learns it was taken over and gives up.
+    var navigation = 0
+    /// The up-arrow search still on its way (it may be waiting for older pages).
+    var previousMineTask: Task<Void, Never>?
+
+    /// Anything else moved the chat or it went away (a drag, Jump to latest, search opening
+    /// or closing, the chat unmounting): the last jump no longer says where the reader is,
+    /// and a jump still waiting for older history stops instead of pulling them back.
+    func cancelNavigation() {
+        lastJump = nil
+        navigation += 1
+        previousMineTask?.cancel()
+        previousMineTask = nil
+    }
+}
+
+/// Reports whether a prompt row's top is above the chat's viewport (`space`), when the row is
+/// a prompt the up arrow may need; any other row is left as it is. Reports only crossings,
+/// like the top sentinel, so scrolling does not redraw the chat.
+private struct ChatPromptTopProbe: ViewModifier {
+    let turnID: String?
+    let space: String
+    let report: (String, Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if let turnID {
+            content.onGeometryChange(for: Bool.self) { proxy in
+                proxy.frame(in: .named(space)).minY < -1
+            } action: { above in
+                report(turnID, above)
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -495,6 +552,9 @@ struct ChatView: View {
     let live: Bool
     /// The agent's status as the page knows it: a change prompts a refresh.
     let agentStatus: String?
+    /// The pane's agent harness (`"omp"`, `"agy"`, etc.), used as a fallback prefix for the
+    /// model footer when an older herdr does not yet include `model.harness`.
+    var agentKind: String? = nil
     /// The page's ground, for the top fade.
     let ground: Color
     let onOpenTerminal: () -> Void
@@ -522,6 +582,13 @@ struct ChatView: View {
     @State private var searchResult = TranscriptSearchResult.empty
     @State private var searchKey = ChatSearchKey.none
     @State private var searchTexts = ChatSearchTextCache()
+    /// Which drawn prompts sit above the viewport, as their rows report it (the up arrow).
+    @State private var promptTops = ChatPromptTops()
+    /// The oldest drawn prompt on screen or below it: the up arrow searches above this turn.
+    /// Nil while every drawn prompt is above the screen.
+    @State private var mineBoundary: String?
+    /// The up arrow is loading older pages to find the owner's previous message.
+    @State private var findingPreviousMine = false
 
     /// Which rows are drawn (`drawnStart`): the newest `renderWindow` until the chat lands,
     /// then from a fixed row down, so rows arriving at the tail never push out the top of
@@ -648,6 +715,11 @@ struct ChatView: View {
             guard isActive else { return }
             Task { await model.refresh(client: client) }
         }
+        // Search moves the chat on its own: the up arrow then starts from what is on screen.
+        // (The offset check retires a settled jump anyway; this also covers one still gliding.)
+        .onChange(of: findRequest != nil) { _, _ in promptTops.cancelNavigation() }
+        // Off screen (another pane, Terminal, the background): no jump goes on paging.
+        .onDisappear { promptTops.cancelNavigation() }
         .environment(\.chatTextScale, textScale)
         .environment(\.chatSearchQuery, findRequest?.term ?? "")
     }
@@ -674,8 +746,9 @@ struct ChatView: View {
             if !atBottom { ChatComposerFade(ground: ground) }
         }
         .overlay(alignment: .bottom) {
-            if landed, !atBottom, findRequest == nil {
+            if landed, findRequest == nil, !atBottom {
                 JumpToLatestButton(label: "Jump to latest message", identifier: "chat-jump-latest") {
+                    promptTops.cancelNavigation()
                     scrollPosition.animateToLatest()
                     followingLatest = true
                 }
@@ -695,6 +768,26 @@ struct ChatView: View {
         }
         // The resizer's width is the chat's whole width: the most the column can take.
         .conversationColumnResizer(.chat)
+        // The up arrow sits in the bottom-right corner, clear of the reading column (owner chose
+        // proposal C, 2026-11-07): a 40 pt circle whose right edge lines up with the composer's,
+        // 12 pt above it. Its 44 pt tap box is 2 pt larger each side, hence 11 and 5. In the
+        // composer's column (no readable cap, as there), so it stays over the composer on a
+        // narrowed iPad column; and over the resizer, whose 44 pt edge band it overlaps, so a tap
+        // on the arrow jumps rather than starting a resize (review 18e5a606c8b8d005 F1).
+        .overlay(alignment: .bottom) {
+            if landed, findRequest == nil, showsPreviousMine {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    JumpToLatestButton(label: "Jump to my previous message", identifier: "chat-jump-previous-mine",
+                                       systemImage: "arrow.up", busy: findingPreviousMine, diameter: 40) {
+                        jumpToPreviousMine(proxy)
+                    }
+                }
+                .padding(.trailing, 11)
+                .padding(.bottom, 5)
+                .conversationColumn()
+            }
+        }
         .background { probe("chat-area", "Chat area") }
         // Land once loaded and Find is shut. Keyed on both: a ChatView remounted after
         // `.background` (`ScenePhase.mountsChat`) with Find still open starts unlanded, and
@@ -735,11 +828,16 @@ struct ChatView: View {
         let hitsByRow = Dictionary(grouping: hits, by: \.rowID)
         let actions = rowActions
         let start = drawnStart
+        let probesPrompts = offersPreviousMine
         return VStack(alignment: .leading, spacing: 10) {
             topSentinel(proxy)
             ForEach(model.rows[start...]) { row in
                 chatRow(row, hits: hitsByRow[row.id] ?? [], actions: actions)
                     .equatable()
+                    .modifier(ChatPromptTopProbe(turnID: probesPrompts ? row.promptTurnID : nil,
+                                                 space: Self.scrollSpace) { id, above in
+                        promptTopChanged(id, above: above)
+                    })
                     .id(row.id)
             }
             sessionFooter
@@ -764,6 +862,10 @@ struct ChatView: View {
                 if view.isDragging || view.isDecelerating {
                     if !userScrolling { userScrolling = true }
                     if followingLatest { followingLatest = false }
+                }
+                // The reader moved the chat: the up arrow searches from where they are now.
+                if view.isDragging, promptTops.lastJump != nil || promptTops.previousMineTask != nil {
+                    promptTops.cancelNavigation()
                 }
                 if followingLatest, model.loaded, findRequest == nil,
                    !view.isTracking, !view.isDragging, !view.isDecelerating {
@@ -800,7 +902,7 @@ struct ChatView: View {
         if !model.currentPlan.isEmpty { planCard(model.currentPlan) }
         if !model.subagents.isEmpty { subagentsCard(model.subagents) }
         if live, model.failure == nil,
-           agentStatus == "working" || (agentStatus == nil && model.working != nil) {
+           agentStatus == "working" || model.working != nil {
             ChatWorkingDots(intent: model.working?.intent)
         }
         if waitsInTerminal {
@@ -826,11 +928,11 @@ struct ChatView: View {
         }
         recapDivider
         if let sessionModel = model.sessionModel {
-            Text(sessionModel.label)
+            Text(sessionModel.label(harness: agentKind))
                 .font(Typography.machine(11.5 * textScale))
                 .foregroundStyle(Palette.textFaint)
                 .padding(.leading, 4).padding(.vertical, 4)
-                .accessibilityLabel(sessionModel.accessibilityLabel)
+                .accessibilityLabel(sessionModel.accessibilityLabel(harness: agentKind))
                 .accessibilityIdentifier("chat-model")
         }
         if let failure = model.failure {
@@ -892,15 +994,18 @@ struct ChatView: View {
         var keys = Set<String>()
         if !expanded.isEmpty, case .item(.work(let work)) = row {
             for key in ["t:" + work.id, "s:" + work.id] where expanded.contains(key) { keys.insert(key) }
-            if keys.contains("s:" + work.id) {
-                for step in work.steps where expanded.contains("d:" + step.id) { keys.insert("d:" + step.id) }
+            let summaryOpen = keys.contains("s:" + work.id)
+            for step in work.steps where expanded.contains("d:" + step.id) {
+                if summaryOpen || ChatRowView.showsCollapsedRunningStep(step, in: work, paneLive: live) {
+                    keys.insert("d:" + step.id)
+                }
             }
         }
         var recorded = false
         if case .prompt(let prompt) = row { recorded = model.store.outbox.recordedPromptIDs.contains(prompt.id) }
         let askID = row.askID
         return ChatRowView(
-            row: row, viewer: viewer, client: client, expanded: keys, recorded: recorded,
+            row: row, viewer: viewer, client: client, live: live, expanded: keys, recorded: recorded,
             answering: askID != nil && model.answeringAskID == askID,
             problem: askID != nil && model.answerProblem?.askID == askID ? model.answerProblem : nil,
             hits: hits, query: hits.isEmpty ? "" : searchKey.query,
@@ -919,6 +1024,122 @@ struct ChatView: View {
                 onOpenTerminal()
             },
             selectText: { text in model.presentation.sheet = .selectText(text) })
+    }
+
+    // MARK: - My previous message (the up arrow)
+
+    /// The up arrow is for the owner's own conversation with the agent: not a guest (whose
+    /// prompts are not the owner's) and not a subagent's read-only transcript.
+    private var offersPreviousMine: Bool {
+        viewer == .owner && model.store.subagent == nil
+    }
+
+    /// A turn the up arrow stops at is loaded above the screen, or older pages may hold one.
+    private var showsPreviousMine: Bool {
+        guard offersPreviousMine else { return false }
+        if findingPreviousMine { return true }
+        return TranscriptPreviousMine.step(in: model.turns, above: mineBoundary, hasOlder: model.hasOlder) != .none
+    }
+
+    /// The oldest drawn prompt on screen or below it (`ChatPromptTops`); nil when every drawn
+    /// prompt is above the screen. Rows above the drawn window are above the screen too.
+    private var currentMineBoundary: String? {
+        let rows = model.rows
+        guard drawnStart < rows.count else { return nil }
+        for row in rows[drawnStart...] {
+            if let id = row.promptTurnID, promptTops.above[id] == false { return id }
+        }
+        return nil
+    }
+
+    private func promptTopChanged(_ turnID: String, above: Bool) {
+        promptTops.above[turnID] = above
+        let boundary = currentMineBoundary
+        if mineBoundary != boundary { mineBoundary = boundary }
+    }
+
+    /// Where a tap searches from: above the screen, and above the last jump while the chat is
+    /// still where that jump left it (its scroll may not have settled yet). Once anything else
+    /// moved the chat, the screen alone decides (`TranscriptPreviousMine.searchStart`).
+    private var previousMineSearchStart: String? {
+        TranscriptPreviousMine.searchStart(in: model.turns, boundary: currentMineBoundary,
+                                           lastJump: promptTops.lastJump,
+                                           offset: scrollPosition.offset.map(Double.init))
+    }
+
+    /// Scrolls to the owner's previous message above the screen, loading older pages (as search
+    /// does) until one turns up or the history ends. Never stops at a guest's prompt.
+    private func jumpToPreviousMine(_ proxy: ScrollViewProxy) {
+        guard !findingPreviousMine else { return }
+        let start = previousMineSearchStart
+        let navigation = promptTops.navigation
+        promptTops.previousMineTask = Task { @MainActor in
+            defer {
+                if findingPreviousMine { findingPreviousMine = false }
+                if promptTops.navigation == navigation { promptTops.previousMineTask = nil }
+            }
+            while promptTops.navigation == navigation, !Task.isCancelled {
+                switch TranscriptPreviousMine.step(in: model.turns, above: start, hasOlder: model.hasOlder) {
+                case .jump(let turnID):
+                    await revealPrompt(turnID, proxy)
+                    return
+                case .none:
+                    return
+                case .loadOlder:
+                    findingPreviousMine = true
+                    if model.loadingOlder {
+                        // The top of the list is already fetching that page.
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        continue
+                    }
+                    await model.loadOlder(client: client)
+                    if model.olderFailed { return }
+                }
+            }
+        }
+    }
+
+    /// Puts a turn's prompt at the top of the screen, drawing the rows down from it first when
+    /// it is above the drawn window. Glides like the down arrow; Reduce Motion jumps.
+    private func revealPrompt(_ turnID: String, _ proxy: ScrollViewProxy) async {
+        let rowID = "prompt:" + turnID
+        guard let index = model.rowIndex[rowID] else { return }
+        promptTops.jumpGeneration += 1
+        let generation = promptTops.jumpGeneration
+        promptTops.lastJump = TranscriptPreviousMine.LastJump(turnID: turnID)
+        followingLatest = false
+        atBottom = false
+        if index < drawnStart {
+            drawWindow = windowStarting(at: index)
+            // Rows just drawn above the window are laid out before the scroll can find them.
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            // Search may have opened meanwhile; it retires this jump.
+            guard promptTops.jumpGeneration == generation, promptTops.lastJump?.turnID == turnID else { return }
+        }
+        if reduceMotion {
+            proxy.scrollTo(rowID, anchor: .top)
+        } else {
+            withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(rowID, anchor: .top) }
+        }
+        Task { await recordJumpSettled(turnID, generation: generation) }
+    }
+
+    /// Records the offset the jump settled at; from then on any other move of the chat (search,
+    /// a drag, Jump to latest, an older page's anchor) retires it. Starts after the glide, so a
+    /// still offset before the scroll begins is not taken for the end of it.
+    private func recordJumpSettled(_ turnID: String, generation: Int) async {
+        try? await Task.sleep(nanoseconds: reduceMotion ? 50_000_000 : 350_000_000)
+        var previous: CGFloat?
+        for _ in 0..<20 {
+            guard promptTops.jumpGeneration == generation, promptTops.lastJump?.turnID == turnID else { return }
+            let now = scrollPosition.offset
+            if let now, let previous, abs(now - previous) < 0.5 { break }
+            previous = now
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard promptTops.jumpGeneration == generation, promptTops.lastJump?.turnID == turnID,
+              let now = scrollPosition.offset else { return }
+        promptTops.lastJump?.offset = Double(now)
     }
 
     // MARK: - Top of the list
@@ -1469,6 +1690,7 @@ extension ChatView: Equatable {
                 && lhs.isActive == rhs.isActive
                 && lhs.live == rhs.live
                 && lhs.agentStatus == rhs.agentStatus
+                && lhs.agentKind == rhs.agentKind
                 && lhs.ground == rhs.ground
                 && lhs.findRequest == rhs.findRequest
         }
@@ -1494,6 +1716,8 @@ private struct ChatRowView: View, Equatable {
     let row: ChatRow
     let viewer: ChatViewer
     let client: HerdrClient
+    /// The pane is live (not a paused share), so active work steps may animate.
+    let live: Bool
     /// This row's open thought, step list and step details (`t:`, `s:`, `d:` keys).
     let expanded: Set<String>
     /// The prompt is one this device sent ("In transcript").
@@ -1517,6 +1741,7 @@ private struct ChatRowView: View, Equatable {
         lhs.row == rhs.row
             && lhs.viewer == rhs.viewer
             && lhs.client === rhs.client
+            && lhs.live == rhs.live
             && lhs.expanded == rhs.expanded
             && lhs.recorded == rhs.recorded
             && lhs.answering == rhs.answering
@@ -1762,10 +1987,30 @@ private struct ChatRowView: View, Equatable {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("chat-steps")
                 if expanded.contains(stepsKey) {
-                    stepList(work)
+                    stepList(work.steps, workLive: live && work.live, compact: false)
+                } else {
+                    let runningSteps = work.steps.filter { Self.showsCollapsedRunningStep($0, in: work, paneLive: live) }
+                    if !runningSteps.isEmpty {
+                        stepList(runningSteps, workLive: true, compact: true)
+                    }
                 }
             }
         }
+    }
+
+    /// Single source of truth for whether a step renders inline beneath a collapsed work summary
+    /// (and therefore needs its detail toggle key forwarded by `ChatView.chatRow`).
+    static func showsCollapsedRunningStep(_ step: TranscriptStepRow, in work: TranscriptWork, paneLive: Bool) -> Bool {
+        paneLive && work.live && step.status == .running
+    }
+
+    private static func runningCommandPreview(_ detail: String?) -> String? {
+        guard let detail else { return nil }
+        for line in detail.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 
     private func stepsSummary(_ work: TranscriptWork) -> some View {
@@ -1780,50 +2025,67 @@ private struct ChatRowView: View, Equatable {
         }
     }
 
-    private func stepList(_ work: TranscriptWork) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(work.steps) { step in
-                let running = step.status == .running && work.live
-                let detailKey = "d:" + step.id
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Circle()
-                            .fill(step.status == .error ? Palette.died : running ? Palette.working : Palette.hairline)
-                            .frame(width: 5, height: 5)
-                            .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
-                        // The tool omp ran, in the theme's accent, as omp's terminal titles it.
-                        if !step.tool.isEmpty {
-                            // ponytail: a character cap keeps a long tool name from widening the row.
-                            Text(step.tool.count > 20 ? step.tool.prefix(19) + "…" : step.tool)
-                                .font(Typography.machine(11.5 * textScale, .semibold))
-                                .foregroundStyle(Color(hex: ChatPalette.current.toolTitle))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .frame(minWidth: 46 * textScale, alignment: .leading)
-                        }
-                        Text(step.intent).font(Typography.app(13.5 * textScale))
-                            .foregroundStyle(running ? Palette.textDim : Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if expanded.contains(detailKey), let detail = step.detail, !detail.isEmpty {
-                        Text(detail).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .padding(.leading, 12)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { if step.detail != nil { toggle(detailKey) } }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(Self.stepLabel(step, running: running))
-                .accessibilityIdentifier(running ? "chat-step-running" : "chat-step")
+    private func stepList(_ steps: [TranscriptStepRow], workLive: Bool, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 5) {
+            ForEach(steps) { step in
+                stepRow(step, running: step.status == .running && workLive, compact: compact)
             }
         }
-        .padding(.vertical, 1).padding(.leading, 12)
+        .padding(.vertical, compact ? 2 : 1).padding(.leading, 12)
         .overlay(alignment: .leading) { Rectangle().fill(Palette.hairlineQuiet).frame(width: 2) }
         .padding(.leading, 5)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("chat-steplist")
+        .accessibilityIdentifier(compact ? "chat-steplist-running" : "chat-steplist")
+    }
+
+    private func stepRow(_ step: TranscriptStepRow, running: Bool, compact: Bool) -> some View {
+        let detailKey = "d:" + step.id
+        let detailOpen = expanded.contains(detailKey)
+        let preview = compact ? Self.runningCommandPreview(step.detail) : nil
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                if running {
+                    ChatWorkingWave(dotSize: 4, spacing: 3)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                } else {
+                    Circle()
+                        .fill(step.status == .error ? Palette.died : Palette.hairline)
+                        .frame(width: 5, height: 5)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2.5 }
+                }
+                // The tool the agent ran, in the theme's accent, as the terminal titles it.
+                if !step.tool.isEmpty {
+                    // ponytail: a character cap keeps a long tool name from widening the row.
+                    Text(step.tool.count > 20 ? step.tool.prefix(19) + "…" : step.tool)
+                        .font(Typography.machine(11.5 * textScale, .semibold))
+                        .foregroundStyle(Color(hex: ChatPalette.current.toolTitle))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: compact ? 0 : 46 * textScale, alignment: .leading)
+                }
+                Text(step.intent).font(Typography.app(13.5 * textScale))
+                    .foregroundStyle(running ? Palette.textDim : Palette.textFaint)
+                    .lineLimit(compact ? 1 : nil)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: !compact)
+            }
+            if detailOpen, let detail = step.detail, !detail.isEmpty {
+                Text(detail).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(.leading, running ? 22 : 12)
+            } else if let preview, preview != step.intent {
+                Text(preview).font(Typography.machine(11.5 * textScale)).foregroundStyle(Palette.textFaint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 22)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if step.detail != nil { toggle(detailKey) } }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.stepLabel(step, running: running))
+        .accessibilityIdentifier(compact ? "chat-step-running-preview" : running ? "chat-step-running" : "chat-step")
     }
 
     /// A step for VoiceOver: its tool, then what it did.
