@@ -5880,6 +5880,12 @@ struct TerminalPaneContent: View {
                                     agyCapable: transcriptAgyCapable) && !chatModel.unsupported
     }
     private var showingChat: Bool { chatAvailable && showsChat }
+    /// A chat-capable agent refused a transcript because it is fresh (upstream #604/#882).
+    private var chatRecoveryNeeded: Bool {
+        ChatPreference.needsRecovery(agent?.agent, transcriptCapable: transcriptCapable,
+                                     agyCapable: transcriptAgyCapable,
+                                     unsupported: chatModel.unsupportedRecoverable)
+    }
     /// The terminal is mounted only once it cannot slow what the page shows first. A page
     /// that may open in Chat waits for the capability answer, and under Chat the terminal
     /// waits for Chat's first page: its backfill, stream and size claim would load ahead of
@@ -6198,6 +6204,13 @@ struct TerminalPaneContent: View {
         // would otherwise register N identical Command-F bindings, and UIKit would pick one
         // arbitrarily — quite possibly a hidden pane's.
         .background { if isForeground { paneKeyboardShortcuts } }
+        // While the server refuses this fresh agent a transcript, ask again: soon, then less
+        // often, and at once when its status changes (its first turn writes the session).
+        // Front only; a page landing clears the refusal, which ends the loop.
+        .task(id: [chatRecoveryNeeded ? "retry" : "", isForeground ? "front" : "", agent?.agentStatus ?? ""]) {
+            guard chatRecoveryNeeded, isForeground else { return }
+            await chatModel.retryWhileRefused(client: client)
+        }
         // Runs ONCE per slot lifetime now (the pane stays mounted, so paneID never changes):
         // the one-shot prefill delivery + first status resolve.
         .task(id: paneID) {

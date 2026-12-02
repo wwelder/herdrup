@@ -29,6 +29,11 @@ struct GuestPaneView: View {
     @State private var transcriptCapable = false
     /// The host serves `agy` transcripts to guests (its pong's `transcript_agy`).
     @State private var transcriptAgyCapable = false
+    private var chatRecoveryNeeded: Bool {
+        ChatPreference.needsRecovery(agent?.agent, transcriptCapable: transcriptCapable,
+                                     agyCapable: transcriptAgyCapable,
+                                     unsupported: chatModel.unsupportedRecoverable)
+    }
     /// The Chat tab has been made the default once; after that the guest's own pick stands.
     @State private var chatDefaulted = false
 
@@ -179,13 +184,23 @@ struct GuestPaneView: View {
             transcriptCapable = capabilities?.agentTranscript ?? false
             transcriptAgyCapable = capabilities?.transcriptAgy ?? false
         }
-        // A shared omp agent opens in Chat, once; afterwards the guest's own pick stands.
+        // While the host refuses this fresh shared agent a transcript, ask again at pane
+        // scope (hiding the Chat tab unmounts ChatView): soon, then less often, and at once
+        // when the share runs again, the app returns, or the agent's status changes (#882).
+        .task(id: [chatRecoveryNeeded ? "retry" : "", availability == .running ? "running" : "",
+                   scenePhase.mountsChat ? "active" : "", agent?.agentStatus ?? ""]) {
+            guard chatRecoveryNeeded, availability == .running, scenePhase.mountsChat else { return }
+            await chatModel.retryWhileRefused(client: client)
+        }
+        // A shared chat agent opens in Chat, once; afterwards the guest's own pick stands. A
+        // fresh agent's refusal that took the guest off Chat brings them back on recovery.
         .onChange(of: showsChat, initial: true) { _, available in
             if available, !chatDefaulted {
                 chatDefaulted = true
                 if tab == .terminal { tab = .chat }
             } else if !available, tab == .chat {
                 tab = .terminal
+                if chatRecoveryNeeded { chatDefaulted = false }
             }
         }
         .onChange(of: tab) { _, _ in

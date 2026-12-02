@@ -901,5 +901,12 @@ final class TranscriptStoreTests: XCTestCase {
         XCTAssertFalse(chat(nil, new))
         XCTAssertFalse(chat("gemini", new))
         XCTAssertFalse(AgentChatSupport.maySupportChat("bash"))
+
+        // A fresh agent's refusal is retried only where Chat could show (upstream #882).
+        XCTAssertTrue(AgentChatSupport.needsRecovery("agy", transcriptCapable: true, agyCapable: true, unsupported: true))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("agy", transcriptCapable: true, agyCapable: false, unsupported: true))
+        XCTAssertTrue(AgentChatSupport.needsRecovery("claude", transcriptCapable: true, agyCapable: false, unsupported: true))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("omp", transcriptCapable: true, agyCapable: true, unsupported: false))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("bash", transcriptCapable: true, agyCapable: true, unsupported: true))
     }
 }

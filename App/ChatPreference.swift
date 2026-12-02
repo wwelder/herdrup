@@ -29,6 +29,10 @@ enum ChatPreference {
     static func supportsChat(_ agentKind: String?, transcriptCapable: Bool, agyCapable: Bool) -> Bool {
         AgentChatSupport.supportsChat(agentKind, transcriptCapable: transcriptCapable, agyCapable: agyCapable)
     }
+    static func needsRecovery(_ agentKind: String?, transcriptCapable: Bool, agyCapable: Bool, unsupported: Bool) -> Bool {
+        AgentChatSupport.needsRecovery(agentKind, transcriptCapable: transcriptCapable,
+                                       agyCapable: agyCapable, unsupported: unsupported)
+    }
 }
 
 enum ChatPaneLayout {

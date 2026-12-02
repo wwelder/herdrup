@@ -523,6 +523,18 @@ public enum AgentChatSupport {
         transcriptCapable && (hasChat(agentKind) || (agyCapable && isAgy(agentKind)))
     }
 
+    /// Gaps between transcript retries while Chat is refused with `transcript_unsupported`,
+    /// in seconds; the last repeats (upstream #604/#882).
+    public static let recoveryDelays: [UInt64] = [1, 2, 4, 8, 15, 30, 60]
+
+    /// A chat-capable agent was refused with `transcript_unsupported`, which a fresh agent gets
+    /// until its session file or agy conversation DB exists: the page keeps asking, so Chat
+    /// appears without reopening it.
+    public static func needsRecovery(_ agentKind: String?, transcriptCapable: Bool, agyCapable: Bool,
+                                     unsupported: Bool) -> Bool {
+        unsupported && supportsChat(agentKind, transcriptCapable: transcriptCapable, agyCapable: agyCapable)
+    }
+
     private static func isKind(_ agentKind: String?, of kinds: [String]) -> Bool {
         guard let kind = agentKind?.lowercased() else { return false }
         return kinds.contains { kind == $0 || kind.hasPrefix($0 + " ") || kind.hasPrefix($0 + "-") }

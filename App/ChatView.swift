@@ -64,6 +64,9 @@ final class ChatModel: ObservableObject {
     /// The server cannot give this agent a transcript (not omp, no session file, an older
     /// server or peer): the page goes back to the terminal for good.
     @Published private(set) var unsupported = false
+    /// `unsupported` came from a `transcript_unsupported` refusal, which clears once a fresh
+    /// agent's session exists, not a guest refusal (`forbidden`, `guest_forbidden`).
+    @Published private(set) var unsupportedRecoverable = false
     /// The chat's lines, flattened from `turns` and `outgoing` once per change of either
     /// (not per draw), with each row's position by id.
     fileprivate private(set) var rows: [ChatRow] = []
@@ -113,6 +116,20 @@ final class ChatModel: ObservableObject {
     private func followSend() {
         fastPollUntil = Date().addingTimeInterval(TranscriptOutbox.unseenAfter + TimeInterval(Self.fastPollSeconds))
         pollWait?.cancel()
+    }
+
+    /// Refreshes until a `transcript_unsupported` refusal clears, on the backoff of
+    /// `AgentChatSupport.recoveryDelays`; the caller's task cancellation ends it.
+    func retryWhileRefused(client: HerdrClient) async {
+        await refresh(client: client)
+        let delays = AgentChatSupport.recoveryDelays
+        var attempt = 0
+        while unsupportedRecoverable, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: delays[min(attempt, delays.count - 1)] * 1_000_000_000)
+            attempt += 1
+            guard !Task.isCancelled else { return }
+            await refresh(client: client)
+        }
     }
 
     func refresh(client: HerdrClient) async {
@@ -267,24 +284,36 @@ final class ChatModel: ObservableObject {
         assign(\.showingCached, store.isShowingCached)
         if let error = store.lastError as? AgentTranscriptError {
             switch error {
-            case .unsupported: assign(\.unsupported, true)
-            case .agentNotFound: assign(\.failure, "This agent is gone.")
-            case .unavailable: assign(\.failure, "The agent's session file can't be read right now.")
-            case .cursorExpired: assign(\.failure, nil)
-            case .subagentNotFound: assign(\.failure, "This subagent's conversation can't be found.")
+            case .unsupported:
+                assign(\.unsupported, true)
+                assign(\.unsupportedRecoverable, true)
+            case .agentNotFound: setSupported(); assign(\.failure, "This agent is gone.")
+            case .unavailable: setSupported(); assign(\.failure, "The agent's session file can't be read right now.")
+            case .cursorExpired: setSupported(); assign(\.failure, nil)
+            case .subagentNotFound: setSupported(); assign(\.failure, "This subagent's conversation can't be found.")
             }
         } else if let error = store.lastError {
-            // A guest whose host refuses the method for guests: the Chat tab goes away.
+            // A guest whose host refuses the method for guests: the Chat tab goes away for the
+            // session, with no retry. Any other error (a dropped poll) leaves both flags as they
+            // are, so a retry in progress survives it.
             let code = (error as? APIError)?.code
             if code == "forbidden" || code == "guest_forbidden" {
                 assign(\.unsupported, true)
+                assign(\.unsupportedRecoverable, false)
                 assign(\.failure, nil)
             } else {
                 assign(\.failure, "Couldn't load the chat.")
             }
         } else {
+            // A page landed: a refusal of a fresh agent is over and Chat shows again.
+            setSupported()
             assign(\.failure, nil)
         }
+    }
+
+    private func setSupported() {
+        assign(\.unsupported, false)
+        assign(\.unsupportedRecoverable, false)
     }
 
     private func assign<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<ChatModel, Value>, _ value: Value) {
