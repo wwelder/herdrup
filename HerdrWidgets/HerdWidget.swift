@@ -141,13 +141,13 @@ private struct Cell: View {
         VStack(alignment: .leading, spacing: 2) {
             if wide {
                 // One Text, so a narrow phone's column shrinks the whole line instead of cutting the reset.
-                (Text(usage.shortName + " ").font(WidgetFont.geist(11)).foregroundColor(WidgetPalette.textDim)
+                (Text(name + " ").font(WidgetFont.geist(11)).foregroundColor(WidgetPalette.textDim)
                     + Text(percent).font(WidgetFont.plexMedium(12)).foregroundColor(tint)
                     + Text(reset.map { " " + $0 } ?? "").font(WidgetFont.plex(10)).foregroundColor(WidgetPalette.textFaint))
                     .lineLimit(1).minimumScaleFactor(0.6)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(usage.shortName).font(WidgetFont.geist(9)).foregroundStyle(WidgetPalette.textDim)
+                    Text(name).font(WidgetFont.geist(9)).foregroundStyle(WidgetPalette.textDim)
                     Text(percent).font(WidgetFont.plexMedium(10)).foregroundStyle(tint)
                 }
                 .lineLimit(1).minimumScaleFactor(0.7)
@@ -162,6 +162,9 @@ private struct Cell: View {
     }
 
     private var reset: String? { usage.resetTag(now: now) }
+    /// Labels are initials ("qi", "sd"); a long one (an email as the fallback id) must not push
+    /// the percent and reset out of a narrow column.
+    private var name: String { String(usage.shortName.prefix(4)) }
     private var percent: String { "\(Int(usage.usedPercent.rounded()))%" }
 
     private func resetText(_ text: String) -> some View {
