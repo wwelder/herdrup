@@ -5708,6 +5708,8 @@ struct TerminalPaneContent: View {
     /// The key row's height when it last showed: in Chat the terminal underneath keeps the
     /// height it has in Terminal view, so switching never resizes the PTY.
     @State private var keyRowHeight: CGFloat = ChatPaneLayout.lastKeyRowHeight
+    /// The machine also serves agy conversations (ping `transcript_agy`, upstream #880).
+    @State private var transcriptAgyCapable = false
     /// `transcriptCapable` has its answer (or the capability check failed).
     @State private var capabilitiesResolved = false
     /// The terminal has been mounted once: from then on it stays (`mountsTerminal`).
@@ -5874,9 +5876,16 @@ struct TerminalPaneContent: View {
     /// The page offers the Chat view: an omp, Claude Code or Codex agent whose machine serves `agent.transcript`,
     /// until the server says it cannot give this agent a transcript.
     private var chatAvailable: Bool {
-        transcriptCapable && ChatPreference.hasChat(agent?.agent) && !chatModel.unsupported
+        ChatPreference.supportsChat(agent?.agent, transcriptCapable: transcriptCapable,
+                                    agyCapable: transcriptAgyCapable) && !chatModel.unsupported
     }
     private var showingChat: Bool { chatAvailable && showsChat }
+    /// A chat-capable agent refused a transcript because it is fresh (upstream #604/#882).
+    private var chatRecoveryNeeded: Bool {
+        ChatPreference.needsRecovery(agent?.agent, transcriptCapable: transcriptCapable,
+                                     agyCapable: transcriptAgyCapable,
+                                     unsupported: chatModel.unsupportedRecoverable)
+    }
     /// The terminal is mounted only once it cannot slow what the page shows first. A page
     /// that may open in Chat waits for the capability answer, and under Chat the terminal
     /// waits for Chat's first page: its backfill, stream and size claim would load ahead of
@@ -5889,7 +5898,7 @@ struct TerminalPaneContent: View {
     private var mountsTerminal: Bool {
         if terminalMounted { return true }
         if showingChat { return chatModel.loaded }
-        let mayOpenInChat = showsChat && ChatPreference.hasChat(agent?.agent)
+        let mayOpenInChat = showsChat && ChatPreference.maySupportChat(agent?.agent)
         return capabilitiesResolved || !mayOpenInChat
     }
 
@@ -6195,6 +6204,13 @@ struct TerminalPaneContent: View {
         // would otherwise register N identical Command-F bindings, and UIKit would pick one
         // arbitrarily — quite possibly a hidden pane's.
         .background { if isForeground { paneKeyboardShortcuts } }
+        // While the server refuses this fresh agent a transcript, ask again: soon, then less
+        // often, and at once when its status changes (its first turn writes the session).
+        // Front only; a page landing clears the refusal, which ends the loop.
+        .task(id: [chatRecoveryNeeded ? "retry" : "", isForeground ? "front" : "", agent?.agentStatus ?? ""]) {
+            guard chatRecoveryNeeded, isForeground else { return }
+            await chatModel.retryWhileRefused(client: client)
+        }
         // Runs ONCE per slot lifetime now (the pane stays mounted, so paneID never changes):
         // the one-shot prefill delivery + first status resolve.
         .task(id: paneID) {
@@ -6208,10 +6224,15 @@ struct TerminalPaneContent: View {
             // A chat page kept from the last launch says this server serves transcripts: the
             // Chat opens on it while the capability answer is out (slow-network fix 4). That
             // answer still decides; a failed one leaves the kept page up rather than hiding it.
-            if client.contentCache?.hasTranscript(target: paneID) == true { transcriptCapable = true }
+            if client.contentCache?.hasTranscript(target: paneID) == true {
+                transcriptCapable = true
+                if ChatPreference.isAgy(agent?.agent) { transcriptAgyCapable = true }
+            }
             // Usually no request: the home screen already learned the capabilities.
             do {
-                transcriptCapable = try await client.knownCapabilities()?.agentTranscript ?? false
+                let capabilities = try await client.knownCapabilities()
+                transcriptCapable = capabilities?.agentTranscript ?? false
+                transcriptAgyCapable = capabilities?.transcriptAgy ?? false
             } catch {}
             capabilitiesResolved = true
         }

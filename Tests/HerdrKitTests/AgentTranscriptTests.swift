@@ -874,4 +874,39 @@ final class TranscriptStoreTests: XCTestCase {
         XCTAssertEqual(entryTexts.count, 4, "both real prompts and both real replies decode")
         XCTAssertFalse(entryTexts.contains(recapText), "the recap must not appear as a conversation entry")
     }
+
+    /// agy Chat is gated on `transcript_agy` (upstream #880): an older herdr keeps agy panes
+    /// on the terminal, and Claude, Codex and omp keep Chat on `agent_transcript` alone.
+    func testChatSupportGatesAgyOnTranscriptAgy() throws {
+        let decode = { (json: String) in try JSONDecoder().decode(ServerCapabilities.self, from: Data(json.utf8)) }
+        let old = try decode(#"{"agent_transcript":true}"#)
+        let new = try decode(#"{"agent_transcript":true,"transcript_agy":true}"#)
+        let agyOnly = try decode(#"{"transcript_agy":true}"#)
+        XCTAssertFalse(old.transcriptAgy)
+        XCTAssertTrue(new.transcriptAgy)
+
+        func chat(_ kind: String?, _ caps: ServerCapabilities) -> Bool {
+            AgentChatSupport.supportsChat(kind, transcriptCapable: caps.agentTranscript, agyCapable: caps.transcriptAgy)
+        }
+        for kind in ["omp", "claude", "Codex", "claude 2.1"] {
+            XCTAssertTrue(chat(kind, old), kind)
+            XCTAssertTrue(chat(kind, new), kind)
+        }
+        for kind in ["agy", "AGY", "agy 1.5", "agy-cli"] {
+            XCTAssertFalse(chat(kind, old), kind)
+            XCTAssertTrue(chat(kind, new), kind)
+            XCTAssertFalse(chat(kind, agyOnly), kind)
+            XCTAssertTrue(AgentChatSupport.maySupportChat(kind), kind)
+        }
+        XCTAssertFalse(chat(nil, new))
+        XCTAssertFalse(chat("gemini", new))
+        XCTAssertFalse(AgentChatSupport.maySupportChat("bash"))
+
+        // A fresh agent's refusal is retried only where Chat could show (upstream #882).
+        XCTAssertTrue(AgentChatSupport.needsRecovery("agy", transcriptCapable: true, agyCapable: true, unsupported: true))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("agy", transcriptCapable: true, agyCapable: false, unsupported: true))
+        XCTAssertTrue(AgentChatSupport.needsRecovery("claude", transcriptCapable: true, agyCapable: false, unsupported: true))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("omp", transcriptCapable: true, agyCapable: true, unsupported: false))
+        XCTAssertFalse(AgentChatSupport.needsRecovery("bash", transcriptCapable: true, agyCapable: true, unsupported: true))
+    }
 }
