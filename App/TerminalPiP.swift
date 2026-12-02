@@ -30,13 +30,18 @@ final class TerminalPiP: NSObject, ObservableObject {
             name: UIApplication.willResignActiveNotification, object: nil)
     }
 
+    /// Settings › Picture in Picture. On unless the owner turned it off (the behaviour
+    /// before the switch existed).
+    nonisolated static let enabledKey = "pip.enabled"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+
     private static var supported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported() && !ProcessInfo.processInfo.isOnMac
     }
 
     /// The pane in front: its terminal is what PiP shows if the app is backgrounded now.
     func attach(host: UIView, content: UIView) {
-        guard Self.supported, self.host !== host else { return }
+        guard Self.supported, Self.enabled, self.host !== host else { return }
         self.host = host
         self.content = content
         host.layer.insertSublayer(displayLayer, at: 0)
@@ -72,6 +77,10 @@ final class TerminalPiP: NSObject, ObservableObject {
 
     @objc private func willResignActive() {
         guard host != nil else { return }
+        // Read on the way out, so turning the switch off stops the next automatic start
+        // even for a pane attached before it was turned off.
+        controller?.canStartPictureInPictureAutomaticallyFromInline = Self.enabled
+        guard Self.enabled else { return }
         activateAudioSession()
         // The frame PiP opens on: the screen as the owner left it.
         renderFrame()

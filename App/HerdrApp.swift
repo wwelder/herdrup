@@ -8034,6 +8034,7 @@ struct SettingsView: View {
                                 Group {
                                     appearanceSection
                                     typingSection
+                                    pipSection
                                     chatSection
                                     gramSection
                                     feedSection
@@ -8093,6 +8094,7 @@ struct SettingsView: View {
         detailScaffold(title: "Text & typing", subtitle: "Text size, instant typing and agent chat", showBack: showBack) {
             appearanceControls
             typingSection
+            pipSection
             chatSection
             gramSection
             feedSection
@@ -9284,6 +9286,7 @@ struct SettingsView: View {
     /// same key, so a change applies to the next key typed.
     @AppStorage(PredictiveEchoSetting.key) private var predictiveEcho = PredictiveEchoSetting.defaultValue
     @AppStorage(ChatPreference.key) private var ompOpensIn = ChatPreference.defaultValue
+    @AppStorage(TerminalPiP.enabledKey) private var pipEnabled = true
     @AppStorage(OrchestratorPreference.machineKey) private var gramMachine = ""
     @AppStorage(OrchestratorPreference.agentKey) private var gramAgent = OrchestratorPreference.defaultAgent
     @AppStorage(FeedPreference.machineKey) private var feedMachine = ""
@@ -9443,6 +9446,32 @@ struct SettingsView: View {
             }
             .settingsGroup()
             .padding(.horizontal, 16).padding(.top, 10)
+        }
+    }
+
+    /// "Picture in Picture": whether leaving the app with an agent's terminal open floats a
+    /// live copy of it (`TerminalPiP`). iPhone and iPad only; PiP does not run on the Mac.
+    @ViewBuilder
+    private var pipSection: some View {
+        if !ProcessInfo.processInfo.isOnMac {
+            VStack(alignment: .leading, spacing: 0) {
+                sectionLabel("PICTURE IN PICTURE")
+                VStack(alignment: .leading, spacing: 0) {
+                    Toggle(isOn: $pipEnabled) {
+                        Text("Picture in Picture").font(Typography.app(17)).foregroundStyle(Palette.text)
+                    }
+                    .accessibilityIdentifier("settings-pip")
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+                    .frame(minHeight: 52)
+                    rowDivider
+                    Text("Leaving the app with an agent's terminal open shows it in a small floating window. Off: it never starts.")
+                        .font(Typography.app(12)).foregroundStyle(Palette.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                }
+                .settingsGroup()
+                .padding(.horizontal, 16).padding(.top, 10)
+            }
         }
     }
 
