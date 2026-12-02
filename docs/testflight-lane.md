@@ -1,6 +1,6 @@
 # TestFlight / App Store distribution lane (Herdrup)
 
-How a signed build of the herdr iOS app (`com.jerryfane.herdr`, marketed **Herdrup**)
+How a signed build of the herdr iOS app (`inc.simcast.herdrup`, marketed **Herdrup**)
 reaches TestFlight. The app is authored on Linux; the archive runs on a Mac, so the
 lane is reviewable in-repo config + a workflow, not Xcode-UI state.
 
@@ -23,7 +23,7 @@ lane is reviewable in-repo config + a workflow, not Xcode-UI state.
   certificate + provisioning profile are created on Linux** via `openssl` + the App
   Store Connect API key (the recipe the keephair seat proved). The team distribution
   cert is shared across the owner's apps; herdr's profile is `Herdrup App Store`
-  against `com.jerryfane.herdr`.
+  against `inc.simcast.herdrup`.
 
 **Environment secrets** (`testflight`, scoped to main + `v*` tags — a feature-branch
 run cannot read them): `DIST_CERT_P12_BASE64`, `DIST_CERT_PASSWORD`,
@@ -43,20 +43,20 @@ user-selected files) and carries no extensions. The GitHub Actions lane above bu
 
 ## Signing config (project.yml)
 
-- Base `DEVELOPMENT_TEAM: FXQ5Z9HHY6` + `CODE_SIGN_STYLE: Automatic` — **inert for the
+- Base `DEVELOPMENT_TEAM: A2Z7279M5Q` + `CODE_SIGN_STYLE: Automatic` — **inert for the
   buildbox's iphonesimulator build** (the simulator is never code-signed).
 - `Distribution` config (release-type): manual signing on the app target
   (`CODE_SIGN_STYLE: Manual`, `PROVISIONING_PROFILE_SPECIFIER: "Herdrup App Store"`,
   `CODE_SIGN_IDENTITY: "Apple Distribution"`). Used only by the CI archive.
 - `Release` stays automatic — it belongs to the Mac fallback lane, not the CI.
-- The share extension (`com.jerryfane.herdr.share`) uses its own manual distribution profile.
-  The main app and share extension both require `group.com.jerryfane.herdr`; the owner
+- The share extension (`inc.simcast.herdrup.share`) uses its own manual distribution profile.
+  The main app and share extension both require `group.inc.simcast.herdrup`; the owner
   registers and associates the group in Apple Developer before the first release. The
   profile helper enables the capability, replaces profiles missing that group, and checks
   the decoded profile entitlements before signing. Widgets and the notification service
   do not join this group.
 - Both targets use the main app's existing Keychain access group
-  `$(AppIdentifierPrefix)com.jerryfane.herdr`, preserving existing credential items.
+  `$(AppIdentifierPrefix)inc.simcast.herdrup`, preserving existing credential items.
   Only connection metadata moves to App Group defaults when the updated app first opens.
   All extension versions are stamped to match the app before archive/export.
 
@@ -92,7 +92,7 @@ uploads; a plain run is a signing dry-run.
 
 ## What the owner set up (one-time)
 
-1. The App Store Connect **app record** for `com.jerryfane.herdr` (name Herdrup) —
+1. The App Store Connect **app record** for `inc.simcast.herdrup` (name Herdrup) —
    created in the ASC web UI, because Apple's API forbids app creation (POST /v1/apps →
    403; GET/UPDATE only).
 2. The `testflight` environment **secrets** (the nine above; the private keys never
@@ -110,14 +110,14 @@ export options' `provisioningProfiles` and the same `CFBundleVersion` as the app
 
 | Target | Bundle id | Profile |
 |---|---|---|
-| `HerdrWidgets` (Live Activity) | `com.jerryfane.herdr.widgets` | `Herdrup Widgets App Store` |
-| `HerdrNotificationService` (question buttons, #483) | `com.jerryfane.herdr.notificationservice` | `Herdrup Notification Service App Store` |
+| `HerdrWidgets` (Live Activity) | `inc.simcast.herdrup.widgets` | `Herdrup Widgets App Store` |
+| `HerdrNotificationService` (question buttons, #483) | `inc.simcast.herdrup.notificationservice` | `Herdrup Notification Service App Store` |
 
 Neither extension needs a capability: the notification service extension registers its
 categories through the shared notification center, with no App Group. testflight.yml
 handles both the same way (Option B, owner-approved; the notification service extension
 was added by the owner on 2026-10-23): `.github/scripts/ensure_extension_profile.py
-widgets notificationservice` creates each explicit App ID if missing (team FXQ5Z9HHY6,
+widgets notificationservice` creates each explicit App ID if missing (team A2Z7279M5Q,
 no capabilities), reuses or creates its App Store profile with the existing Apple
 Distribution certificate, and installs it; the generated `ExportOptions.plist` names
 both profiles; and the build-number step stamps `CFBundleVersion` into

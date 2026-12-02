@@ -127,12 +127,16 @@ final class HostEndpointTests: XCTestCase {
         XCTAssertNil(HostEndpoint.parse("h:65536"))
     }
 
-    /// A numeric IPv4 must not reach getaddrinfo in a form NAT64 can rewrite; anything
-    /// else (names, IPv6, a host that only looks numeric) passes through untouched.
-    func testOnlyAnIPv4LiteralIsDialedInMappedForm() {
+    /// A tailnet IPv4 must not reach getaddrinfo in a form NAT64 can rewrite; anything
+    /// else (names, IPv6, other IPv4s, a host that only looks numeric) passes through untouched.
+    func testOnlyATailnetIPv4LiteralIsDialedInMappedForm() {
         XCTAssertEqual(HostEndpoint.dialHost(for: "100.94.170.15"), "::ffff:100.94.170.15")
         XCTAssertEqual(HostEndpoint.dialHost(for: "r2.taile281ed.ts.net"), "r2.taile281ed.ts.net")
         XCTAssertEqual(HostEndpoint.dialHost(for: "fd7a:115c:a1e0::9d01:aa2c"), "fd7a:115c:a1e0::9d01:aa2c")
         XCTAssertEqual(HostEndpoint.dialHost(for: "100.64.0.0.evil.com"), "100.64.0.0.evil.com")
+        // Outside the tailnet range NAT64 must still be able to synthesize a route.
+        XCTAssertEqual(HostEndpoint.dialHost(for: "203.0.113.7"), "203.0.113.7")
+        XCTAssertEqual(HostEndpoint.dialHost(for: "192.168.1.20"), "192.168.1.20")
+        XCTAssertEqual(HostEndpoint.dialHost(for: "100.128.0.1"), "100.128.0.1")
     }
 }

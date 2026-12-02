@@ -556,7 +556,8 @@ public actor HerdrClient {
     }
 
     /// Whether `streamAgentVoice` can reach `pane`: an SSH machine and a local pane.
-    public func canStreamAgentVoice(pane: String) -> Bool {
+    /// Reads only the immutable transport, so a view can ask without awaiting the actor.
+    public nonisolated func canStreamAgentVoice(pane: String) -> Bool {
         transport is CitadelTransport && CitadelTransport.agentVoiceCommand(pane: pane, session: nil) != nil
     }
 

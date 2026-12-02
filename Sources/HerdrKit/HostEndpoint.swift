@@ -62,8 +62,11 @@ public struct HostEndpoint: Equatable, Sendable {
         Self.isCarrierGradeNAT(host) || Self.isMagicDNSName(host)
     }
 
-    /// The string to hand the socket layer for `host`. An IPv4 literal is written as
-    /// its IPv4-mapped IPv6 form, which is still an IPv4 connection on the wire.
+    /// The string to hand the socket layer for `host`. A Tailscale IPv4 literal
+    /// (`100.64.0.0/10`) is written as its IPv4-mapped IPv6 form, which is still an IPv4
+    /// connection on the wire. Any other IPv4 literal is left alone: on an IPv6-only
+    /// network a public IPv4 server is reachable only through the address NAT64
+    /// synthesizes for it, which the mapped form would prevent.
     ///
     /// NIO gives even a numeric host to `getaddrinfo`, and on an IPv6-only carrier
     /// with NAT64 Apple's `getaddrinfo` can answer an IPv4 literal with a synthesized
@@ -72,7 +75,7 @@ public struct HostEndpoint: Equatable, Sendable {
     /// the host, while Wi-Fi connected fine. A paired host is always a tailnet IPv4.
     public static func dialHost(for host: String) -> String {
         var address = in_addr()
-        return inet_pton(AF_INET, host, &address) == 1 ? "::ffff:\(host)" : host
+        return inet_pton(AF_INET, host, &address) == 1 && isCarrierGradeNAT(host) ? "::ffff:\(host)" : host
     }
 
     /// Tailscale hands out `100.64.0.0/10`. A /10, NOT a /8: `100.63.x.x` and

@@ -87,7 +87,10 @@ struct GramTab: View {
         guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
         while !Task.isCancelled {
             do {
-                let match = try await client.agentList().first { $0.name == agentName }
+                // Marked as another session's, as FeedAgentPage does: the avatar and the push
+                // mute belong to the machine open in Agents, which may not be this one, under
+                // pane ids that can repeat across machines, so the page does not offer them.
+                let match = try await client.agentList().first { $0.name == agentName }?.inSession("default")
                 if match?.paneID != found?.paneID { found = match }
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
             } catch {

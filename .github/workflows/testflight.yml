@@ -1,12 +1,13 @@
-# TestFlight release lane for Herdrup (com.jerryfane.herdr).
+# TestFlight release lane for Herdrup (inc.simcast.herdrup).
 #
 # ADAPTED (cited, not copied) from the proven lane the KEEPHAIR seat shipped:
 # `.github/workflows/testflight.yml` on jerryfane/keephair (build 105 reached the
 # phone from Actions with NO developer Mac in the signing material), + its write-up
 # in workflow note 42758 on apps-coc/pr-reviews. Herdr differences are called out
-# inline. Key reuse: keephair is on the SAME Apple team (FXQ5Z9HHY6), so the
-# distribution CERTIFICATE is team-wide and shared; herdr only needs its own
-# provisioning PROFILE for com.jerryfane.herdr.
+# inline. This fork ships as inc.simcast.herdrup on the Simcast team (A2Z7279M5Q):
+# the environment's distribution certificate and profiles must come from that team.
+# Today the fork uploads from the Mac with scripts/testflight.sh (Xcode account);
+# this lane needs the Simcast secrets set up first (docs/testflight-lane.md).
 #
 # WHAT THIS IS NOT: the Mac build box on the tailnet still builds every branch
 # for the SIMULATOR and screenshots it — that is the correctness signal and stays.
@@ -205,10 +206,10 @@ jobs:
             <key>uploadSymbols</key><true/>
             <key>provisioningProfiles</key>
             <dict>
-              <key>com.jerryfane.herdr</key><string>${PROFILE_NAME}</string>
-              <key>com.jerryfane.herdr.widgets</key><string>Herdrup Widgets App Store</string>
-              <key>com.jerryfane.herdr.notificationservice</key><string>Herdrup Notification Service App Store</string>
-              <key>com.jerryfane.herdr.share</key><string>Herdrup Share Extension App Store</string>
+              <key>inc.simcast.herdrup</key><string>${PROFILE_NAME}</string>
+              <key>inc.simcast.herdrup.widgets</key><string>Herdrup Widgets App Store</string>
+              <key>inc.simcast.herdrup.notificationservice</key><string>Herdrup Notification Service App Store</string>
+              <key>inc.simcast.herdrup.share</key><string>Herdrup Share Extension App Store</string>
             </dict>
           </dict>
           </plist>
@@ -324,9 +325,9 @@ jobs:
           def die(msg):
               print("::error::"+msg); sys.exit(1)
           appid = next((a["id"] for a in
-                        get("/v1/apps?filter[bundleId]=com.jerryfane.herdr&limit=1").get("data", [])), None)
+                        get("/v1/apps?filter[bundleId]=inc.simcast.herdrup&limit=1").get("data", [])), None)
           if not appid:
-              die("No App Store Connect app record for com.jerryfane.herdr yet — create it first.")
+              die("No App Store Connect app record for inc.simcast.herdrup yet — create it first.")
           started = os.environ.get("UPLOAD_STARTED", "")
           cutoff = (datetime.fromisoformat(started.replace("Z", "+00:00")) - timedelta(minutes=2)) if started else None
           for attempt in range(30):  # ~15 min: ingest lags delivery
