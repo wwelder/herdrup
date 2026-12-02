@@ -1,7 +1,7 @@
 import Foundation
 
-/// What the home-screen widgets show, saved in the app group by the app from its accounts, APM
-/// and Feed. A widget cannot reach the machine itself, so this is all it has.
+/// What the home-screen widgets show, saved in the app group: by the app from its accounts,
+/// APM and Feed while it is open, and by the widget's own refresh (`WidgetRefresh`) otherwise.
 ///
 /// The pending count is only ever the app's (`FeedStore.pendingCount`, every machine the Feed
 /// reads). A new-card push carries one machine's count and the phone cannot tell which machine
@@ -61,7 +61,11 @@ struct WidgetSnapshot: Codable, Equatable {
     var usage: [Usage]
     /// Feed cards waiting for the owner, as the app last counted them; nil until first counted.
     var pendingCards: Int?
+    /// When these numbers were last read from the machine; the widget shows it.
     var updatedAt: Date
+    /// The machine they came from, as the app's home keys it (`host:port`, `#session` for a
+    /// named session): where the widget's own refresh asks. Nil in an older snapshot.
+    var hostKey: String?
 
     var apmText: String? { AgentActivityState.apmText(apm) }
 
@@ -93,6 +97,9 @@ struct WidgetSnapshot: Codable, Equatable {
         guard let data = try? JSONEncoder().encode(self) else { return }
         defaults?.set(data, forKey: Self.key)
     }
+
+    /// Numbers older than this are drawn as stale (the "updated" time turns amber).
+    static let staleAfter: TimeInterval = 30 * 60
 
     /// The same snapshot apart from when it was taken: what decides whether widgets reload.
     func sameContent(as other: WidgetSnapshot?) -> Bool {

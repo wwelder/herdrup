@@ -5,8 +5,9 @@ import WidgetKit
 /// the owner, and every account's usage, one row per provider with a small cell per account
 /// (percent used and its own reset). A tap opens the Feed.
 ///
-/// It shows the last `WidgetSnapshot` the app or the notification service saved; a widget
-/// cannot reach the machine itself. Both reload the timeline when they save.
+/// It shows the last `WidgetSnapshot`: the app saves one from every poll while it is open,
+/// and each timeline reload fetches a fresh one itself (`WidgetRefresh`). The "updated" time
+/// under the numbers says when they were read, amber once they are half an hour old.
 struct HerdWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "HerdWidget", provider: Provider()) { entry in
@@ -30,11 +31,18 @@ struct HerdWidget: Widget {
             completion(Entry(date: .now, snapshot: context.isPreview ? .sample : WidgetSnapshot.load()))
         }
 
-        /// The app and the notification service reload it when the numbers move; the
-        /// quarter-hour refresh only keeps the time to each reset current.
+        /// Every reload reads the machine (`WidgetRefresh`) and asks for the next in 15 min,
+        /// the most iOS grants a widget; it decides the real pace from its daily budget. A second
+        /// entry turns the "updated" time amber if no reload comes before the numbers go stale.
         func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
-            completion(Timeline(entries: [Entry(date: .now, snapshot: WidgetSnapshot.load())],
-                                policy: .after(.now.addingTimeInterval(15 * 60))))
+            Task {
+                let snapshot = await WidgetRefresh.snapshot()
+                var entries = [Entry(date: .now, snapshot: snapshot)]
+                if let stale = snapshot.map({ $0.updatedAt.addingTimeInterval(WidgetSnapshot.staleAfter) }), stale > .now {
+                    entries.append(Entry(date: stale, snapshot: snapshot))
+                }
+                completion(Timeline(entries: entries, policy: .after(.now.addingTimeInterval(15 * 60))))
+            }
         }
     }
 }
@@ -53,6 +61,7 @@ private struct HerdWidgetView: View {
                             Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text)
                             Metric(label: "Cards", value: snapshot.pendingCards.map(String.init),
                                    color: cardsColor(snapshot))
+                            Updated(at: snapshot.updatedAt, now: now)
                         }
                         .frame(width: 64, alignment: .leading)
                         Usage(snapshot: snapshot, now: now, wide: true)
@@ -61,6 +70,9 @@ private struct HerdWidgetView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         HStack(alignment: .top) {
                             Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text, size: 22)
+                            Spacer(minLength: 4)
+                            // No row to spare below the usage: the time sits between the two numbers.
+                            Updated(at: snapshot.updatedAt, now: now).padding(.top, 2)
                             Spacer(minLength: 4)
                             Metric(label: "Cards", value: snapshot.pendingCards.map(String.init),
                                    color: cardsColor(snapshot), size: 22)
@@ -80,6 +92,19 @@ private struct HerdWidgetView: View {
 
     private func cardsColor(_ snapshot: WidgetSnapshot) -> Color {
         (snapshot.pendingCards ?? 0) > 0 ? WidgetPalette.waiting : WidgetPalette.textFaint
+    }
+}
+
+/// When the numbers were read from the machine: "13:42", amber once stale.
+private struct Updated: View {
+    let at: Date
+    let now: Date
+
+    var body: some View {
+        Text(at, style: .time)
+            .font(WidgetFont.plex(9))
+            .foregroundStyle(now.timeIntervalSince(at) >= WidgetSnapshot.staleAfter ? WidgetPalette.waiting : WidgetPalette.textFaint)
+            .lineLimit(1).minimumScaleFactor(0.7)
     }
 }
 

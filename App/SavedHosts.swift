@@ -234,7 +234,7 @@ final class SavedHostsStore: ObservableObject {
     }
 
     private static func wipeContentCache(_ host: SavedHost) {
-        #if !HERDR_SHARE_EXTENSION
+        #if !HERDR_SHARE_EXTENSION && !HERDR_WIDGET_EXTENSION
         AppContentCache.wipe(machine: host)
         #endif
     }

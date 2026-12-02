@@ -214,7 +214,15 @@ public actor HerdrClient {
     /// `APIError` on an older daemon that lacks the method, so callers that want a
     /// quiet degrade use `try?`.
     public func accountsList() async throws -> [CredentialAccount] {
-        try await call("accounts.list", EmptyParams(), as: AccountsListResult.self).accounts
+        try await machineNumbers().accounts
+    }
+
+    /// What the home-screen widget shows, from one `accounts.list`: every account's usage,
+    /// the machine's APM and its waiting Feed cards (the Live Activity's figures). APM and
+    /// cards are nil from a daemon older than that.
+    public func machineNumbers() async throws -> MachineNumbers {
+        let result = try await call("accounts.list", EmptyParams(), as: AccountsListResult.self)
+        return MachineNumbers(accounts: result.accounts, apm: result.apm, pendingCards: result.pendingCards)
     }
 
     /// Feature flags from the daemon's `ping` result. `nil` capabilities means an
