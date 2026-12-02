@@ -217,12 +217,11 @@ public actor HerdrClient {
         try await machineNumbers().accounts
     }
 
-    /// What the home-screen widget shows, from one `accounts.list`: every account's usage,
-    /// the machine's APM and its waiting Feed cards (the Live Activity's figures). APM and
-    /// cards are nil from a daemon older than that.
+    /// What the home-screen widget shows, from one `accounts.list`: every account's usage and
+    /// the machine's APM (the Live Activity's figure; nil from an older daemon).
     public func machineNumbers() async throws -> MachineNumbers {
         let result = try await call("accounts.list", EmptyParams(), as: AccountsListResult.self)
-        return MachineNumbers(accounts: result.accounts, apm: result.apm, pendingCards: result.pendingCards)
+        return MachineNumbers(accounts: result.accounts, apm: result.apm)
     }
 
     /// Feature flags from the daemon's `ping` result. `nil` capabilities means an

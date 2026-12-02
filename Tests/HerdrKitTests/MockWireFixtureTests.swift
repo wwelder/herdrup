@@ -291,18 +291,16 @@ final class MockWireFixtureTests: XCTestCase {
     /// usage block (both percents + plan + resets_at), an exhausted account
     /// (active:false, 100%), tier-only usage (no percent), and no usage at all —
     /// each optional field must decode to nil rather than fail.
-    /// The widget's one call: usage, APM and cards from the same answer; a daemon without
-    /// the two new fields leaves them nil instead of failing the accounts.
-    func testMachineNumbersCarryAPMAndCards() async throws {
+    /// The widget's one call: usage and APM from the same answer; a daemon without the new
+    /// field leaves it nil instead of failing the accounts.
+    func testMachineNumbersCarryAPM() async throws {
         let numbers = try await HerdrClient(transport: FixtureTransport()).machineNumbers()
         XCTAssertEqual(numbers.accounts.count, 4)
         XCTAssertEqual(numbers.apm, 21.6)
-        XCTAssertEqual(numbers.pendingCards, 3)
-        let older = MockWireFixtures.accountsList.replacingOccurrences(of: #","apm":21.6,"pending_cards":3"#, with: "")
+        let older = MockWireFixtures.accountsList.replacingOccurrences(of: #","apm":21.6"#, with: "")
         XCTAssertNotEqual(older, MockWireFixtures.accountsList)
         let decoded = try JSONDecoder().decode(Envelope.self, from: Data(older.utf8)).result
         XCTAssertNil(decoded.apm)
-        XCTAssertNil(decoded.pendingCards)
         XCTAssertEqual(decoded.accounts.count, 4)
     }
 

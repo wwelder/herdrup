@@ -189,6 +189,7 @@ struct RootView: View {
                 onDisconnect: { disconnect() },
                 host: credentials.host,
                 hostKey: SessionChoice.storeKey(credentials),
+                widgetMachine: SessionChoice.widgetKey(credentials),
                 session: credentials.session,
                 onSwitchSession: { switchSession(to: $0) },
                 sessionCache: sessionCache,
@@ -1776,6 +1777,8 @@ struct TerminalHomeView: View {
     /// Canonical `host:port` key that scopes saved terminals to THIS connection (a terminal is a pane
     /// on one daemon). Empty only in the DEBUG mock, which has no real terminals.
     var hostKey: String = ""
+    /// `user@host:port#session`: where the home-screen widget's own refresh asks (WidgetRefresh).
+    var widgetMachine: String = ""
     /// The herdr session this home shows (#347); nil is the default session.
     var session: String? = nil
     /// Switch the app to another herdr session on this machine (nil = default).
@@ -1817,7 +1820,7 @@ struct TerminalHomeView: View {
     /// SwiftUI to lay the moving list out again.
     @State private var displayedRoster = AgentRosterSnapshot()
     /// The last `accounts.list` answer, for the home-screen widgets (`syncWidgets`).
-    @State private var machineNumbers: MachineNumbers?
+    @State private var machineNumbers: (numbers: MachineNumbers, readAt: Date)?
     @State private var pendingRoster = AgentRosterPendingBuffer()
     @State private var rosterLoadGate = AgentRosterLoadGateBuffer()
     @State private var rosterScroll = AgentRosterScrollBuffer()
@@ -3652,7 +3655,8 @@ struct TerminalHomeView: View {
     /// together (WidgetSync skips unchanged snapshots).
     private func syncWidgets() {
         guard let machineNumbers else { return }
-        WidgetSync.update(machineNumbers, hostKey: hostKey, liveAPM: LiveActivityController.shared.apm)
+        WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine,
+                          liveAPM: LiveActivityController.shared.apm)
     }
 
     /// The connected session's name as the pills show it.
@@ -4985,7 +4989,7 @@ struct TerminalHomeView: View {
             if let numbers = await accountsFetch.value {
                 guard rosterLoadGate.accepts(loadToken) else { return }
                 let fetchedAccounts = numbers.accounts
-                machineNumbers = numbers
+                machineNumbers = (numbers, Date())
                 syncWidgets()
                 // Replayed again: live updates may have landed during this await.
                 receiveRoster(agents: liveEvents.ledger.replay(onto: listing.agents, after: liveMark),

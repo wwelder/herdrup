@@ -63,9 +63,9 @@ struct WidgetSnapshot: Codable, Equatable {
     var pendingCards: Int?
     /// When these numbers were last read from the machine; the widget shows it.
     var updatedAt: Date
-    /// The machine they came from, as the app's home keys it (`host:port`, `#session` for a
-    /// named session): where the widget's own refresh asks. Nil in an older snapshot.
-    var hostKey: String?
+    /// The machine they came from, `user@host:port#session` (`SessionChoice.widgetKey`): where
+    /// the widget's own refresh asks. Nil in an older snapshot.
+    var machine: String?
 
     var apmText: String? { AgentActivityState.apmText(apm) }
 
@@ -100,11 +100,4 @@ struct WidgetSnapshot: Codable, Equatable {
 
     /// Numbers older than this are drawn as stale (the "updated" time turns amber).
     static let staleAfter: TimeInterval = 30 * 60
-
-    /// The same snapshot apart from when it was taken: what decides whether widgets reload.
-    func sameContent(as other: WidgetSnapshot?) -> Bool {
-        guard var other else { return false }
-        other.updatedAt = updatedAt
-        return other == self
-    }
 }

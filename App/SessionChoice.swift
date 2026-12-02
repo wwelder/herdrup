@@ -15,6 +15,11 @@ enum SessionChoice {
         "\(username)@\(HostKey.canonical(host: host, port: port))"
     }
 
+    /// The machine and session as the home-screen widget records them: `user@host:port#session`.
+    static func widgetKey(_ creds: SSHCredentials) -> String {
+        machineKey(creds) + (creds.session.map { "#" + $0 } ?? "")
+    }
+
     static func remembered(for creds: SSHCredentials) -> String? {
         let all = ShareStorage.defaults.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
         guard let name = all[machineKey(creds)], CitadelTransport.isSessionName(name) else { return nil }

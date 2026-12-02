@@ -637,12 +637,10 @@ public struct ProviderUsage: Equatable, Sendable {
 public struct MachineNumbers: Sendable {
     public let accounts: [CredentialAccount]
     public let apm: Double?
-    public let pendingCards: Int?
 
-    public init(accounts: [CredentialAccount], apm: Double?, pendingCards: Int?) {
+    public init(accounts: [CredentialAccount], apm: Double?) {
         self.accounts = accounts
         self.apm = apm
-        self.pendingCards = pendingCards
     }
 }
 

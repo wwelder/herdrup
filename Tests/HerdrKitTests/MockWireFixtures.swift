@@ -63,7 +63,7 @@ enum MockWireFixtures {
       {"id":"acc-claude-2","kind":"claude","label":"Claude Pro (personal)","active":false,"email":"personal@example.com","usage":{"primary_used_percent":100,"secondary_used_percent":100,"plan":"Pro"}},
       {"id":"acc-codex-1","kind":"codex","label":"Codex (team)","active":true,"email":"team@example.com","usage":{"tier":"Plus"}},
       {"id":"acc-kimi-1","kind":"kimi","label":"Kimi","active":true}
-    ],"apm":21.6,"pending_cards":3}}
+    ],"apm":21.6}}
     """#
 
     /// A `gram.list` owner view for the Gram-page mock render: the sample conversation of the

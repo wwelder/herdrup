@@ -55,14 +55,4 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(rows[1].accounts.first?.providerTitle, "Codex")
         XCTAssertEqual(rows.map { $0.accounts[0].providerTag }, ["cl", "cx", "agy"])
     }
-
-    func testSameContentIgnoresOnlyTheTimestamp() {
-        let a = WidgetSnapshot(apm: 1, usage: [], pendingCards: 0, updatedAt: now)
-        var b = a
-        b.updatedAt = now.addingTimeInterval(60)
-        XCTAssertTrue(a.sameContent(as: b))
-        b.pendingCards = 1
-        XCTAssertFalse(a.sameContent(as: b))
-        XCTAssertFalse(a.sameContent(as: nil))
-    }
 }

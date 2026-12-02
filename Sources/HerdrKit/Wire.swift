@@ -617,12 +617,6 @@ struct AccountsListResult: Decodable {
     let accounts: [CredentialAccount]
     /// Added for the home-screen widget; nil from an older daemon.
     var apm: Double?
-    var pendingCards: Int?
-
-    enum CodingKeys: String, CodingKey {
-        case accounts, apm
-        case pendingCards = "pending_cards"
-    }
 }
 
 // MARK: - Reads
