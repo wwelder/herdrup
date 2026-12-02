@@ -486,7 +486,7 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     func settleAgentVoice(pane: String) async {
         guard let command = Self.agentVoiceCommand(pane: pane, session: credentials.session,
                                                    script: Self.agentVoiceSettleScript),
-              let output = try? await connectedClient().executeCommandStream(command) else { return }
+              let output = try? await backend.execute(command) else { return }
         do { for try await _ in output {} } catch {}
     }
 
