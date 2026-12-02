@@ -26,6 +26,22 @@ struct WidgetSnapshot: Codable, Equatable {
 
         var usedPercent: Double { 100 - remainingPercent }
         var title: String { name ?? provider.capitalized }
+        /// The account within its provider: "qi" for "Claude qi" (the whole name otherwise).
+        var shortName: String {
+            let words = title.split(separator: " ")
+            guard words.count > 1, words[0].lowercased() == provider.lowercased() else { return title }
+            return words.dropFirst().joined(separator: " ")
+        }
+        /// The provider as a row label: "Claude", "Codex", "agy".
+        var providerTitle: String { provider == "agy" ? "agy" : provider.capitalized }
+        /// The provider where a word does not fit (the small widget): "cl", "cx", "agy".
+        var providerTag: String {
+            switch provider {
+            case "claude": return "cl"
+            case "codex": return "cx"
+            default: return String(provider.prefix(3))
+            }
+        }
 
         /// Time to the reset, in one unit: "45m", "5h", "1.3d" (days as `ai-usage` prints them).
         /// Nil when unknown or past.
@@ -45,6 +61,22 @@ struct WidgetSnapshot: Codable, Equatable {
     var updatedAt: Date
 
     var apmText: String? { AgentActivityState.apmText(apm) }
+
+    /// The accounts one row per provider, in the machine's order: Claude's, Codex's, agy's.
+    var usageByProvider: [(provider: String, accounts: [Usage])] {
+        var rows: [(provider: String, accounts: [Usage])] = []
+        for account in usage {
+            if let i = rows.firstIndex(where: { $0.provider == account.provider }) {
+                rows[i].accounts.append(account)
+            } else {
+                rows.append((account.provider, [account]))
+            }
+        }
+        return rows
+    }
+
+    /// The account closest to its limit: the one reset time the widget shows.
+    var nearestLimit: Usage? { usage.max { $0.usedPercent < $1.usedPercent } }
 
     /// A tap opens the Feed, where the pending cards are.
     var tapURL: URL { AgentActivityDeepLink.feedURL(card: nil) }
