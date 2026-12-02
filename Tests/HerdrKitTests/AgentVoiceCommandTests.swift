@@ -68,10 +68,10 @@ final class AgentVoiceCommandTests: XCTestCase {
     func testTranscribeHandsOverExactlyTheCountedAudioAndPrintsTheWords() throws {
         XCTAssertTrue(CitadelTransport.isShellLiteral(
             String(CitadelTransport.transcribeCommand.dropFirst("/bin/sh -c '".count).dropLast())))
-        // The fake reports how many bytes it was given; stdin stays open past the audio,
-        // as the app's exec channel does, so only the count can end it.
-        // It is also told the count, to refuse a recording that arrives short of it.
-        try fake("herdrup-transcribe", #"printf "heard %s bytes of %s\n" "$(wc -c | tr -d " ")" "$1""#)
+        // The fake takes the count it is told and reports how much of it arrived; stdin
+        // stays open past the audio, as the app's exec channel does, so only the count
+        // can end it.
+        try fake("herdrup-transcribe", #"printf "heard %s bytes of %s\n" "$(head -c "$1" | wc -c | tr -d " ")" "$1""#)
         let (status, stdout) = try transcribe(stdin: Data("32000\n".utf8) + Data(repeating: 7, count: 32_000) + Data("left over".utf8))
         XCTAssertEqual(status, 0)
         XCTAssertEqual(stdout, "heard 32000 bytes of 32000\n")

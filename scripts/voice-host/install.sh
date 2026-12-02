@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes this Linux machine herdrup's voice host: a Whisper service on 127.0.0.1:8178 and
 # the `herdrup-transcribe` command the app runs over SSH. Run as the user herdr runs as.
-# Needs uv, curl and systemd; an NVIDIA GPU is used when there is one. See docs/voice.md.
+# Needs uv, python3 and systemd; an NVIDIA GPU is used when there is one. See docs/voice.md.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dir="$HOME/.local/share/herdrup-stt"

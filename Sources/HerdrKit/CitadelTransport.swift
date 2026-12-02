@@ -47,6 +47,29 @@ final class FirstPastThePost: @unchecked Sendable {
     }
 }
 
+/// Hands a race's continuation to a runner that can finish before the continuation exists
+/// (a cancel). `FirstPastThePost` still decides who may resume; this only bridges the order.
+final class LateContinuation<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var early: Result<T, Error>?
+    func set(_ continuation: CheckedContinuation<T, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let early { continuation.resume(with: early) } else { self.continuation = continuation }
+    }
+    func resume(with result: Result<T, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let continuation {
+            continuation.resume(with: result)
+            self.continuation = nil
+        } else {
+            early = result
+        }
+    }
+}
+
 public actor CitadelTransport: HerdrTransport, MachineFederationTransport, SessionListingTransport {
     private let credentials: SSHCredentials
     /// The SSH connection one-off requests share. Siblings made with
@@ -529,12 +552,13 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     /// with the audio's byte count, then that much 16 kHz mono s16le PCM; stdout is what
     /// was said, from the machine's `herdrup-transcribe`. Exits 127 on a machine without it.
     /// The count is there because finishing stdin closes this exec channel
-    /// (`CitadelRequestLink`), reply and all: the command must know the audio's end itself.
-    /// The transcriber gets it too, so a recording cut short by a dropped or closed
-    /// connection is refused there instead of transcribed for nobody.
+    /// (`CitadelRequestLink`), reply and all: the transcriber must know the audio's end
+    /// itself. It becomes the channel's own process (`exec`), so the end of its input is
+    /// this connection closing: a recording cut short is not passed on, and one given up
+    /// on while the machine works on it is dropped there (scripts/voice-host).
     /// `~/.local/bin` is added because an exec's PATH often lacks it.
     static let transcribeCommand =
-        #"/bin/sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v herdrup-transcribe >/dev/null || exit 127; read n; head -c "$n" | herdrup-transcribe "$n"'"#
+        #"/bin/sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v herdrup-transcribe >/dev/null || exit 127; read n; exec herdrup-transcribe "$n"'"#
 
     /// What was said in `pcm` (16 kHz mono s16le), or nil when this machine is not a voice
     /// host. Throws the machine's note when its transcriber fails, `DeadlineExceeded` when
@@ -1406,8 +1430,9 @@ actor SSHConnectionCore {
             method = .passwordBased(username: credentials.username, password: password)
         }
         // A client that resolves after a concurrent close() is reaped by the
-        // generation check in connectedClient() (the only publisher of `self.client`),
-        // so no cancellation handling is needed here.
+        // generation check in connectedClient() (the only publisher of `self.client`).
+        // A caller that connects for itself (`dedicatedChannel`) and is cancelled is let
+        // go at once, below.
         // RACE THE HANDSHAKE AGAINST A CLOCK. Without this an unroutable address —
         // a Tailscale host reached from a device that is not on the tailnet — hangs
         // at the TCP layer until the OS gives up (~75s on iOS). That is not
@@ -1438,20 +1463,24 @@ actor SSHConnectionCore {
         let work = Task<SSHClient, Error> {
             try await SSHClient.connect(to: settings)
         }
+        // Exactly one of the three runners (the handshake, the clock, the caller's
+        // cancel) may resume the continuation; resuming twice is undefined behaviour,
+        // not a recoverable error.
+        let settled = FirstPastThePost()
+        let cancelled = LateContinuation<SSHClient>()
         do {
-            return try await withCheckedThrowingContinuation { continuation in
-                // Exactly one of the two branches may resume the continuation;
-                // resuming twice is undefined behaviour, not a recoverable error.
-                let settled = FirstPastThePost()
+            return try await withTaskCancellationHandler {
+              try await withCheckedThrowingContinuation { continuation in
+                cancelled.set(continuation)
                 Task {
                     do {
                         let client = try await work.value
                         if settled.claim() {
                             continuation.resume(returning: client)
                         } else {
-                            // The clock already won and the caller has its error.
-                            // Close this rather than leaking a live session nobody
-                            // holds a reference to.
+                            // The clock or a cancel already won and the caller has its
+                            // error. Close this rather than leaking a live session
+                            // nobody holds a reference to.
                             try? await client.close()
                         }
                     } catch {
@@ -1470,6 +1499,13 @@ actor SSHConnectionCore {
                         onTailnet: HostEndpoint(host: host, port: 22).isTailnetAddress
                     ))
                 }
+              }
+            } onCancel: {
+                // The caller gave up on this connection: let go now. If the handshake
+                // still completes, its branch above closes the client.
+                guard settled.claim() else { return }
+                work.cancel()
+                cancelled.resume(with: .failure(CancellationError()))
             }
         } catch SSHClientError.unsupportedPasswordAuthentication {
             // The server offers no password auth (e.g. `PasswordAuthentication no`).

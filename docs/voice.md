@@ -19,9 +19,11 @@ first dictation it asks the page's machine, then every saved machine, for the co
 `herdrup-transcribe`, and remembers the machine that answers (`voice.machine` in the app's
 defaults).
 
-Contract: `herdrup-transcribe` reads 16 kHz mono s16le PCM on stdin and prints the words.
-Its one argument is the audio's byte count: an input that ends short of it was cut off (the
-phone gave up or lost its connection) and should be refused, not transcribed.
+Contract: `herdrup-transcribe <bytes>` reads that many bytes of 16 kHz mono s16le PCM on
+stdin and prints the words. The app keeps stdin open until the answer, so the end of input
+means the phone gave up or lost its connection: before the last byte the recording is cut
+off and must not be transcribed, and after it the work under way should be dropped. (Without
+the argument, ours takes all of stdin as the audio, for checks by hand.)
 It must be on the SSH account's `PATH` or in `~/.local/bin`. Any machine that provides the
 command is a voice host, whatever is behind it.
 
@@ -31,7 +33,7 @@ it through its SSH connection. A clip comes back in about half a second.
 
 ### Set up a voice host
 
-On a Linux machine with `uv`, `curl` and systemd, as the user herdr runs as:
+On a Linux machine with `uv`, `python3` and systemd, as the user herdr runs as:
 
 ```sh
 git clone https://github.com/wwelder/herdrup && sh herdrup/scripts/voice-host/install.sh
@@ -49,7 +51,7 @@ Check it:
 ```sh
 curl -s http://127.0.0.1:8178/                      # ok large-v3-turbo
 head -c 64000 /dev/zero | herdrup-transcribe        # silence: an empty line, exit 0
-~/.local/share/herdrup-stt/.venv/bin/python ~/.local/share/herdrup-stt/server.py --check
+~/.local/share/herdrup-stt/.venv/bin/python ~/.local/share/herdrup-stt/server.py --check   # also: a job given up on is dropped
 journalctl --user -u herdrup-stt -n 20
 ```
 
@@ -86,7 +88,9 @@ old machine answers "not here" and the search runs again.
 | "Couldn't reach the machine that transcribes voice." | The voice host did not answer within half a minute plus the clip's length, or the connection dropped. |
 
 While a machine transcribes, the mic is a spinner. Tap it to give up on that recording: the
-attempt's SSH connection is closed, which ends the command on the machine.
+attempt's SSH connection is closed, `herdrup-transcribe` sees its input end and hangs up on
+the service, and the service drops the job: at once while it waits for the model, and at the
+end of the 30 seconds of audio it is decoding otherwise (about a second on r2).
 
 ## Checking the path without a microphone
 

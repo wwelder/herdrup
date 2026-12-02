@@ -5,8 +5,12 @@ Listens on 127.0.0.1 only. The app reaches it through `herdrup-transcribe` over 
 connection it already has, so nothing new is open on the network.
 """
 import os
+import select
+import socket
+import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -35,11 +39,24 @@ except Exception as error:  # no GPU, or it is full
 lock = threading.Lock()
 
 
-def transcribe(pcm: bytes) -> str:
+def transcribe(pcm: bytes, gone=lambda: False):
+    """What was said, or None once `gone()` says nobody waits for it any more. That is asked
+    while the job waits for the model, and after every segment while it has it. Whisper
+    decodes 30 s of audio at a go, so a job its caller gave up on holds the next one up for
+    one such stretch at most: about a second on an RTX 4090 (measured: a clip sent right
+    after giving up on six minutes of speech came back 1 to 2 s late, not 10)."""
+    # ponytail: not killed mid-stretch. That takes inference in a process of its own, and on
+    # a GPU reloading the model after a kill costs the next job more than the second it
+    # saves. On a CPU a stretch takes many seconds: kill and reload there if that bites.
     audio = np.frombuffer(pcm[: len(pcm) & ~1], dtype=np.int16).astype(np.float32) / 32768
     if audio.size < 1600:  # under 0.1 s
         return ""
-    with lock:
+    while not lock.acquire(timeout=0.2):
+        if gone():
+            return None
+    try:
+        if gone():
+            return None
         language = None
         if LANGUAGES:
             _, _, scores = model.detect_language(audio)
@@ -49,7 +66,16 @@ def transcribe(pcm: bytes) -> str:
         segments, _ = model.transcribe(
             audio, language=language, vad_filter=True, condition_on_previous_text=False,
             initial_prompt=PROMPTS.get(language, DEFAULT_PROMPT))
-        return "".join(segment.text for segment in segments).strip()
+        words = []
+        if gone():  # left while the audio was prepared: decode nothing
+            return None
+        for segment in segments:  # a generator: decoding happens here, stretch by stretch
+            words.append(segment.text)
+            if gone():
+                return None
+        return "".join(words).strip()
+    finally:
+        lock.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -64,26 +90,79 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.reply(200, f"ok {MODEL}\n")
 
+    def gone(self) -> bool:
+        """The client hung up. It sends nothing after its request, so anything to read on
+        its socket is the end of it."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
-        if self.headers.get("X-Audio-Bytes") not in (None, str(length)):
-            self.reply(400, "The recording arrived incomplete.\n")  # its sender has hung up
-            return
         if not 0 < length <= MAX_BYTES:
             self.reply(413, "Send between 0.1 s and ten minutes of audio.\n")
             return
+        pcm = self.rfile.read(length)
+        if len(pcm) != length:  # the sender went away mid-upload
+            return
         try:
-            self.reply(200, transcribe(self.rfile.read(length)) + "\n")
+            text = transcribe(pcm, self.gone)
         except Exception as error:
             self.reply(500, f"Transcription failed: {error}\n")
+            return
+        if text is not None:  # None: dropped, there is nobody to tell
+            try:
+                self.reply(200, text + "\n")
+            except OSError:  # gone in this very moment
+                pass
 
     def log_message(self, *_) -> None:  # the journal needs no line per request
         pass
 
 
 def demo() -> None:
-    """`server.py --check`: silence gives no words, and the model answers."""
+    """`server.py --check`: silence gives no words, and a job its caller gave up on is
+    dropped, under way and in the queue, through `herdrup-transcribe` as the app runs it."""
     assert transcribe(bytes(32_000)) == "", "silence must not transcribe to words"
+    noise = os.urandom(32_000 * 30)
+    assert transcribe(noise, gone=lambda: True) is None, "a job nobody waits for ran to its end"
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "herdrup-transcribe")
+    wrapper = beside if os.path.exists(beside) else os.path.expanduser("~/.local/bin/herdrup-transcribe")
+
+    def call(*count):
+        """The wrapper with its input held open, the way the app's SSH channel holds it."""
+        return subprocess.Popen(
+            [sys.executable, wrapper, *count], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={**os.environ, "HERDRUP_STT_PORT": str(server.server_port)})
+
+    silence = bytes(64_000)
+    answered = call(str(len(silence)))
+    answered.stdin.write(silence)
+    answered.stdin.flush()
+    assert answered.stdout.read() == b"\n" and answered.wait() == 0, "a counted recording got no answer"
+
+    cut_off = call(str(len(silence)))
+    cut_off.stdin.write(silence[:1000])
+    cut_off.stdin.close()
+    assert cut_off.wait() != 0 and cut_off.stdout.read() == b"", "a recording cut short was passed on"
+
+    with lock:  # the model is busy, so the next job waits its turn
+        idle = threading.active_count()
+        queued = call(str(len(noise)))
+        queued.stdin.write(noise)
+        queued.stdin.flush()
+        time.sleep(0.5)
+        assert threading.active_count() == idle + 1, "the job never reached the service"
+        queued.stdin.close()  # the caller gives up
+        assert queued.wait(timeout=2) != 0
+        time.sleep(0.5)
+        assert threading.active_count() == idle, "a job its caller gave up on stayed in the queue"
+    server.shutdown()
     print("ok")
 
 
