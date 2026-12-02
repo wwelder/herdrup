@@ -188,6 +188,8 @@ final class SavedHostsStore: ObservableObject {
         hosts[i].nickname = n.isEmpty ? nil : n
         hosts[i].authKind = newKind
         persist()
+        // Pointed at another machine (or account): what the old one showed is not this one's.
+        if h != existing.host || u != existing.username { Self.wipeContentCache(existing) }
         return true
     }
 
@@ -226,7 +228,15 @@ final class SavedHostsStore: ObservableObject {
               passwordKeychain.delete(account: host.account) else { return false }
         hosts.removeAll { $0.id == host.id }
         persist()
+        // A forgotten machine leaves nothing it showed behind (agents, chats, Gram, screens).
+        Self.wipeContentCache(host)
         return true
+    }
+
+    private static func wipeContentCache(_ host: SavedHost) {
+        #if !HERDR_SHARE_EXTENSION
+        AppContentCache.wipe(machine: host)
+        #endif
     }
 
     /// The secret this device holds for `host`, whichever kind it is.
@@ -284,8 +294,13 @@ final class SavedHostsStore: ObservableObject {
         for machine in fresh {
             if let secret = machine.secret, !store(machine.host).save(account: machine.host.account, secret: secret) { return false }
         }
+        let previous = hosts
         hosts = staged
         persist()
+        // A machine the download removed, or moved to another address, leaves nothing it
+        // showed behind (`AppContentCache` keys by user@host:port), as `delete` does.
+        let kept = Set(staged.map { "\($0.username)@\($0.host)" })
+        for old in previous where !kept.contains("\(old.username)@\(old.host)") { Self.wipeContentCache(old) }
         return true
     }
 

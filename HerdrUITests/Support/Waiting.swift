@@ -68,3 +68,15 @@ extension XCUIElement {
         }
     }
 }
+
+/// `waitForExistence(timeout:)` and `waitForNonExistence(timeout:)` without their blind first
+/// second: these check at once, then every 0.2 s (`poll`). From upstream (#674's tests use them).
+extension XCUIElement {
+    func exists(within timeout: TimeInterval) -> Bool {
+        poll(timeout, every: 0.2) { exists }
+    }
+
+    func gone(within timeout: TimeInterval) -> Bool {
+        poll(timeout, every: 0.2) { !exists }
+    }
+}
