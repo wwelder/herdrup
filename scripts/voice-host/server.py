@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""herdrup speech-to-text: POST 16 kHz mono s16le PCM, get the text back.
+
+Listens on 127.0.0.1 only. The app reaches it through `herdrup-transcribe` over the SSH
+connection it already has, so nothing new is open on the network.
+"""
+import os
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+from faster_whisper import WhisperModel
+
+PORT = int(os.environ.get("HERDRUP_STT_PORT", "8178"))
+MODEL = os.environ.get("HERDRUP_STT_MODEL", "large-v3-turbo")
+# The languages spoken to it. Whisper hears a short clip as some third language now and
+# then; with this list it only chooses among these. Empty means any language.
+LANGUAGES = [code for code in os.environ.get("HERDRUP_STT_LANGUAGES", "en,zh").split(",") if code]
+# Spelling hints: Whisper writes names the way its prompt does. The Chinese one also keeps
+# the output in simplified characters.
+VOCABULARY = os.environ.get(
+    "HERDRUP_STT_VOCABULARY",
+    "herdr, herdrup, Gram, Feed, Claude, Codex, TestFlight, GitHub, PR, worktree, r2, mini1, mini2, penthouse")
+PROMPTS = {"zh": f"以下是普通话的句子，夹杂英文技术词汇，比如 {VOCABULARY}。"}
+DEFAULT_PROMPT = f"Notes for coding agents: {VOCABULARY}."
+MAX_BYTES = 32_000 * 600  # ten minutes of audio
+
+try:
+    model = WhisperModel(MODEL, device="cuda", compute_type="float16")
+except Exception as error:  # no GPU, or it is full
+    print(f"GPU unavailable ({error}); transcribing on the CPU", file=sys.stderr, flush=True)
+    model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+# ponytail: one transcription at a time; one owner dictates one clip at a time.
+lock = threading.Lock()
+
+
+def transcribe(pcm: bytes, gone=lambda: False):
+    """What was said, or None once `gone()` says nobody waits for it any more. That is asked
+    while the job waits for the model, and after every segment while it has it. Whisper
+    decodes 30 s of audio at a go, so a job its caller gave up on holds the next one up for
+    one such stretch at most: about a second on an RTX 4090 (measured: a clip sent right
+    after giving up on six minutes of speech came back 1 to 2 s late, not 10)."""
+    # ponytail: not killed mid-stretch. That takes inference in a process of its own, and on
+    # a GPU reloading the model after a kill costs the next job more than the second it
+    # saves. On a CPU a stretch takes many seconds: kill and reload there if that bites.
+    audio = np.frombuffer(pcm[: len(pcm) & ~1], dtype=np.int16).astype(np.float32) / 32768
+    if audio.size < 1600:  # under 0.1 s
+        return ""
+    while not lock.acquire(timeout=0.2):
+        if gone():
+            return None
+    try:
+        if gone():
+            return None
+        language = None
+        if LANGUAGES:
+            _, _, scores = model.detect_language(audio)
+            scores = dict(scores)
+            language = max(LANGUAGES, key=lambda code: scores.get(code, 0.0))
+        # The VAD drops silence, which Whisper would otherwise turn into made-up words.
+        segments, _ = model.transcribe(
+            audio, language=language, vad_filter=True, condition_on_previous_text=False,
+            initial_prompt=PROMPTS.get(language, DEFAULT_PROMPT))
+        words = []
+        if gone():  # left while the audio was prepared: decode nothing
+            return None
+        for segment in segments:  # a generator: decoding happens here, stretch by stretch
+            words.append(segment.text)
+            if gone():
+                return None
+        return "".join(words).strip()
+    finally:
+        lock.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status: int, text: str) -> None:
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.reply(200, f"ok {MODEL}\n")
+
+    def gone(self) -> bool:
+        """The client hung up. It sends nothing after its request, so anything to read on
+        its socket is the end of it."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= MAX_BYTES:
+            self.reply(413, "Send between 0.1 s and ten minutes of audio.\n")
+            return
+        pcm = self.rfile.read(length)
+        if len(pcm) != length:  # the sender went away mid-upload
+            return
+        try:
+            text = transcribe(pcm, self.gone)
+        except Exception as error:
+            self.reply(500, f"Transcription failed: {error}\n")
+            return
+        if text is not None:  # None: dropped, there is nobody to tell
+            try:
+                self.reply(200, text + "\n")
+            except OSError:  # gone in this very moment
+                pass
+
+    def log_message(self, *_) -> None:  # the journal needs no line per request
+        pass
+
+
+def demo() -> None:
+    """`server.py --check`: silence gives no words, and a job its caller gave up on is
+    dropped, under way and in the queue, through `herdrup-transcribe` as the app runs it."""
+    assert transcribe(bytes(32_000)) == "", "silence must not transcribe to words"
+    noise = os.urandom(32_000 * 30)
+    assert transcribe(noise, gone=lambda: True) is None, "a job nobody waits for ran to its end"
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "herdrup-transcribe")
+    wrapper = beside if os.path.exists(beside) else os.path.expanduser("~/.local/bin/herdrup-transcribe")
+
+    def call(*count):
+        """The wrapper with its input held open, the way the app's SSH channel holds it."""
+        return subprocess.Popen(
+            [sys.executable, wrapper, *count], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={**os.environ, "HERDRUP_STT_PORT": str(server.server_port)})
+
+    silence = bytes(64_000)
+    answered = call(str(len(silence)))
+    answered.stdin.write(silence)
+    answered.stdin.flush()
+    assert answered.stdout.read() == b"\n" and answered.wait() == 0, "a counted recording got no answer"
+
+    cut_off = call(str(len(silence)))
+    cut_off.stdin.write(silence[:1000])
+    cut_off.stdin.close()
+    assert cut_off.wait() != 0 and cut_off.stdout.read() == b"", "a recording cut short was passed on"
+
+    with lock:  # the model is busy, so the next job waits its turn
+        idle = threading.active_count()
+        queued = call(str(len(noise)))
+        queued.stdin.write(noise)
+        queued.stdin.flush()
+        time.sleep(0.5)
+        assert threading.active_count() == idle + 1, "the job never reached the service"
+        queued.stdin.close()  # the caller gives up
+        assert queued.wait(timeout=2) != 0
+        time.sleep(0.5)
+        assert threading.active_count() == idle, "a job its caller gave up on stayed in the queue"
+    server.shutdown()
+    print("ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check"]:
+        demo()
+    else:
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

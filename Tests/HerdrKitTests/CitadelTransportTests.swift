@@ -38,7 +38,7 @@ final class CitadelTransportTests: XCTestCase {
     /// test would be asserting something the environment cannot produce.
     func testConnectFailsWithinTheBudgetAgainstABlackHoleAddress() async throws {
         let host = "100.64.0.1"   // CGNAT, and a tailnet address: exercises both halves
-        try XCTSkipUnless(Self.blackHoles(host: host),
+        try XCTSkipUnless(Self.cgnatBlackHoles,
                           "\(host) does not black-hole in this environment; nothing to bound")
 
         let creds = SSHCredentials(
@@ -64,6 +64,32 @@ final class CitadelTransportTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 10,
                           "the connect budget did not bound the wait")
     }
+
+    /// A transcription has a connection of its own (`CitadelTransport.transcribe`). Given
+    /// up on while that connection is still being set up, it lets go at once instead of
+    /// waiting out the connect budget.
+    func testACancelDuringConnectionSetupEndsATranscriptionAtOnce() async throws {
+        let host = "100.64.0.1"
+        try XCTSkipUnless(Self.cgnatBlackHoles,
+                          "\(host) does not black-hole in this environment; nothing to cancel")
+        let transport = CitadelTransport(
+            credentials: SSHCredentials(
+                host: host, port: 22, username: "nobody", password: "nobody", remoteSocketPath: ""),
+            hostKeyPolicy: PinningHostKeyPolicy(),
+            connectTimeoutNanoseconds: 20 * 1_000_000_000)
+        let attempt = Task { try await transport.transcribe(pcm: Data(count: 64)) }
+        try await Task.sleep(for: .milliseconds(200))
+        let cancelled = Date()
+        attempt.cancel()
+        let result = await attempt.result
+        XCTAssertThrowsError(try result.get())
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 2, "the cancel waited out the connect")
+    }
+
+    /// Whether 100.64.0.1 black-holes here. Asked once for both cases above: on macOS the
+    /// probe waits out the OS's own connect timeout (about 75 s; `SO_SNDTIMEO` does not
+    /// bound a connect there).
+    private static let cgnatBlackHoles = blackHoles(host: "100.64.0.1")
 
     /// Independent of the transport: does a raw TCP connect to this address hang?
     private static func blackHoles(host: String) -> Bool {

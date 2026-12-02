@@ -5833,6 +5833,9 @@ struct TerminalPaneContent: View {
     /// Between a send while Claude has the mic and the submit: the mic is a spinner while
     /// Claude writes its last words (`submitAfterVoice`).
     @State private var voiceFinishing = false
+    /// Whether this machine can be Claude's virtual mic (`HerdrClient.hasVirtualMic`); until
+    /// it says so, and on a machine that cannot, the mic is transcribed on a saved machine.
+    @State private var machineHasVirtualMic = false
     /// Focus of the reply field, so the software keyboard can be DISMISSED — via the
     /// keyboard-toolbar chevron or a tap on the (read-only) terminal.
     @State private var replyFocused = false
@@ -5980,18 +5983,34 @@ struct TerminalPaneContent: View {
     // loop stops — instead the button ROUTES a pre-fill through the prompt-only
     // path (see the replyBar action), so it can never fall to rawKeys send_text.
     /// Claude Code's own voice for this pane (`HerdrClient.streamAgentVoice`): the mic
-    /// streams there and Claude transcribes into its prompt, for Return to send. nil hides
-    /// the mic: other agents have no dictation mode to feed (Codex's voice is a spoken
-    /// conversation, omp has none), and a federated pane is on another machine.
+    /// streams there and Claude transcribes into its prompt, for Return to send. nil leaves
+    /// the mic to `voiceTranscription`: other agents have no dictation mode to feed (Codex's
+    /// voice is a spoken conversation, omp has none), a federated pane is on another
+    /// machine, and a machine without PulseAudio or PipeWire (every Mac) has no virtual mic.
     ///
     /// Also nil on a page opened with a draft: Claude writes the spoken words into its own
     /// prompt, past the draft in this field, and Send would then submit the draft without
-    /// them. The keyboard's dictation writes into the field, after the draft.
+    /// them. Transcription writes into the field, after the draft.
     private var agentVoice: (@MainActor (AsyncStream<Data>) async throws -> Void)? {
-        guard !opensWithDraft, agent?.agent?.lowercased() == "claude",
+        guard machineHasVirtualMic, !opensWithDraft, agent?.agent?.lowercased() == "claude",
               client.canStreamAgentVoice(pane: paneID) else { return nil }
         let client = client, pane = paneID
         return { audio in try await client.streamAgentVoice(pane: pane, audio: audio) }
+    }
+    /// The mic wherever Claude's own voice is not on offer: the recording is transcribed on
+    /// a saved machine (`VoiceTranscriber`) and the words land in the reply field, whatever
+    /// the agent and whichever machine it runs on. nil (no machine to ask) leaves the mic to
+    /// on-device dictation.
+    private var voiceTranscription: (@MainActor (Data) async throws -> String)? {
+        guard VoiceTranscriber.canAsk(near: client) else { return nil }
+        let client = client
+        return { pcm in try await VoiceTranscriber.transcribe(pcm, near: client) }
+    }
+    /// Asks the machine once (the client remembers the answer). Not adopted while the mic
+    /// is live: the session under way keeps the mode it started in.
+    private func adoptVirtualMic() async {
+        let has = await client.hasVirtualMic()
+        if !replyDictating { machineHasVirtualMic = has }
     }
     /// Claude has the mic and is recording, or a send is waiting for its last words.
     private var agentVoiceLive: Bool { (replyDictating && agentVoice != nil) || voiceFinishing }
@@ -6277,6 +6296,9 @@ struct TerminalPaneContent: View {
             await refresh(listSentAfter: .now - .seconds(5))
             await deliverPrefillIfNeeded()
         }
+        .task(id: paneID) { await adoptVirtualMic() }
+        // An answer that came back mid-recording is taken up when the recording ends.
+        .onChange(of: replyDictating) { _, live in if !live { Task { await adoptVirtualMic() } } }
         .task(id: paneID) {
             // A chat page kept from the last launch says this server serves transcripts: the
             // Chat opens on it while the capability answer is out (slow-network fix 4). That
@@ -6925,14 +6947,13 @@ struct TerminalPaneContent: View {
                 ComposerAttachButton(busy: loadingReplyAttachment) { openReplyAttachSheet() }
                     .disabled(sending || autoDelivering || loadingReplyAttachment)
                     .accessibilityIdentifier("terminal-attach-button")
-                if let agentVoice {
-                    MicButton(text: $reply,
-                              isActive: isForeground && !autoDelivering, recording: $replyDictating,
-                              onStart: { ctrlArmed = false }, agentVoice: agentVoice,
-                              stopToken: voiceStopToken, finishing: voiceFinishing)
-                        .fixedSize()
-                        .disabled(sending || autoDelivering)
-                }
+                MicButton(text: $reply,
+                          isActive: isForeground && !autoDelivering, recording: $replyDictating,
+                          onStart: { ctrlArmed = false }, agentVoice: agentVoice,
+                          transcribe: voiceTranscription,
+                          stopToken: voiceStopToken, finishing: voiceFinishing)
+                    .fixedSize()
+                    .disabled(sending || autoDelivering)
                 if !hasReplyContent && !agentVoiceLive {
                     SavedPromptsMenu(onSelect: usePrompt)
                         .disabled(sending || autoDelivering || replyDictating)

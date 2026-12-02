@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""herdrup's voice: stdin is 16 kHz mono s16le PCM, stdout is what was said.
+
+The app runs this over SSH on a saved machine (docs/voice.md). It gives the audio's byte
+count as the argument and keeps its connection open until the answer. With a count, exactly
+that much is read, and the end of input after it means the caller gave up: the service is
+hung up on, and drops the job. Without a count, everything on stdin is the audio.
+"""
+import http.client
+import os
+import select
+import socket
+import sys
+import time
+
+PORT = int(os.environ.get("HERDRUP_STT_PORT", "8178"))
+LIMIT = 120  # seconds the service gets to answer
+
+
+def fail(status, note):
+    print(note, file=sys.stderr)
+    sys.exit(status)
+
+
+def read_audio(count):
+    if count is None:
+        return sys.stdin.buffer.read()
+    audio = bytearray()
+    while len(audio) < count:
+        chunk = os.read(0, min(1 << 16, count - len(audio)))
+        if not chunk:  # the caller hung up mid-upload: nothing is sent on
+            fail(1, "The recording arrived incomplete.")
+        audio += chunk
+    return bytes(audio)
+
+
+def main():
+    count = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    audio = read_audio(count)
+    here = socket.gethostname()
+    service = http.client.HTTPConnection("127.0.0.1", PORT, timeout=LIMIT)
+    try:
+        service.request("POST", "/", body=audio, headers={"Content-Type": "application/octet-stream"})
+    except ConnectionRefusedError:
+        fail(7, f"The speech-to-text service is not running on {here}. Start it with: systemctl --user start herdrup-stt")
+    except OSError as error:
+        fail(1, f"Speech to text failed on {here}: {error}")
+    # With a count, stdin is the caller's connection, silent until it ends.
+    watched = [service.sock] if count is None else [service.sock, 0]
+    deadline = time.monotonic() + LIMIT
+    while True:
+        ready, _, _ = select.select(watched, [], [], max(0, deadline - time.monotonic()))
+        if service.sock in ready:
+            break
+        if not ready:
+            fail(1, f"Speech to text on {here} gave no answer in {LIMIT} s.")
+        if not os.read(0, 1 << 16):
+            service.close()  # the service notices and drops the job
+            sys.exit(1)
+    try:
+        response = service.getresponse()
+    except (http.client.HTTPException, OSError):
+        fail(1, f"The speech-to-text service on {here} dropped the request.")
+    sys.stdout.write(response.read().decode())
+    sys.exit(0 if response.status == 200 else 22)  # 22: the service said why, on stdout
+
+
+if __name__ == "__main__":
+    main()
