@@ -108,8 +108,14 @@ final class TerminalPiP: NSObject, ObservableObject {
             context.scaleBy(x: scale, y: -scale)
             context.translateBy(x: 0, y: -(size.height - crop.height))
             // Draw what the stream wrote since the last pass, even with no screen to show it on.
+            // Under Chat the terminal is hidden (iOS 27 accessibility, `accessibilityCovered`),
+            // and a hidden layer renders transparent: shown for the capture only, unseen
+            // because nothing commits in between.
+            let covered = content.isHidden
+            if covered { content.isHidden = false }
             content.layer.displayIfNeeded()
             content.layer.render(in: context)
+            if covered { content.isHidden = true }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         guard context != nil else { return }
