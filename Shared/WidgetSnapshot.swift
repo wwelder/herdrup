@@ -1,47 +1,48 @@
 import Foundation
 
 /// What the home-screen widgets show. It is saved in the app group by whoever saw the machine
-/// last: the app, from its roster, accounts and Live Activity, or the notification service
-/// extension, from an agent alert that arrived while the app was closed. A widget cannot reach
-/// the machine itself, so this is all it has.
+/// last: the app, from its accounts, APM and Feed, or the notification service extension,
+/// from a new-card push that arrived while the app was closed. A widget cannot reach the
+/// machine itself, so this is all it has.
 ///
 /// Foundation-only, like AgentActivityState.swift beside it, so SwiftPM can test it.
+/// A snapshot an older build saved still decodes: removed keys are ignored, added ones are
+/// optional.
 struct WidgetSnapshot: Codable, Equatable {
     struct Usage: Codable, Equatable {
-        /// "claude" or "codex".
+        /// The account's kind: "claude", "codex", "agy", ...
         var provider: String
+        /// The account as the widget names it, e.g. "Claude qi"; nil in an older snapshot.
+        var name: String?
         /// Percent left in the account's tightest rate-limit window.
         var remainingPercent: Double
         /// That window's label, e.g. "5h" or "weekly".
         var window: String
         var resetsAt: Date?
+
+        var usedPercent: Double { 100 - remainingPercent }
+        var title: String { name ?? provider.capitalized }
+
+        /// Time to the reset, in one unit: "45m", "5h", "3d". Nil when unknown or past.
+        func resetText(now: Date) -> String? {
+            guard let seconds = resetsAt?.timeIntervalSince(now), seconds > 0 else { return nil }
+            if seconds < 3600 { return "\(max(1, Int(seconds / 60)))m" }
+            if seconds < 86_400 { return "\(Int(seconds / 3600))h" }
+            return "\(Int(seconds / 86_400))d"
+        }
     }
 
-    /// The agent waiting on the owner, and what it asks.
-    struct Ask: Codable, Equatable {
-        var agent: String
-        /// The lines above its menu, as herdr read them; nil when herdr could not.
-        var request: String?
-        var paneID: String
-        /// The herdr session it lives in; nil means the app's own session at the time.
-        var session: String?
-        var since: Date
-    }
-
-    var host: String
     var apm: Double?
-    var running: Int
-    var blocked: Int
+    /// Every account the machine reports usage for.
     var usage: [Usage]
-    var ask: Ask?
+    /// Feed cards waiting for the owner (the Live Activity's count); nil until first counted.
+    var pendingCards: Int?
     var updatedAt: Date
 
     var apmText: String? { AgentActivityState.apmText(apm) }
 
-    /// Where a tap goes: straight to the waiting agent to answer it, else the app.
-    var tapURL: URL {
-        AgentActivityDeepLink.url(agentID: ask?.paneID, session: ask?.session)
-    }
+    /// A tap opens the Feed, where the pending cards are.
+    var tapURL: URL { AgentActivityDeepLink.feedURL(card: nil) }
 
     static let appGroup = "group.inc.simcast.herdrup"
     private static let key = "widget.snapshot"
@@ -63,32 +64,14 @@ struct WidgetSnapshot: Codable, Equatable {
         return other == self
     }
 
-    /// Fold in an agent alert from herdr's push payload, received while the app may be closed.
-    /// `needs_input` makes that agent the one asking; `finished` or `died` for the agent that
-    /// was asking clears it. Nil when the alert is not about an agent or changes nothing.
-    static func applying(alert payload: [AnyHashable: Any], to current: WidgetSnapshot?,
+    /// Fold in a new-card push from herdr, received while the app may be closed: its
+    /// `pending_cards` is the machine's count of cards waiting. Nil when the push carries
+    /// no count (any other push, or an older herdr).
+    static func applying(push payload: [AnyHashable: Any], to current: WidgetSnapshot?,
                          now: Date) -> WidgetSnapshot? {
-        guard payload["gram"] == nil,
-              let kind = payload["kind"] as? String,
-              let paneID = payload["pane_id"] as? String, !paneID.isEmpty else { return nil }
-        let session = payload["session"] as? String
-        var next = current ?? WidgetSnapshot(host: "", apm: nil, running: 0, blocked: 0, usage: [],
-                                             ask: nil, updatedAt: now)
-        switch kind {
-        case "needs_input":
-            // Not the alert body: without a request herdr falls back to "workspace · tab".
-            let request = (payload["request"] as? String)
-                ?? (payload["herdr_ask"] as? [String: Any])?["question"] as? String
-            next.ask = Ask(agent: (payload["agent"] as? String) ?? "An agent", request: request,
-                           paneID: paneID, session: session, since: now)
-            next.blocked = max(next.blocked, 1)
-        case "finished", "died":
-            guard let ask = next.ask, ask.paneID == paneID, ask.session == session else { return nil }
-            next.ask = nil
-            next.blocked = max(next.blocked - 1, 0)
-        default:
-            return nil
-        }
+        guard payload["feed"] != nil, let pending = payload["pending_cards"] as? Int else { return nil }
+        var next = current ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: now)
+        next.pendingCards = pending
         next.updatedAt = now
         return next
     }
