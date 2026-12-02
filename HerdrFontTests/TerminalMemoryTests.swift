@@ -51,7 +51,7 @@ final class TerminalMemoryTests: XCTestCase {
     /// A pane hidden past the grace stops streaming and frees its scrollback; shown again it
     /// re-opens the stream, whose keyframe replaces the screen, and gets its ring back.
     func testAParkedPaneFreesItsScrollbackAndReseedsWhenShown() async throws {
-        let coordinator = Coordinator(client: .init(transport: MockTransport()), paneID: "w1:p1")
+        let coordinator = Coordinator(client: .init(transport: MockTransport()), paneID: "w1:p1", geometryKey: "w1:p1")
         let view = LiveTerminalView.ReadOnlyTerminalView(
             frame: CGRect(x: 0, y: 0, width: 800, height: 600), font: nil)
         coordinator.attach(LiveTerminalView.TerminalSurfaceView(terminal: view))
@@ -92,7 +92,7 @@ final class TerminalMemoryTests: XCTestCase {
         var transport = TerminalParkingMockTransport()
         transport.dropsStreams = true
         let server = transport.server
-        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1")
+        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1", geometryKey: "w1:p1")
         let view = LiveTerminalView.ReadOnlyTerminalView(
             frame: CGRect(x: 0, y: 0, width: 800, height: 600), font: nil)
         coordinator.attach(LiveTerminalView.TerminalSurfaceView(terminal: view))
@@ -119,7 +119,7 @@ final class TerminalMemoryTests: XCTestCase {
     func testUnparkingRefreshesTheBackfillOnAnOlderServer() async throws {
         let transport = TerminalParkingMockTransport()
         let server = transport.server
-        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1")
+        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1", geometryKey: "w1:p1")
         let view = LiveTerminalView.ReadOnlyTerminalView(
             frame: CGRect(x: 0, y: 0, width: 800, height: 600), font: nil)
         coordinator.attach(LiveTerminalView.TerminalSurfaceView(terminal: view))
