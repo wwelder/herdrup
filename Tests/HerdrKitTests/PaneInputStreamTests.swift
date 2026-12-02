@@ -68,6 +68,12 @@ final class InputStreamHost: @unchecked Sendable {
                 }
             },
             openLink: { command in
+                XCTFail("pane input opens shared-first (openStreamLink), not openLink: \(command)")
+                return ScriptedBridge()
+            },
+            // The pane input stream opens shared-first, with a connection of its own when
+            // the shared one is full, like every long-lived stream.
+            openStreamLink: { command in
                 XCTAssertTrue(command.contains("remote-api-bridge"), command)
                 XCTAssertFalse(command.contains("api-bridge --multi"), command)
                 let openReply = self.openReply

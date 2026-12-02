@@ -1600,6 +1600,8 @@ private final class AgentRosterLiveEventsBuffer {
     /// One coalesced event-driven reload at a time; `reloadAgain` queues exactly one more.
     var reloadTask: Task<Void, Never>?
     var reloadAgain = false
+    /// A load of this home has started. Only the first may take the connect pre-warm's list.
+    var loadStarted = false
 
     deinit { reloadTask?.cancel() }
 }
@@ -4846,8 +4848,27 @@ struct TerminalHomeView: View {
         defer {
             if rosterLoadGate.accepts(loadToken), loading { loading = false }
         }
+        // accounts.list and the once-per-home ping leave WITH agent.list, not after it:
+        // one round trip for the three instead of three in a row (~1 s on 3G). Their
+        // answers are still applied after the list's, as before. Unstructured, so a
+        // failed list returns at once instead of waiting for them.
+        let client = client
+        let accountsFetch = Task { try? await client.accountsList() }
+        let capabilitiesFetch: Task<Result<ServerCapabilities?, Error>, Never>? =
+            checkedSessionTransferCapability ? nil : Task {
+                do { return .success(try await client.serverCapabilities()) } catch { return .failure(error) }
+            }
+        // The first load of this home takes the connect pre-warm's `agent.list` (in
+        // flight, or answered within the 10 s reveal cap) instead of fetching it again:
+        // no status stream is open yet and no live update recorded, so there is nothing
+        // that list could predate. Every later load asks for a list sent after it
+        // started: polls want fresh data, the stream's start and its lifecycle events
+        // reload to learn what changed since, and the ledger replays from this start.
+        let firstLoad = !liveEvents.loadStarted
+        liveEvents.loadStarted = true
+        let sentAfter = firstLoad ? startedAt - .seconds(10) : startedAt
         do {
-            let listing = try await client.agentListing()
+            let listing = try await client.agentListing(sentAfter: sentAfter)
             guard rosterLoadGate.accepts(loadToken) else { return }
             if let origin = listing.originCapabilities {
                 setLiveEventsSupported(origin.eventsV2)
@@ -4880,7 +4901,7 @@ struct TerminalHomeView: View {
             // daemon without accounts.list, keeps the freshest successful value. The
             // post-await generation check prevents a stalled older load from replacing
             // either the visible or pending snapshot after a newer load completes.
-            if let fetchedAccounts = try? await client.accountsList() {
+            if let fetchedAccounts = await accountsFetch.value {
                 guard rosterLoadGate.accepts(loadToken) else { return }
                 // Replayed again: live updates may have landed during this await.
                 receiveRoster(agents: liveEvents.ledger.replay(onto: listing.agents, after: liveMark),
@@ -4893,9 +4914,9 @@ struct TerminalHomeView: View {
             // transfer API, and `events_v2` on a daemon whose agent.list predates
             // `origin_capabilities`. Missing capabilities on an older daemon are a
             // successful negative result; a transport error is retried on the next load.
-            if !checkedSessionTransferCapability {
+            if let capabilitiesFetch, !checkedSessionTransferCapability {
                 do {
-                    let capabilities = try await client.serverCapabilities()
+                    let capabilities = try await capabilitiesFetch.value.get()
                     guard rosterLoadGate.accepts(loadToken) else { return }
                     if listing.originCapabilities == nil {
                         setLiveEventsSupported(capabilities?.eventsV2 == true)
@@ -5058,7 +5079,11 @@ struct TerminalHomeView: View {
             liveEvents.ledger.record(update, receivedAt: now)
         }
         let latest = rosterRefreshState().latest
-        switch latest.agents.filter({ $0.session == nil }).effect(of: line, receivedAt: now) {
+        let effect = latest.agents.filter({ $0.session == nil }).effect(of: line, receivedAt: now)
+        // The list changed after any `agent.list` already sent: a page opened from the
+        // patched row must not re-resolve to the client's older cached list.
+        if line.liveUpdate != nil || effect != .ignore { client.noteAgentListChanged() }
+        switch effect {
         case .patch(let patched):
             receiveRoster(agents: patched, accounts: latest.accounts)
         case .reload:
@@ -5642,6 +5667,10 @@ struct TerminalPaneContent: View {
     /// The key row's height when it last showed: in Chat the terminal underneath keeps the
     /// height it has in Terminal view, so switching never resizes the PTY.
     @State private var keyRowHeight: CGFloat = ChatPaneLayout.lastKeyRowHeight
+    /// `transcriptCapable` has its answer (or the capability check failed).
+    @State private var capabilitiesResolved = false
+    /// The terminal has been mounted once: from then on it stays (`mountsTerminal`).
+    @State private var terminalMounted = false
     /// Per-agent push mute, toggled from the header's ⋯ menu (keyed by this pane's
     /// public id — the same id the push payload carries).
     @ObservedObject private var mute = MuteStore.shared
@@ -5807,6 +5836,21 @@ struct TerminalPaneContent: View {
         transcriptCapable && ChatPreference.hasChat(agent?.agent) && !chatModel.unsupported
     }
     private var showingChat: Bool { chatAvailable && showsChat }
+    /// The terminal is mounted only once it cannot slow what the page shows first. A page
+    /// that may open in Chat waits for the capability answer, and under Chat the terminal
+    /// waits for Chat's first page: its backfill, stream and size claim would load ahead of
+    /// the transcript on the same link (upstream #675: Chat's first page on 3G 2.95 s with
+    /// the terminal under it, 1.67 s without). Once mounted it stays under Chat, warm for the
+    /// switch back and for Picture in Picture (`TerminalPiP`), which shows the front pane's
+    /// terminal when the app leaves.
+    /// Only its first mount waits: once mounted it stays, so a first switch to Chat keeps its
+    /// scroll position, history, input sender and Picture in Picture.
+    private var mountsTerminal: Bool {
+        if terminalMounted { return true }
+        if showingChat { return chatModel.loaded }
+        let mayOpenInChat = showsChat && ChatPreference.hasChat(agent?.agent)
+        return capabilitiesResolved || !mayOpenInChat
+    }
 
     private func setShowsChat(_ value: Bool) {
         if findOpen { toggleFind() }
@@ -5929,82 +5973,93 @@ struct TerminalPaneContent: View {
                 // byte firehose (#40), full-bleed as the machine ground. A terminal
                 // tap enables direct PTY input; the reply bar remains the deliberate
                 // prompt path for agent messages.
-                LiveTerminalView(client: client, paneID: paneID,
-                                 geometryKey: agent?.session.map { "\($0)/\(paneID)" },
-                                 onNavigate: onNavigate, isForeground: isForeground,
-                                 // Releases the width claim while the scene is in the
-                                 // background; cleared with the remount decision below.
-                                 // Picture in Picture keeps showing the pane, so it keeps it.
-                                 sceneBackgrounded: wasBackgrounded && !pip.isActive,
-                                 // The find and reply fields own their own responders.
-                                 // Terminal focus is never inferred from device idiom.
-                                 wantsTerminalKeyFocus: isForeground && !replyFocused && !findFocused
-                                     && !showingChat
-                                     && terminalInputFocused,
-                                 // Set by the collapse chevron so the resign in updateUIView can
-                                 // tell a deliberate dismissal from an incidental body pass.
-                                 collapseToken: terminalCollapseToken,
-                                 onTerminalFocusRequest: {
-                                     replyFocused = false
-                                     terminalInputFocused = true
-                                 },
-                                 takesReturn: {
-                                     guard agentVoiceLive else { return false }
-                                     submitAfterVoice()
-                                     return true
-                                 },
-                                 jumpToTailToken: jumpToTailToken,
-                                 onTailStateChange: { terminalAtTail = $0 },
-                                 onHistoryPagingChange: { terminalHistoryPaging = $0 },
-                                 loadEarlierHistoryToken: loadEarlierHistoryToken,
-                                 // The host's current belief, so a `streamGen` remount seeds a
-                                 // fresh Coordinator instead of replaying the last jump.
-                                 isAtTail: terminalAtTail,
-                                 fontSize: CGFloat(terminalFontSize),
-                                 predictiveEcho: predictiveEcho,
-                                 // Read on foreground to tell a suspended stream from a
-                                 // still-running one; see the scenePhase handler below.
-                                 liveness: terminalLiveness,
-                                 controlArmed: $ctrlArmed,
-                                 userInputToken: userInputToken,
-                                 findRequest: showingChat ? nil : findRequest,
-                                 onFindResult: { index, total in
-                                     if !showingChat { findMatches = (index, total, false) }
-                                 })
-                    // Reconnect on refresh: a new id re-creates the view → fresh stream/connection.
-                    .id(streamGen)
-                    .accessibilityIdentifier("terminal-surface")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { terminalHeight = $0 }
-                    // A small horizontal inset so the grid gets a clean, symmetric
-                    // margin instead of the last column hugging the right edge.
-                    .padding(.horizontal, 8)
-                    // NOTE: do NOT attach a SwiftUI .onTapGesture here. A tap gesture on
-                    // this UIViewRepresentable competes with the wrapped UIScrollView's
-                    // native pan and starves terminal scroll drags. LiveTerminalView's
-                    // UIKit recognizer owns the explicit direct-input tap instead.
-                    // A visible, one-finger replacement for the double tap that used to
-                    // jump to the tail (given back to SwiftTerm, which needs it for word
-                    // select). An OVERLAY, not a gesture, for the reason stated above:
-                    // only the button itself hit-tests, taps elsewhere reach the terminal.
-                    .overlay(alignment: .bottom) {
-                        ZStack {
-                            if !terminalAtTail {
-                                JumpToLatestButton(label: "Jump to latest output", identifier: "terminal-jump-latest",
-                                                   regularGlass: true) { jumpToTailToken += 1 }
-                                    .padding(.bottom, 16)
+                Group {
+                    if mountsTerminal {
+                        LiveTerminalView(client: client, paneID: paneID,
+                                         geometryKey: agent?.session.map { "\($0)/\(paneID)" },
+                                         onNavigate: onNavigate, isForeground: isForeground,
+                                         // Releases the width claim while the scene is in the
+                                         // background; cleared with the remount decision below.
+                                         // Picture in Picture keeps showing the pane, so it keeps it.
+                                         sceneBackgrounded: wasBackgrounded && !pip.isActive,
+                                         // The find and reply fields own their own responders.
+                                         // Terminal focus is never inferred from device idiom.
+                                         wantsTerminalKeyFocus: isForeground && !replyFocused && !findFocused
+                                             && !showingChat
+                                             && terminalInputFocused,
+                                         // Set by the collapse chevron so the resign in updateUIView can
+                                         // tell a deliberate dismissal from an incidental body pass.
+                                         collapseToken: terminalCollapseToken,
+                                         onTerminalFocusRequest: {
+                                             replyFocused = false
+                                             terminalInputFocused = true
+                                         },
+                                         takesReturn: {
+                                             guard agentVoiceLive else { return false }
+                                             submitAfterVoice()
+                                             return true
+                                         },
+                                         jumpToTailToken: jumpToTailToken,
+                                         onTailStateChange: { terminalAtTail = $0 },
+                                         onHistoryPagingChange: { terminalHistoryPaging = $0 },
+                                         loadEarlierHistoryToken: loadEarlierHistoryToken,
+                                         // The host's current belief, so a `streamGen` remount seeds a
+                                         // fresh Coordinator instead of replaying the last jump.
+                                         isAtTail: terminalAtTail,
+                                         fontSize: CGFloat(terminalFontSize),
+                                         predictiveEcho: predictiveEcho,
+                                         // Read on foreground to tell a suspended stream from a
+                                         // still-running one; see the scenePhase handler below.
+                                         liveness: terminalLiveness,
+                                         controlArmed: $ctrlArmed,
+                                         userInputToken: userInputToken,
+                                         findRequest: showingChat ? nil : findRequest,
+                                         onFindResult: { index, total in
+                                             if !showingChat { findMatches = (index, total, false) }
+                                         })
+                            // Reconnect on refresh: a new id re-creates the view → fresh stream/connection.
+                            .id(streamGen)
+                            .onAppear { terminalMounted = true }
+                            .accessibilityIdentifier("terminal-surface")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { terminalHeight = $0 }
+                            // A small horizontal inset so the grid gets a clean, symmetric
+                            // margin instead of the last column hugging the right edge.
+                            .padding(.horizontal, 8)
+                            // NOTE: do NOT attach a SwiftUI .onTapGesture here. A tap gesture on
+                            // this UIViewRepresentable competes with the wrapped UIScrollView's
+                            // native pan and starves terminal scroll drags. LiveTerminalView's
+                            // UIKit recognizer owns the explicit direct-input tap instead.
+                            // A visible, one-finger replacement for the double tap that used to
+                            // jump to the tail (given back to SwiftTerm, which needs it for word
+                            // select). An OVERLAY, not a gesture, for the reason stated above:
+                            // only the button itself hit-tests, taps elsewhere reach the terminal.
+                            .overlay(alignment: .bottom) {
+                                ZStack {
+                                    if !terminalAtTail {
+                                        JumpToLatestButton(label: "Jump to latest output", identifier: "terminal-jump-latest",
+                                                           regularGlass: true) { jumpToTailToken += 1 }
+                                            .padding(.bottom, 16)
+                                    }
+                                }
+                                .animation(.easeInOut(duration: 0.15), value: terminalAtTail)
                             }
-                        }
-                        .animation(.easeInOut(duration: 0.15), value: terminalAtTail)
+                            // An overlay for the same reason: only the offer capsule hit-tests, and
+                            // the loading one lets touches through to the terminal.
+                            .overlay(alignment: .top) {
+                                ZStack {
+                                    TerminalHistoryCapsule(state: terminalHistoryPaging) { loadEarlierHistoryToken += 1 }
+                                }
+                                .animation(.easeInOut(duration: 0.15), value: terminalHistoryPaging)
+                            }
+                    } else {
+                        // Not mounted yet (`mountsTerminal`): switching to the terminal, or
+                        // Chat's first page arriving, mounts it.
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { terminalHeight = $0 }
                     }
-                    // An overlay for the same reason: only the offer capsule hit-tests, and
-                    // the loading one lets touches through to the terminal.
-                    .overlay(alignment: .top) {
-                        ZStack {
-                            TerminalHistoryCapsule(state: terminalHistoryPaging) { loadEarlierHistoryToken += 1 }
-                        }
-                        .animation(.easeInOut(duration: 0.15), value: terminalHistoryPaging)
-                    }
+                }
                     // In Chat the terminal stays mounted under it (its stream stays warm for
                     // the switch back) at the height it has with the key row showing, so the
                     // switch never resizes the PTY.
@@ -6102,11 +6157,16 @@ struct TerminalPaneContent: View {
         // Runs ONCE per slot lifetime now (the pane stays mounted, so paneID never changes):
         // the one-shot prefill delivery + first status resolve.
         .task(id: paneID) {
-            await refresh()
+            // The page opens with the agent the home list already holds, so the first
+            // resolve takes a list sent in the last few seconds (the home's, or one in
+            // flight) instead of fetching the whole list again.
+            await refresh(listSentAfter: .now - .seconds(5))
             await deliverPrefillIfNeeded()
         }
         .task(id: paneID) {
-            transcriptCapable = (try? await client.serverCapabilities())?.agentTranscript ?? false
+            // Usually no request: the home screen already learned the capabilities.
+            transcriptCapable = (try? await client.knownCapabilities())?.agentTranscript ?? false
+            capabilitiesResolved = true
         }
         // Re-resolve status each time the pane returns to the front; drop either
         // keyboard owner when it backgrounds so a hidden keep-mounted pane cannot
@@ -7375,8 +7435,11 @@ struct TerminalPaneContent: View {
     /// the raw byte stream, so refreshing here is only about the agent: re-resolve
     /// it so the status badge and input mode track the live pane. (There is no
     /// snapshot read anymore — the stream is the source of truth for output.)
-    private func refresh() async {
-        await reresolveAgent()
+    ///
+    /// `listSentAfter` defaults to now: after a send or a return to the front the page
+    /// needs a list taken from here on.
+    private func refresh(listSentAfter: ContinuousClock.Instant = .now) async {
+        await reresolveAgent(listSentAfter: listSentAfter)
     }
 
     /// Re-resolves this pane's agent so the status badge and input mode track the
@@ -7386,8 +7449,9 @@ struct TerminalPaneContent: View {
     /// agent when the live entry is the same agent but has transiently LOST its
     /// composer (a server hiccup / restart) — flipping intent → rawKeys there would
     /// re-expose the raw-send path for a pane that was promptable a tick ago.
-    private func reresolveAgent() async {
-        guard let live = try? await client.agentList().first(where: { $0.paneID == paneID }) else { return }
+    private func reresolveAgent(listSentAfter: ContinuousClock.Instant) async {
+        guard let live = try? await client.agentListing(sentAfter: listSentAfter).agents
+            .first(where: { $0.paneID == paneID }) else { return }
         // Hold the prior agent ONLY when the SAME NAMED agent transiently loses its
         // composer (a server hiccup) — flipping intent → rawKeys there would
         // re-expose the raw-send path for a pane promptable a tick ago. Identity is
@@ -7413,7 +7477,9 @@ struct TerminalPaneContent: View {
     /// it delivered.
     @discardableResult
     private func deliverPrefillOnce() async -> Bool {
-        let ready = (try? await client.isPromptable(pane: paneID)) == true
+        // A list sent within the last second is current enough: on the page's first tick
+        // that is the one its status resolve just fetched, not a second ~55 KB list.
+        let ready = (try? await client.isPromptable(pane: paneID, listSentAfter: .now - .seconds(1))) == true
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
             do {
