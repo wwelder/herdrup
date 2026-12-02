@@ -2,7 +2,8 @@ import SwiftUI
 import WidgetKit
 
 /// The home-screen widget, small (2x2) and medium (4x2): host APM, Feed cards waiting for
-/// the owner, and every account's usage (percent used and time to reset). A tap opens the Feed.
+/// the owner, and every account's usage, one row per provider with a small cell per account,
+/// plus the reset of the account nearest its limit. A tap opens the Feed.
 ///
 /// It shows the last `WidgetSnapshot` the app or the notification service saved; a widget
 /// cannot reach the machine itself. Both reload the timeline when they save.
@@ -51,21 +52,20 @@ private struct HerdWidgetView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text)
                             Metric(label: "Cards", value: snapshot.pendingCards.map(String.init),
-                                   color: (snapshot.pendingCards ?? 0) > 0 ? WidgetPalette.waiting : WidgetPalette.textFaint)
+                                   color: cardsColor(snapshot))
                         }
-                        .frame(width: 86, alignment: .leading)
-                        UsageList(usage: snapshot.usage, now: now, bars: true)
+                        .frame(width: 78, alignment: .leading)
+                        Usage(snapshot: snapshot, now: now, wide: true)
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         HStack(alignment: .top) {
-                            Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text, size: 20)
+                            Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text, size: 22)
                             Spacer(minLength: 4)
                             Metric(label: "Cards", value: snapshot.pendingCards.map(String.init),
-                                   color: (snapshot.pendingCards ?? 0) > 0 ? WidgetPalette.waiting : WidgetPalette.textFaint,
-                                   size: 20)
+                                   color: cardsColor(snapshot), size: 22)
                         }
-                        UsageList(usage: snapshot.usage, now: now, bars: false)
+                        Usage(snapshot: snapshot, now: now, wide: false)
                     }
                 }
             } else {
@@ -76,6 +76,10 @@ private struct HerdWidgetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .widgetURL(snapshot?.tapURL ?? AgentActivityDeepLink.feedURL(card: nil))
+    }
+
+    private func cardsColor(_ snapshot: WidgetSnapshot) -> Color {
+        (snapshot.pendingCards ?? 0) > 0 ? WidgetPalette.waiting : WidgetPalette.textFaint
     }
 }
 
@@ -95,44 +99,62 @@ private struct Metric: View {
     }
 }
 
-/// One line per account: name, percent used, time to reset; with a used bar on the medium widget.
-private struct UsageList: View {
-    let usage: [WidgetSnapshot.Usage]
+/// One row per provider, each account a small cell (initials, percent used, a thin bar), then
+/// the reset of the account nearest its limit: the only reset worth the space.
+private struct Usage: View {
+    let snapshot: WidgetSnapshot
     let now: Date
-    let bars: Bool
+    let wide: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: bars ? 4 : 2) {
-            // ponytail: six rows fill the widget (r2 has six accounts); a seventh is cut.
-            ForEach(Array(usage.prefix(6).enumerated()), id: \.offset) { _, usage in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(usage.title).font(WidgetFont.geist(11)).foregroundStyle(WidgetPalette.textDim)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Text("\(Int(usage.usedPercent.rounded()))%").font(WidgetFont.plexMedium(11))
-                            .foregroundStyle(tint(usage))
-                        Text(usage.resetText(now: now) ?? "")
-                            .font(WidgetFont.plex(10)).foregroundStyle(WidgetPalette.textFaint)
-                            .frame(width: 30, alignment: .trailing)
-                    }
-                    if bars {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(WidgetPalette.textFaint.opacity(0.3))
-                                Capsule().fill(tint(usage))
-                                    .frame(width: geo.size.width * min(max(usage.usedPercent, 0), 100) / 100)
-                            }
-                        }
-                        .frame(height: 2)
+        VStack(alignment: .leading, spacing: wide ? 7 : 5) {
+            ForEach(snapshot.usageByProvider, id: \.provider) { row in
+                HStack(alignment: .top, spacing: wide ? 8 : 5) {
+                    Text(wide ? row.accounts[0].providerTitle : row.accounts[0].providerTag)
+                        .font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textFaint)
+                        .lineLimit(1)
+                        .frame(width: wide ? 44 : 20, alignment: .leading)
+                    // ponytail: three cells fit a row; a fourth account of one provider is cut.
+                    ForEach(Array(row.accounts.prefix(3).enumerated()), id: \.offset) { _, account in
+                        Cell(usage: account, wide: wide)
                     }
                 }
+            }
+            if let nearest = snapshot.nearestLimit, let reset = nearest.resetText(now: now) {
+                (Text("\(wide ? nearest.providerTitle : nearest.providerTag) \(nearest.shortName)")
+                    + Text(" resets \(reset)").foregroundColor(WidgetPalette.textFaint))
+                    .font(WidgetFont.plex(wide ? 10 : 9)).foregroundStyle(WidgetPalette.textDim)
+                    .lineLimit(1).minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
+}
 
-    private func tint(_ usage: WidgetSnapshot.Usage) -> Color {
+private struct Cell: View {
+    let usage: WidgetSnapshot.Usage
+    let wide: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(usage.shortName).font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textDim)
+                    .lineLimit(1)
+                Text("\(Int(usage.usedPercent.rounded()))%").font(WidgetFont.plexMedium(wide ? 12 : 10))
+                    .foregroundStyle(tint).lineLimit(1).minimumScaleFactor(0.7)
+            }
+            ZStack(alignment: .leading) {
+                Capsule().fill(WidgetPalette.textFaint.opacity(0.3))
+                Capsule().fill(tint).frame(width: width * min(max(usage.usedPercent, 0), 100) / 100)
+            }
+            .frame(width: width, height: 2)
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private var width: CGFloat { wide ? 46 : 32 }
+
+    private var tint: Color {
         usage.usedPercent >= 85 ? WidgetPalette.died
             : usage.usedPercent >= 65 ? WidgetPalette.waiting : WidgetPalette.working
     }

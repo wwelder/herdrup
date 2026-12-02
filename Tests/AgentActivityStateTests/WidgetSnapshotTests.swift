@@ -36,6 +36,25 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertNil(text(nil))
     }
 
+    func testAccountsGroupByProviderAndTheNearestLimitIsTheMostUsed() {
+        func u(_ provider: String, _ name: String?, left: Double) -> WidgetSnapshot.Usage {
+            .init(provider: provider, name: name, remainingPercent: left, window: "weekly", resetsAt: nil)
+        }
+        let snapshot = WidgetSnapshot(apm: nil, usage: [
+            u("claude", "Claude qi", left: 58), u("claude", "Claude sd", left: 84), u("codex", "Codex qi", left: 66),
+            u("claude", "Claude bo", left: 99), u("agy", "agy qi", left: 93), u("codex", nil, left: 96),
+        ], pendingCards: nil, updatedAt: now)
+        let rows = snapshot.usageByProvider
+        XCTAssertEqual(rows.map(\.provider), ["claude", "codex", "agy"])
+        XCTAssertEqual(rows[0].accounts.map(\.shortName), ["qi", "sd", "bo"])
+        XCTAssertEqual(rows[1].accounts.map(\.shortName), ["qi", "Codex"], "an unnamed account keeps its title")
+        XCTAssertEqual(rows[2].accounts.first?.providerTitle, "agy")
+        XCTAssertEqual(rows[1].accounts.first?.providerTitle, "Codex")
+        XCTAssertEqual(rows.map { $0.accounts[0].providerTag }, ["cl", "cx", "agy"])
+        XCTAssertEqual(snapshot.nearestLimit?.title, "Claude qi")
+        XCTAssertNil(WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: now).nearestLimit)
+    }
+
     func testSameContentIgnoresOnlyTheTimestamp() {
         let a = WidgetSnapshot(apm: 1, usage: [], pendingCards: 0, updatedAt: now)
         var b = a
