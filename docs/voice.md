@@ -58,7 +58,7 @@ Tune it with `Environment=` lines in the unit, then `systemctl --user restart he
 | `HERDRUP_STT_LANGUAGES` | `en,zh` | The languages spoken. A short clip is only ever heard as one of these. Empty: any language. |
 | `HERDRUP_STT_VOCABULARY` | herdr, herdrup, Gram, … | Names Whisper should spell this way. |
 | `HERDRUP_STT_MODEL` | `large-v3-turbo` | Any faster-whisper model. |
-| `HERDRUP_STT_PORT` | `8178` | Also read by `herdrup-transcribe`. |
+| `HERDRUP_STT_PORT` | `8178` | The loopback port. Change the default in `~/.local/bin/herdrup-transcribe` to match: a command run over SSH does not see the unit's environment. |
 
 Remove it:
 
@@ -80,6 +80,9 @@ old machine answers "not here" and the search runs again.
 | "None of your machines transcribes voice yet." | No saved machine has `herdrup-transcribe`, or the voice host is not saved on this device. |
 | "The speech-to-text service is not running on …" | `systemctl --user start herdrup-stt` on that machine. |
 | "Claude Code is not listening. Turn its voice on with /voice, in insert mode." | Claude's own voice (first row above) is off in that session. |
+| "Couldn't reach the machine that transcribes voice." | The voice host did not answer within half a minute plus the clip's length, or the connection dropped. |
+
+While a machine transcribes, the mic is a spinner. Tap it to give up on that recording.
 
 ## Checking the path without a microphone
 

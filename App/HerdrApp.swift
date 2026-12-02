@@ -5996,6 +5996,12 @@ struct TerminalPaneContent: View {
         let client = client
         return { pcm in try await VoiceTranscriber.transcribe(pcm, near: client) }
     }
+    /// Asks the machine once (the client remembers the answer). Not adopted while the mic
+    /// is live: the session under way keeps the mode it started in.
+    private func adoptVirtualMic() async {
+        let has = await client.hasVirtualMic()
+        if !replyDictating { machineHasVirtualMic = has }
+    }
     /// Claude has the mic and is recording, or a send is waiting for its last words.
     private var agentVoiceLive: Bool { (replyDictating && agentVoice != nil) || voiceFinishing }
 
@@ -6280,11 +6286,9 @@ struct TerminalPaneContent: View {
             await refresh(listSentAfter: .now - .seconds(5))
             await deliverPrefillIfNeeded()
         }
-        .task(id: paneID) {
-            // Not while the mic is live: the session under way keeps the mode it started in.
-            let has = await client.hasVirtualMic()
-            if !replyDictating { machineHasVirtualMic = has }
-        }
+        .task(id: paneID) { await adoptVirtualMic() }
+        // An answer that came back mid-recording is taken up when the recording ends.
+        .onChange(of: replyDictating) { _, live in if !live { Task { await adoptVirtualMic() } } }
         .task(id: paneID) {
             // A chat page kept from the last launch says this server serves transcripts: the
             // Chat opens on it while the capability answer is out (slow-network fix 4). That

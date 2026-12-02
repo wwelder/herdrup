@@ -130,10 +130,19 @@ final class SpeechDictator: ObservableObject {
         #endif
         startMic(deniedNote: "To dictate, enable Microphone for herdrup in Settings.") {
             let recording = PCMRecording()
-            try self.tapPCM { recording.append($0) }
+            try self.tapPCM { [weak self] chunk in
+                if !recording.append(chunk) { Task { @MainActor in self?.stopFull(recording) } }
+            }
             self.machineSession = (recording, transcribe)
             self.state = .recording
         }
+    }
+
+    /// The recording is full: stop there and say so, rather than record on unheard.
+    private func stopFull(_ recording: PCMRecording) {
+        guard state == .recording, machineSession?.recording === recording else { return }
+        stop()
+        note = "Ten minutes is the most one dictation takes, so it stopped there. Tap the mic to carry on."
     }
 
     /// The mic-only start `start(agent:)` and `start(transcribe:)` share: permission, then `begin`.
@@ -175,16 +184,30 @@ final class SpeechDictator: ObservableObject {
         let pcm = recording.data
         guard pcm.count >= 9_600 else { return }   // under 0.3 s: a tap and a second thought
         state = .finishing
+        let session = generation
         Task { @MainActor in
+            var words: String?, failure: String?
             do {
-                transcript = try await transcribe(pcm)
+                words = try await transcribe(pcm)
             } catch TransportError.machineCommandFailed(let stderr) {
-                note = stderr
+                failure = stderr
             } catch {
-                note = "Couldn't reach the machine that transcribes voice."
+                failure = "Couldn't reach the machine that transcribes voice."
             }
+            // Given up on meanwhile (`cancelFinishing`): the words have nowhere to go.
+            guard generation == session else { return }
+            if let words { transcript = words }
+            if let failure { note = failure }
             state = .idle
         }
+    }
+
+    /// Give up on a transcription a machine is taking too long over (`finishing`). The
+    /// recording is dropped; the attempt runs out by itself (`CitadelTransport.transcribe`).
+    func cancelFinishing() {
+        guard state == .finishing else { return }
+        generation &+= 1
+        state = .idle
     }
 
     // MARK: - internals
@@ -468,14 +491,16 @@ private final class PCM16k: @unchecked Sendable {
 /// appended on the audio thread and read once at stop.
 private final class PCMRecording: @unchecked Sendable {
     /// Ten minutes, the most a voice host takes (scripts/voice-host/server.py).
-    // ponytail: a dictation longer than that loses its end.
     static let maxBytes = 32_000 * 600
     private let lock = NSLock()
     private var bytes: Data
     init(_ bytes: Data = Data()) { self.bytes = bytes.prefix(Self.maxBytes) }
-    func append(_ chunk: Data) {
+    /// False once it is full: the chunk was not kept.
+    func append(_ chunk: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if bytes.count + chunk.count <= Self.maxBytes { bytes.append(chunk) }
+        guard bytes.count + chunk.count <= Self.maxBytes else { return false }
+        bytes.append(chunk)
+        return true
     }
     var data: Data {
         lock.lock(); defer { lock.unlock() }
@@ -545,6 +570,8 @@ struct MicButton: View {
         Button {
             if dictator.isRecording {
                 dictator.stop()
+            } else if dictator.state == .finishing {
+                dictator.cancelFinishing()   // the way out of a machine that never answers
             } else {
                 base = text
                 onStart()
@@ -574,9 +601,11 @@ struct MicButton: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.75), value: dictator.state)
         }
         .buttonStyle(.plain)
-        .disabled(isFinishing)
+        .disabled(finishing)
         .background { if dictator.isRecording { VoiceRipples() } }
-        .accessibilityLabel(isFinishing ? "Finishing dictation" : dictator.isRecording ? "Stop dictation" : "Dictate")
+        .accessibilityLabel(finishing ? "Finishing dictation"
+                            : dictator.state == .finishing ? "Transcribing. Tap to cancel."
+                            : dictator.isRecording ? "Stop dictation" : "Dictate")
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: dictator.isRecording)
         // Live-append the transcript to the bound field as partial results arrive.
         .onChange(of: dictator.transcript) { _, t in

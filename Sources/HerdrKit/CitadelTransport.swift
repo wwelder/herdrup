@@ -550,7 +550,13 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             sent = end
         }
         do {
-            try await link.run(stdin: stdin) { chunk in await output.append(chunk) }
+            // Raced against the clock, since a half-open link would otherwise wait for good
+            // (a cancel does not interrupt an await on a NIO promise): half a minute, plus
+            // the clip's own length for a slow upload. Throws `DeadlineExceeded`; the
+            // `defer` above then ends stdin, and with it the channel.
+            try await SerialDeadlineQueue.race(timeout: 30 + Double(pcm.count) / 32_000) {
+                try await link.run(stdin: stdin) { chunk in await output.append(chunk) }
+            }
         } catch let exit as RemoteExitError {
             if exit.remoteExitCode == 127 { return nil }
             let note = await output.note
