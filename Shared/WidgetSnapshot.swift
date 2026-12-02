@@ -23,12 +23,13 @@ struct WidgetSnapshot: Codable, Equatable {
         var usedPercent: Double { 100 - remainingPercent }
         var title: String { name ?? provider.capitalized }
 
-        /// Time to the reset, in one unit: "45m", "5h", "3d". Nil when unknown or past.
+        /// Time to the reset, in one unit: "45m", "5h", "1.3d" (days as `ai-usage` prints them).
+        /// Nil when unknown or past.
         func resetText(now: Date) -> String? {
             guard let seconds = resetsAt?.timeIntervalSince(now), seconds > 0 else { return nil }
             if seconds < 3600 { return "\(max(1, Int(seconds / 60)))m" }
             if seconds < 86_400 { return "\(Int(seconds / 3600))h" }
-            return "\(Int(seconds / 86_400))d"
+            return String(format: "%.1fd", seconds / 86_400)
         }
     }
 

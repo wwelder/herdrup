@@ -114,7 +114,7 @@ private struct UsageList: View {
                             .foregroundStyle(tint(usage))
                         Text(usage.resetText(now: now) ?? "")
                             .font(WidgetFont.plex(10)).foregroundStyle(WidgetPalette.textFaint)
-                            .frame(width: 24, alignment: .trailing)
+                            .frame(width: 30, alignment: .trailing)
                     }
                     if bars {
                         GeometryReader { geo in
@@ -145,8 +145,12 @@ private extension WidgetSnapshot {
                       resetsAt: .now.addingTimeInterval(3 * 86_400)),
                 .init(provider: "claude", name: "Claude sd", remainingPercent: 85, window: "weekly",
                       resetsAt: .now.addingTimeInterval(4 * 86_400)),
+                .init(provider: "claude", name: "Claude bo", remainingPercent: 99, window: "weekly",
+                      resetsAt: .now.addingTimeInterval(6 * 86_400)),
                 .init(provider: "codex", name: "Codex qi", remainingPercent: 67, window: "weekly",
                       resetsAt: .now.addingTimeInterval(3 * 86_400)),
+                .init(provider: "codex", name: "Codex dd", remainingPercent: 96, window: "weekly",
+                      resetsAt: .now.addingTimeInterval(4 * 86_400)),
                 .init(provider: "agy", name: "agy qi", remainingPercent: 93, window: "gemini 5h",
                       resetsAt: .now.addingTimeInterval(4 * 3600))],
         pendingCards: 3, updatedAt: .now)

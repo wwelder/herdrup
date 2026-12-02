@@ -53,7 +53,8 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(text(20), "1m")
         XCTAssertEqual(text(45 * 60), "45m")
         XCTAssertEqual(text(5 * 3600 + 59 * 60), "5h")
-        XCTAssertEqual(text(3 * 86_400 + 3600), "3d")
+        XCTAssertEqual(text(1.3 * 86_400), "1.3d")
+        XCTAssertEqual(text(3 * 86_400 + 3600), "3.0d")
         XCTAssertNil(text(-1), "already reset")
         XCTAssertNil(text(nil))
     }
