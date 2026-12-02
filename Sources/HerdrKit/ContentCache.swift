@@ -293,6 +293,14 @@ public struct ContentCacheScope: Sendable {
     /// Taken when the scope was made; a wipe of `owner` after that ends this scope's writes.
     let lease: ContentCache.Lease
 
+    /// The same machine's scope for another of its herdr sessions, under this scope's lease
+    /// (a wipe of the machine ends both). nil for a share, which has one session.
+    public func forSession(_ session: String?) -> ContentCacheScope? {
+        guard case .machine = owner else { return nil }
+        return ContentCacheScope(cache: cache, owner: owner, session: session, sharedTarget: nil,
+                                 sharedName: nil, lease: lease)
+    }
+
     private func put(_ data: Data, at path: String, sentAt: ContinuousClock.Instant? = nil) {
         cache.write(data, to: path, owner: owner, lease: lease, sentAt: sentAt)
     }

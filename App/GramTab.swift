@@ -23,7 +23,7 @@ final class FleetClients {
         if let held = live[host.id], held.host == host { return held.client }
         guard let credentials = SavedHostsStore.shared.credentials(for: host) else { return nil }
         let transport = CitadelTransport(credentials: credentials, hostKeyPolicy: KeychainHostKeyPolicy.shared)
-        let client = HerdrClient(transport: transport)
+        let client = HerdrClient(transport: transport, contentCache: AppContentCache.scope(for: credentials))
         live[host.id] = (host, client)
         return client
     }

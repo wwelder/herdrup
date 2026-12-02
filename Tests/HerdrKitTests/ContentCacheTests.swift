@@ -226,6 +226,22 @@ final class ContentCacheTests: XCTestCase {
         XCTAssertNil(store.scope(machine: "me@mac:22", session: "personal").agents())
     }
 
+    /// A pane of another session (All sessions) keeps under that session, and a machine
+    /// wiped before it was made still drops its writes; a share has no other session.
+    func testAnotherSessionsScopeKeepsUnderThatSessionAndSharesTheLease() {
+        let store = cache()
+        let main = store.scope(machine: "me@mac:22", session: nil)
+        let work = try! XCTUnwrap(main.forSession("work"))
+        work.storeTerminalText("work screen", pane: "w1:p1")
+        XCTAssertEqual(store.scope(machine: "me@mac:22", session: "work").terminalText(pane: "w1:p1"), "work screen")
+        XCTAssertNil(main.terminalText(pane: "w1:p1"))
+        XCTAssertNil(store.scope(share: "relay/guest", sharedTarget: "t1").forSession("work"))
+
+        store.wipe(.machine("me@mac:22"))
+        main.forSession("work")?.storeTerminalText("late", pane: "w1:p1")
+        XCTAssertEqual(storedFiles(), [], "a scope derived from a wiped machine's scope kept content")
+    }
+
     func testOnlyTheNewestChatPageIsKeptAndItsCursorsAreNotTrusted() async throws {
         let store = cache()
         let transport = RecordingTransport { _, params in

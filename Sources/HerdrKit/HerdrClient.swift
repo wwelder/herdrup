@@ -193,7 +193,8 @@ public actor HerdrClient {
     /// one's SSH connection. nil when the transport can't address other sessions.
     public nonisolated func forSession(_ session: String?) -> HerdrClient? {
         guard let sessions = transport as? any SessionListingTransport else { return nil }
-        return HerdrClient(transport: sessions.sessionTransport(session))
+        return HerdrClient(transport: sessions.sessionTransport(session),
+                           contentCache: contentCache?.forSession(session))
     }
 
     /// `agent.list` from another herdr session on the same machine (#347), for the
