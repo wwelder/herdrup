@@ -202,6 +202,35 @@ final class ChatViewTests: XCTestCase {
         XCTAssertTrue(field.exists, "search is still open")
     }
 
+    /// Codex review of #22 (P1): the up arrow is waiting on an older page (held back 8 s) when
+    /// the reader drags the chat. The drag takes over: when the page lands, the chat is not
+    /// pulled back to question 37.
+    func testADragWhileTheUpArrowLoadsStopsTheJump() {
+        let app = launch("chatview", ["HERDR_MOCK_CHAT_ORIGINS": "some", "HERDR_MOCK_CHAT_OLDER_DELAY": "8"])
+        openAgent("herdr-app", in: app)
+        let chat = app.descendants(matching: .any)["chat-view"].firstMatch
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        XCTAssertTrue(poll(8, every: 0.3) { self.turns(chat) > 0 }, "the newest page should load")
+        let loaded = turns(chat)
+        let up = app.buttons["chat-jump-previous-mine"]
+        XCTAssertTrue(up.waitForExistence(timeout: 8))
+        var loading = false
+        for _ in 0..<2 where !loading {
+            up.tap()
+            loading = poll(4, every: 0.2) { up.exists && (up.value as? String) == "Loading earlier messages" }
+        }
+        XCTAssertTrue(loading, "the up arrow should be fetching the held-back older page")
+
+        chat.swipeDown(velocity: .slow)
+        let q37 = app.staticTexts["Synthetic question 37: is check 37 green?"].firstMatch
+        XCTAssertTrue(poll(15, every: 0.3) { self.turns(chat) > loaded }, "the held-back older page lands")
+        // A jump would glide for about 0.3 s after the page lands.
+        Thread.sleep(forTimeInterval: 1.5)
+        attach(app, "chat-previous-mine-drag-took-over")
+        let shown = q37.exists && !q37.frame.isEmpty && chat.frame.intersects(q37.frame)
+        XCTAssertFalse(shown, "the drag took over: the up arrow must not scroll to question 37")
+    }
+
     /// `HERDR_MOCK_CHAT_ORIGINS=none`: every prompt but the newest is someone else's. The up arrow
     /// pages through the whole history, finds nothing to stop at, and hides.
     func testUpArrowHidesWhenNoEarlierMessageIsMine() {
