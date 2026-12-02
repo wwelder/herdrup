@@ -114,9 +114,14 @@ private struct Usage: View {
                         .font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textFaint)
                         .lineLimit(1)
                         .frame(width: wide ? 40 : 20, alignment: .leading)
-                    // ponytail: three cells fit a row; a fourth account of one provider is cut.
-                    ForEach(Array(row.accounts.prefix(3).enumerated()), id: \.offset) { _, account in
-                        Cell(usage: account, now: now, wide: wide)
+                    // Three equal columns share whatever width the widget has, so rows line up on
+                    // every phone. ponytail: a fourth account of one provider is cut.
+                    ForEach(0..<3, id: \.self) { i in
+                        if i < row.accounts.count {
+                            Cell(usage: row.accounts[i], now: now, wide: wide)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
                     }
                 }
             }
@@ -125,7 +130,8 @@ private struct Usage: View {
     }
 }
 
-/// Medium: "qi 44% /1.3d" on one line. Small has no room for that, so the reset goes under it.
+/// Medium: "qi 44% /1.3d" on one line, shrunk to fit a narrow phone's column. Small has no room
+/// for that, so the reset goes under it.
 private struct Cell: View {
     let usage: WidgetSnapshot.Usage
     let now: Date
@@ -133,30 +139,34 @@ private struct Cell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(usage.shortName).font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textDim)
-                Text("\(Int(usage.usedPercent.rounded()))%").font(WidgetFont.plexMedium(wide ? 12 : 10))
-                    .foregroundStyle(tint)
-                if wide, let reset { resetText(reset) }
+            if wide {
+                // One Text, so a narrow phone's column shrinks the whole line instead of cutting the reset.
+                (Text(usage.shortName + " ").font(WidgetFont.geist(11)).foregroundColor(WidgetPalette.textDim)
+                    + Text(percent).font(WidgetFont.plexMedium(12)).foregroundColor(tint)
+                    + Text(reset.map { " " + $0 } ?? "").font(WidgetFont.plex(10)).foregroundColor(WidgetPalette.textFaint))
+                    .lineLimit(1).minimumScaleFactor(0.6)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(usage.shortName).font(WidgetFont.geist(9)).foregroundStyle(WidgetPalette.textDim)
+                    Text(percent).font(WidgetFont.plexMedium(10)).foregroundStyle(tint)
+                }
+                .lineLimit(1).minimumScaleFactor(0.7)
             }
-            .lineLimit(1).minimumScaleFactor(0.75)
             if !wide, let reset { resetText(reset) }
-            ZStack(alignment: .leading) {
-                Capsule().fill(WidgetPalette.textFaint.opacity(0.3))
-                Capsule().fill(tint).frame(width: width * min(max(usage.usedPercent, 0), 100) / 100)
-            }
-            .frame(width: width, height: 2)
+            Capsule().fill(WidgetPalette.textFaint.opacity(0.3)).frame(height: 2)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(tint).scaleEffect(x: min(max(usage.usedPercent, 0), 100) / 100, anchor: .leading)
+                }
         }
-        .frame(width: width, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var reset: String? { usage.resetTag(now: now) }
+    private var percent: String { "\(Int(usage.usedPercent.rounded()))%" }
 
     private func resetText(_ text: String) -> some View {
-        Text(text).font(WidgetFont.plex(wide ? 10 : 8)).foregroundStyle(WidgetPalette.textFaint).lineLimit(1)
+        Text(text).font(WidgetFont.plex(8)).foregroundStyle(WidgetPalette.textFaint).lineLimit(1)
     }
-
-    private var width: CGFloat { wide ? 66 : 32 }
 
     private var tint: Color {
         usage.usedPercent >= 85 ? WidgetPalette.died
