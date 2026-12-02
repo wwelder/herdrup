@@ -331,6 +331,27 @@ final class ChatViewTests: XCTestCase {
         XCTAssertFalse(terminalFirst.descendants(matching: .any)["chat-view"].firstMatch.exists)
     }
 
+    /// Settings › Picture in Picture: on by default (the behaviour before the switch), and
+    /// the owner can turn it off (`TerminalPiP` then never starts).
+    func testSettingsHasAPictureInPictureSwitchThatIsOnByDefault() {
+        let app = launch("chatview")
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let page = app.buttons["Text & typing"].firstMatch
+            XCTAssertTrue(page.waitForExistence(timeout: 6))
+            page.tap()
+        }
+        let pip = app.switches["settings-pip"]
+        for _ in 0..<6 where !pip.isHittable { app.swipeUp() }
+        XCTAssertTrue(pip.waitForExistence(timeout: 6), "Settings should offer the PiP switch")
+        XCTAssertEqual(pip.value as? String, "1", "PiP should be on by default")
+        pip.switches.firstMatch.tap()
+        XCTAssertTrue(poll(3, every: 0.2) { pip.value as? String == "0" }, "the switch should turn PiP off")
+        attach(app, "pip-setting-off")
+    }
+
     /// Scrolling to the top loads older turns.
     func testScrollingUpLoadsOlderTurns() {
         let app = launch("chatview")
