@@ -1,9 +1,13 @@
 import Foundation
 
-/// What the home-screen widgets show. It is saved in the app group by whoever saw the machine
-/// last: the app, from its accounts, APM and Feed, or the notification service extension,
-/// from a new-card push that arrived while the app was closed. A widget cannot reach the
-/// machine itself, so this is all it has.
+/// What the home-screen widgets show, saved in the app group by the app from its accounts, APM
+/// and Feed. A widget cannot reach the machine itself, so this is all it has.
+///
+/// The pending count is only ever the app's (`FeedStore.pendingCount`, every machine the Feed
+/// reads). A new-card push carries one machine's count and the phone cannot tell which machine
+/// sent it, so the notification service does not touch it.
+// ponytail: the count can lag while the app stays closed; herdr naming its machine in the push
+// would let the service keep a count per machine.
 ///
 /// Foundation-only, like AgentActivityState.swift beside it, so SwiftPM can test it.
 /// A snapshot an older build saved still decodes: removed keys are ignored, added ones are
@@ -36,7 +40,7 @@ struct WidgetSnapshot: Codable, Equatable {
     var apm: Double?
     /// Every account the machine reports usage for.
     var usage: [Usage]
-    /// Feed cards waiting for the owner (the Live Activity's count); nil until first counted.
+    /// Feed cards waiting for the owner, as the app last counted them; nil until first counted.
     var pendingCards: Int?
     var updatedAt: Date
 
@@ -63,17 +67,5 @@ struct WidgetSnapshot: Codable, Equatable {
         guard var other else { return false }
         other.updatedAt = updatedAt
         return other == self
-    }
-
-    /// Fold in a new-card push from herdr, received while the app may be closed: its
-    /// `pending_cards` is the machine's count of cards waiting. Nil when the push carries
-    /// no count (any other push, or an older herdr).
-    static func applying(push payload: [AnyHashable: Any], to current: WidgetSnapshot?,
-                         now: Date) -> WidgetSnapshot? {
-        guard payload["feed"] != nil, let pending = payload["pending_cards"] as? Int else { return nil }
-        var next = current ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: now)
-        next.pendingCards = pending
-        next.updatedAt = now
-        return next
     }
 }

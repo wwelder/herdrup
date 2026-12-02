@@ -1,37 +1,14 @@
 import XCTest
 @testable import AgentActivityState
 
-/// The home-screen widgets' snapshot: where a tap goes, how a new-card push that arrives
-/// while the app is closed changes it, and what an older build's snapshot decodes to.
+/// The home-screen widgets' snapshot: where a tap goes, what an older build's snapshot decodes
+/// to, and the reset text.
 final class WidgetSnapshotTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_793_620_800)
 
     func testTapOpensTheFeed() {
         let snapshot = WidgetSnapshot(apm: 1, usage: [], pendingCards: 2, updatedAt: now)
         XCTAssertEqual(AgentActivityDeepLink.feedCard(from: snapshot.tapURL), "")
-    }
-
-    func testANewCardPushSetsThePendingCount() throws {
-        let push: [AnyHashable: Any] = ["aps": ["alert": ["title": "Deploy?"]], "feed": "fleet/q-1",
-                                        "pending_cards": 4]
-        let first = try XCTUnwrap(WidgetSnapshot.applying(push: push, to: nil, now: now))
-        XCTAssertEqual(first.pendingCards, 4)
-        let kept = WidgetSnapshot(apm: 9, usage: [.init(provider: "claude", name: "Claude qi", remainingPercent: 60,
-                                                         window: "weekly", resetsAt: nil)],
-                                  pendingCards: 1, updatedAt: now.addingTimeInterval(-60))
-        let next = try XCTUnwrap(WidgetSnapshot.applying(push: push, to: kept, now: now))
-        XCTAssertEqual(next.pendingCards, 4)
-        XCTAssertEqual(next.apm, 9, "the rest of the snapshot stays")
-        XCTAssertEqual(next.usage, kept.usage)
-        XCTAssertEqual(next.updatedAt, now)
-    }
-
-    func testOtherPushesAndAnOlderHerdrLeaveItAlone() {
-        XCTAssertNil(WidgetSnapshot.applying(push: ["feed": "fleet/q-1"], to: nil, now: now),
-                     "an older herdr sends no count")
-        XCTAssertNil(WidgetSnapshot.applying(push: ["kind": "needs_input", "pane_id": "w1:p1", "pending_cards": 2],
-                                             to: nil, now: now), "not a card push")
-        XCTAssertNil(WidgetSnapshot.applying(push: ["aps": [:]], to: nil, now: now))
     }
 
     func testAnOlderBuildsSnapshotStillDecodes() throws {

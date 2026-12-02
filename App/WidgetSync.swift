@@ -3,8 +3,7 @@ import WidgetKit
 import HerdrKit
 
 /// Keeps the home-screen widgets' snapshot (`WidgetSnapshot`) in step with what the app sees,
-/// and reloads the widgets when it changes. While the app is closed, the notification service
-/// extension updates the pending-card count from herdr's new-card pushes instead.
+/// and reloads the widgets when it changes.
 @MainActor
 enum WidgetSync {
     /// The roster's side: every account's usage and the host APM.
