@@ -511,6 +511,68 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         func append(_ more: String) { text += more }
     }
 
+    /// Whether this machine can be Claude's virtual mic (`agentVoiceScript` needs `pacat`
+    /// and `pactl`). nil when the machine could not be asked.
+    func hasVirtualMic() async -> Bool? {
+        do {
+            let output = try await backend.execute("/bin/sh -c 'command -v pacat >/dev/null && command -v pactl >/dev/null'")
+            for try await _ in output {}
+            return true
+        } catch is RemoteExitError {
+            return false
+        } catch {
+            return nil
+        }
+    }
+
+    /// Speech to text on a voice host (scripts/voice-host, docs/voice.md): stdin is a line
+    /// with the audio's byte count, then that much 16 kHz mono s16le PCM; stdout is what
+    /// was said, from the machine's `herdrup-transcribe`. Exits 127 on a machine without it.
+    /// The count is there because finishing stdin closes this exec channel
+    /// (`CitadelRequestLink`), reply and all: the command must know the audio's end itself.
+    /// `~/.local/bin` is added because an exec's PATH often lacks it.
+    static let transcribeCommand =
+        #"/bin/sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v herdrup-transcribe >/dev/null || exit 127; read n; head -c "$n" | herdrup-transcribe'"#
+
+    /// What was said in `pcm` (16 kHz mono s16le), or nil when this machine is not a voice
+    /// host. Throws the machine's note when its transcriber fails.
+    func transcribe(pcm: Data) async throws -> String? {
+        let link = backend.openStreamLink(Self.transcribeCommand)
+        let output = TranscribeOutput()
+        // Left unfinished: the channel ends when the command exits, not when stdin does.
+        let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
+        defer { feed.finish() }
+        feed.yield(ByteBuffer(string: "\(pcm.count)\n"))
+        var sent = pcm.startIndex
+        while sent < pcm.endIndex {
+            let end = min(sent + 32_768, pcm.endIndex)
+            feed.yield(ByteBuffer(bytes: pcm[sent..<end]))
+            sent = end
+        }
+        do {
+            try await link.run(stdin: stdin) { chunk in await output.append(chunk) }
+        } catch let exit as RemoteExitError {
+            if exit.remoteExitCode == 127 { return nil }
+            let note = await output.note
+            throw TransportError.machineCommandFailed(stderr: note.isEmpty ? "The machine could not transcribe that." : note)
+        }
+        return await output.text
+    }
+
+    private actor TranscribeOutput {
+        private var stdout = Data()
+        private var stderr = ""
+        func append(_ chunk: ExecCommandOutput) {
+            switch chunk {
+            case .stdout(let bytes): stdout.append(contentsOf: bytes.readableBytesView)
+            case .stderr(let bytes): stderr += String(buffer: bytes)
+            }
+        }
+        var text: String { String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+        /// The transcriber's own words when it failed (curl prints the service's reply), else stderr.
+        var note: String { text.isEmpty ? stderr.trimmingCharacters(in: .whitespacesAndNewlines) : text }
+    }
+
     /// The herdr sessions on this machine (`herdr session list --json`, herdr >= 0.5.3), #347.
     /// Machine-level, so it never carries `--session`. Throws when the command fails, which
     /// is what an older herdr without sessions does: callers treat that as "default only".

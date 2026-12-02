@@ -63,6 +63,39 @@ final class AgentVoiceCommandTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("reads"), encoding: .utf8), "6\n")
     }
 
+    func testTranscribeHandsOverExactlyTheCountedAudioAndPrintsTheWords() throws {
+        XCTAssertTrue(CitadelTransport.isShellLiteral(
+            String(CitadelTransport.transcribeCommand.dropFirst("/bin/sh -c '".count).dropLast())))
+        // The fake reports how many bytes it was given; stdin stays open past the audio,
+        // as the app's exec channel does, so only the count can end it.
+        try fake("herdrup-transcribe", #"printf "heard %s bytes\n" "$(wc -c | tr -d " ")""#)
+        let (status, stdout) = try transcribe(stdin: Data("32000\n".utf8) + Data(repeating: 7, count: 32_000) + Data("left over".utf8))
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(stdout, "heard 32000 bytes\n")
+    }
+
+    func testTranscribeExits127OnAMachineThatIsNotAVoiceHost() throws {
+        XCTAssertEqual(try transcribe(stdin: Data("4\nabcd".utf8)).0, 127)
+    }
+
+    private func transcribe(stdin: Data) throws -> (Int32, String) {
+        let input = home.appendingPathComponent("stdin")
+        try stdin.write(to: input)
+        let process = Process()
+        let out = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", CitadelTransport.transcribeCommand]
+        // HOME's .local/bin is where the command looks besides PATH; the fakes live in bin.
+        process.environment = ["HOME": home.path, "PATH": home.appendingPathComponent("bin").path + ":/usr/bin:/bin"]
+        process.standardInput = try FileHandle(forReadingFrom: input)
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let stdout = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return (process.terminationStatus, stdout)
+    }
+
     // MARK: - helpers
 
     private func fake(_ name: String, _ body: String) throws {

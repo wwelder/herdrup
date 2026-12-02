@@ -184,10 +184,10 @@ targets:
         # Live Activities (#90): opt the app in so ActivityKit may start the agent-session
         # activity on the lock screen / Dynamic Island. Required or Activity.request throws.
         NSSupportsLiveActivities: true
-        # Voice input (#89): the mic button by the Gram composer and terminal reply bar
-        # dictates on-device. Both strings are required or the app crashes the first time
-        # it requests the permission.
-        NSMicrophoneUsageDescription: herdrup uses the microphone only while you dictate. In the message field your speech is transcribed on-device. With a Claude agent's mic, the audio is sent over SSH to your machine, where Claude Code transcribes it with its own voice service.
+        # Voice input (#89): the mic button by a composer. Where the audio goes is in
+        # docs/voice.md; the microphone string must keep saying it. Both strings are
+        # required or the app crashes the first time it requests the permission.
+        NSMicrophoneUsageDescription: herdrup uses the microphone only while you dictate. On an agent's page the audio is sent over SSH to one of your own machines and transcribed there, by your voice host or, for a Claude agent on a machine with a virtual mic, by Claude Code's own voice service. Elsewhere your speech is transcribed on-device.
         NSSpeechRecognitionUsageDescription: herdrup transcribes your dictation into text on-device, so you can talk instead of type. Your speech is not sent anywhere.
         # QR pairing (#126): the camera reads the code `herdr pair` prints on the
         # machine. REQUIRED — like the two strings above, the app crashes the first

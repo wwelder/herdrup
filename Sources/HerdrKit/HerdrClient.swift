@@ -584,6 +584,24 @@ public actor HerdrClient {
         await (transport as? CitadelTransport)?.settleAgentVoice(pane: pane)
     }
 
+    /// Whether this machine is reached over SSH, so it can be asked to transcribe.
+    public nonisolated var isSSHMachine: Bool { transport is CitadelTransport }
+
+    /// Whether this machine has the virtual mic Claude's own voice needs (`streamAgentVoice`).
+    /// Asked once per client; a machine that could not be asked is asked again next time.
+    public func hasVirtualMic() async -> Bool {
+        if let virtualMic { return virtualMic }
+        virtualMic = await (transport as? CitadelTransport)?.hasVirtualMic()
+        return virtualMic ?? false
+    }
+    private var virtualMic: Bool?
+
+    /// What was said in `pcm` (16 kHz mono s16le), transcribed on this machine, or nil when
+    /// it is not a voice host (`CitadelTransport.transcribeCommand`).
+    public func transcribe(pcm: Data) async throws -> String? {
+        try await (transport as? CitadelTransport)?.transcribe(pcm: pcm)
+    }
+
     struct RegisterDeviceParams: Encodable {
         let deviceToken: String
         let platform: String

@@ -1,0 +1,13 @@
+#!/bin/sh
+# herdrup's voice: stdin is 16 kHz mono s16le PCM, stdout is what was said.
+# The app runs this over SSH on a saved machine; see docs/voice.md.
+# `Expect:` off: curl would otherwise wait a second for a 100-continue that never comes.
+curl -s --fail-with-body --max-time 120 -H 'Expect:' -H 'Content-Type: application/octet-stream' \
+    --data-binary @- "http://127.0.0.1:${HERDRUP_STT_PORT:-8178}/" && exit 0
+status=$?
+case $status in
+    7) echo "The speech-to-text service is not running on $(hostname). Start it with: systemctl --user start herdrup-stt" >&2 ;;
+    22) ;; # the service said why, on stdout
+    *) echo "Speech to text failed on $(hostname) (curl exit $status)." >&2 ;;
+esac
+exit $status

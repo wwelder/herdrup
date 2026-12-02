@@ -18,7 +18,8 @@ import SwiftUI
 /// the newer transcriber is a follow-up once the build runner's Xcode is confirmed.
 @MainActor
 final class SpeechDictator: ObservableObject {
-    enum State: Equatable { case idle, requesting, recording, denied, unavailable }
+    /// `finishing`: recording has stopped and a machine is transcribing it (`start(transcribe:)`).
+    enum State: Equatable { case idle, requesting, recording, finishing, denied, unavailable }
 
     @Published private(set) var state: State = .idle
     /// The live transcript of the CURRENT dictation session (partial results → final).
@@ -49,6 +50,8 @@ final class SpeechDictator: ObservableObject {
     private let segmentSeconds: TimeInterval = 50
     /// The agent session's audio out (`start(agent:)`), nil otherwise.
     private var agentAudio: AsyncStream<Data>.Continuation?
+    /// The session a machine transcribes at stop (`start(transcribe:)`), nil otherwise.
+    private var machineSession: (recording: PCMRecording, transcribe: @MainActor (Data) async throws -> String)?
     /// Bumped on every stop/finalize/roll. An in-flight recognition callback captures its
     /// generation and no-ops if it no longer matches, so a stale callback from a retired
     /// task can't touch a newer one.
@@ -67,14 +70,14 @@ final class SpeechDictator: ObservableObject {
     /// Callers gate Send on this so a rapid Send DURING permission acquisition can't clear
     /// the field out from under a session that is about to start (and then have the next
     /// partial restore the just-sent text).
-    var isBusy: Bool { state == .recording || state == .requesting }
+    var isBusy: Bool { state == .recording || state == .requesting || state == .finishing }
 
     /// Start a dictation session, requesting mic + speech permission on first use.
     func start() {
         // Block re-entry while a start is already in flight or a session is live: a rapid
         // double-tap would otherwise install a SECOND tap on the input node (a crash) and
         // spawn a second recognition task.
-        guard state != .requesting, state != .recording else { return }
+        guard !isBusy else { return }
         accumulator.reset()
         recovery = DictationRecovery()
         transcript = ""
@@ -104,7 +107,39 @@ final class SpeechDictator: ObservableObject {
     /// so nothing is recognized here and `transcript` stays empty. A failure `send` reports
     /// while still recording ends the session with its note.
     func start(agent send: @escaping @MainActor (AsyncStream<Data>) async throws -> Void) {
-        guard state != .requesting, state != .recording else { return }
+        startMic(deniedNote: "To talk to the agent, enable Microphone for herdrup in Settings.") {
+            try self.beginAgentSession(send)
+        }
+    }
+
+    /// Record for a machine to transcribe: nothing is recognized on the phone. The mic is
+    /// kept as 16 kHz mono s16le, and at stop `transcribe` (`VoiceTranscriber`) turns all of
+    /// it into `transcript` while the state is `finishing`.
+    func start(transcribe: @escaping @MainActor (Data) async throws -> String) {
+        #if DEBUG
+        // A recording from a file instead of the mic, so a simulator run can check the path
+        // from the mic button to the agent without audio hardware.
+        if let path = ProcessInfo.processInfo.environment["HERDR_DEBUG_VOICE_PCM"],
+           let pcm = FileManager.default.contents(atPath: path), !isBusy {
+            transcript = ""
+            note = nil
+            machineSession = (PCMRecording(pcm), transcribe)
+            state = .recording
+            return
+        }
+        #endif
+        startMic(deniedNote: "To dictate, enable Microphone for herdrup in Settings.") {
+            let recording = PCMRecording()
+            try self.tapPCM { recording.append($0) }
+            self.machineSession = (recording, transcribe)
+            self.state = .recording
+        }
+    }
+
+    /// The mic-only start `start(agent:)` and `start(transcribe:)` share: permission, then `begin`.
+    private func startMic(deniedNote: String, begin: @escaping @MainActor () throws -> Void) {
+        guard !isBusy else { return }
+        transcript = ""
         note = nil
         state = .requesting
         AVAudioApplication.requestRecordPermission { granted in
@@ -112,11 +147,11 @@ final class SpeechDictator: ObservableObject {
                 guard self.state == .requesting else { return }
                 guard granted else {
                     self.state = .denied
-                    self.note = "To talk to the agent, enable Microphone for herdrup in Settings."
+                    self.note = deniedNote
                     return
                 }
                 do {
-                    try self.beginAgentSession(send)
+                    try begin()
                 } catch {
                     self.teardown()
                     self.state = .unavailable
@@ -126,12 +161,30 @@ final class SpeechDictator: ObservableObject {
         }
     }
 
-    /// Stop the current session and finalize; the transcript stays put.
+    /// Stop the current session and finalize; the transcript stays put. A session a machine
+    /// transcribes gets its words now.
     func stop() {
         guard state == .recording || state == .requesting else { return }
         generation &+= 1   // invalidate any in-flight callbacks from this session
         finishAudio()
         state = .idle
+        guard let (recording, transcribe) = machineSession else { return }
+        machineSession = nil
+        // ponytail: sent whole after the stop (32 KB a second); stream it while recording
+        // if long dictations ever wait too long for their words.
+        let pcm = recording.data
+        guard pcm.count >= 9_600 else { return }   // under 0.3 s: a tap and a second thought
+        state = .finishing
+        Task { @MainActor in
+            do {
+                transcript = try await transcribe(pcm)
+            } catch TransportError.machineCommandFailed(let stderr) {
+                note = stderr
+            } catch {
+                note = "Couldn't reach the machine that transcribes voice."
+            }
+            state = .idle
+        }
     }
 
     // MARK: - internals
@@ -248,22 +301,27 @@ final class SpeechDictator: ObservableObject {
         startSegment(recognizer: recognizer)   // box.set ends the rolled request -> it finalizes
     }
 
-    private func beginAgentSession(_ send: @escaping @MainActor (AsyncStream<Data>) async throws -> Void) throws {
+    /// Starts the mic and hands `onChunk` its audio as 16 kHz mono s16le, on the audio thread.
+    private func tapPCM(_ onChunk: @escaping @Sendable (Data) -> Void) throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: .duckOthers)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard let pcm = PCM16k(from: format) else { throw CocoaError(.featureUnsupported) }
-        let (audio, continuation) = AsyncStream<Data>.makeStream()
-        agentAudio = continuation
         let relay = levelRelay
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             relay.publish(VoiceLevelRelay.rms(of: buffer))
-            if let chunk = pcm.convert(buffer) { continuation.yield(chunk) }
+            if let chunk = pcm.convert(buffer) { onChunk(chunk) }
         }
         engine.prepare()
         try engine.start()
+    }
+
+    private func beginAgentSession(_ send: @escaping @MainActor (AsyncStream<Data>) async throws -> Void) throws {
+        let (audio, continuation) = AsyncStream<Data>.makeStream()
+        agentAudio = continuation
+        try tapPCM { continuation.yield($0) }
         state = .recording
         let gen = generation
         Task { @MainActor in
@@ -298,7 +356,10 @@ final class SpeechDictator: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func teardown() { finishAudio() }
+    private func teardown() {
+        finishAudio()
+        machineSession = nil
+    }
 }
 
 /// Which language dictation listens in.
@@ -403,6 +464,25 @@ private final class PCM16k: @unchecked Sendable {
     }
 }
 
+/// The mic's 16 kHz PCM for a machine to transcribe (`SpeechDictator.start(transcribe:)`),
+/// appended on the audio thread and read once at stop.
+private final class PCMRecording: @unchecked Sendable {
+    /// Ten minutes, the most a voice host takes (scripts/voice-host/server.py).
+    // ponytail: a dictation longer than that loses its end.
+    static let maxBytes = 32_000 * 600
+    private let lock = NSLock()
+    private var bytes: Data
+    init(_ bytes: Data = Data()) { self.bytes = bytes.prefix(Self.maxBytes) }
+    func append(_ chunk: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if bytes.count + chunk.count <= Self.maxBytes { bytes.append(chunk) }
+    }
+    var data: Data {
+        lock.lock(); defer { lock.unlock() }
+        return bytes
+    }
+}
+
 /// Thread-safe holder for the current recognition request. The audio tap (an audio thread)
 /// appends buffers through this while the main actor SWAPS the request on each segment roll.
 /// A single `NSLock` around one reference is enough — append and set never contend for long.
@@ -442,6 +522,9 @@ struct MicButton: View {
     /// Set for an agent with its own voice mode: the mic streams to it and the agent
     /// transcribes into its prompt (`SpeechDictator.start(agent:)`); the field is untouched.
     var agentVoice: (@MainActor (AsyncStream<Data>) async throws -> Void)?
+    /// Set where a saved machine transcribes (`VoiceTranscriber`): the mic records, and at
+    /// stop the machine's words are appended to the field (`SpeechDictator.start(transcribe:)`).
+    var transcribe: (@MainActor (Data) async throws -> String)?
     /// Bumped by the parent to stop recording, e.g. when the owner sends mid-dictation.
     var stopToken: Int = 0
     /// The parent is waiting on the agent to write the last words: a spinner, not the mic.
@@ -455,6 +538,8 @@ struct MicButton: View {
     /// The field's content when recording started; the transcript is appended after it.
     @State private var base: String = ""
     @State private var showNote = false
+    /// A spinner instead of the mic: the parent's wait for the agent, or a machine transcribing.
+    private var isFinishing: Bool { finishing || dictator.state == .finishing }
 
     var body: some View {
         Button {
@@ -465,11 +550,17 @@ struct MicButton: View {
                 onStart()
                 let meter = meter
                 dictator.levelHandler = { level in meter?.push(level) }
-                if let agentVoice { dictator.start(agent: agentVoice) } else { dictator.start() }
+                if let agentVoice {
+                    dictator.start(agent: agentVoice)
+                } else if let transcribe {
+                    dictator.start(transcribe: transcribe)
+                } else {
+                    dictator.start()
+                }
             }
         } label: {
             ZStack {
-                if dictator.state == .requesting || finishing {
+                if dictator.state == .requesting || isFinishing {
                     ProgressView().controlSize(.small).tint(Palette.textDim)
                         .frame(width: 44, height: 44)
                 } else {
@@ -483,9 +574,9 @@ struct MicButton: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.75), value: dictator.state)
         }
         .buttonStyle(.plain)
-        .disabled(finishing)
+        .disabled(isFinishing)
         .background { if dictator.isRecording { VoiceRipples() } }
-        .accessibilityLabel(finishing ? "Finishing dictation" : dictator.isRecording ? "Stop dictation" : "Dictate")
+        .accessibilityLabel(isFinishing ? "Finishing dictation" : dictator.isRecording ? "Stop dictation" : "Dictate")
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: dictator.isRecording)
         // Live-append the transcript to the bound field as partial results arrive.
         .onChange(of: dictator.transcript) { _, t in
@@ -496,7 +587,7 @@ struct MicButton: View {
         // the mic is tapped — not only once recognition is live.
         .onChange(of: dictator.state) { _, state in
             recording?.wrappedValue = dictator.isBusy
-            if state == .recording { meter?.begin() } else if !dictator.isBusy { meter?.end() }
+            if state == .recording { meter?.begin() } else if state != .requesting { meter?.end() }
         }
         .onChange(of: stopToken) { _, _ in dictator.stop() }
         .onChange(of: isActive) { _, active in if !active { dictator.stop() } }
@@ -506,5 +597,45 @@ struct MicButton: View {
         .alert("Dictation", isPresented: $showNote, presenting: dictator.note) { _ in
             Button("OK", role: .cancel) {}
         } message: { Text($0) }
+    }
+}
+
+/// Speech to text for the mic on a saved machine: the voice host, the one that has
+/// `herdrup-transcribe` (docs/voice.md). The recording goes there over SSH and the words
+/// come back for the reply field, so the pane's own machine needs no audio setup.
+@MainActor
+enum VoiceTranscriber {
+    /// `SavedHost.id.uuidString` of the machine that transcribed last. It is asked first.
+    static let machineKey = "voice.machine"
+
+    /// Whether there is a machine to ask: the pane's own over SSH, or a saved one.
+    static func canAsk(near client: HerdrClient) -> Bool {
+        client.isSSHMachine || SavedHostsStore.shared.hosts.contains { FleetClients.shared.client(for: $0) != nil }
+    }
+
+    /// What was said in `pcm` (16 kHz mono s16le). Asks the machine that transcribed last,
+    /// then the pane's own, then every other saved machine, and remembers the one that answers.
+    // ponytail: one after another, so a first use waits out a saved machine that is switched
+    // off. Ask them together, or add a Settings picker like Feed's, if that ever bites.
+    static func transcribe(_ pcm: Data, near client: HerdrClient) async throws -> String {
+        let last = UserDefaults.standard.string(forKey: machineKey)
+        var candidates: [(id: String?, client: HerdrClient)] = [(nil, client)]
+        for host in SavedHostsStore.shared.hosts {
+            guard let saved = FleetClients.shared.client(for: host) else { continue }
+            let id = host.id.uuidString
+            if id == last { candidates.insert((id, saved), at: 0) } else { candidates.append((id, saved)) }
+        }
+        var failure: Error?
+        for candidate in candidates {
+            do {
+                guard let text = try await candidate.client.transcribe(pcm: pcm) else { continue }
+                if let id = candidate.id { UserDefaults.standard.set(id, forKey: machineKey) }
+                return text
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        throw failure ?? TransportError.machineCommandFailed(
+            stderr: "None of your machines transcribes voice yet. Set one up with scripts/voice-host/install.sh from the herdrup repo.")
     }
 }

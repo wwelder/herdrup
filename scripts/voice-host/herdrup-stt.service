@@ -1,0 +1,12 @@
+[Unit]
+Description=herdrup speech-to-text (Whisper, 127.0.0.1:8178)
+
+[Service]
+# cuBLAS and cuDNN come from the venv's pip wheels, which are not on the loader's path.
+Environment=LD_LIBRARY_PATH=%h/.local/share/herdrup-stt/.venv/lib/python3.12/site-packages/nvidia/cublas/lib:%h/.local/share/herdrup-stt/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+ExecStart=%h/.local/share/herdrup-stt/.venv/bin/python %h/.local/share/herdrup-stt/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
