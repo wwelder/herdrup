@@ -12,7 +12,7 @@ enum ShareStorage {
         guard let defaults = UserDefaults(suiteName: group) else {
             preconditionFailure("Shared Herdrup storage is unavailable")
         }
-        #if !HERDR_SHARE_EXTENSION
+        #if !HERDR_SHARE_EXTENSION && !HERDR_WIDGET_EXTENSION
         // One-way migration. Never resurrect a removed entry from old app defaults.
         for key in [hostsKey, guestsKey, sessionsKey] {
             if defaults.object(forKey: key) == nil,

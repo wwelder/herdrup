@@ -633,6 +633,17 @@ public struct ProviderUsage: Equatable, Sendable {
     public let resetsAt: Date?
 }
 
+/// One `accounts.list` answer: see `HerdrClient.machineNumbers()`.
+public struct MachineNumbers: Sendable {
+    public let accounts: [CredentialAccount]
+    public let apm: Double?
+
+    public init(accounts: [CredentialAccount], apm: Double?) {
+        self.accounts = accounts
+        self.apm = apm
+    }
+}
+
 /// Every account that reports usage, Claude's first, then Codex's, then agy's, then the
 /// rest, each in the machine's order and measured by its tightest window.
 public func accountUsage(accounts: [CredentialAccount]) -> [ProviderUsage] {

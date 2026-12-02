@@ -615,6 +615,8 @@ public struct AccountUsage: Decodable, Equatable, Sendable {
 
 struct AccountsListResult: Decodable {
     let accounts: [CredentialAccount]
+    /// Added for the home-screen widget; nil from an older daemon.
+    var apm: Double?
 }
 
 // MARK: - Reads

@@ -366,6 +366,14 @@ targets:
       - path: PrivacyManifests/HerdrWidgets/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Shared
+      # The widget's own refresh (HerdrWidgets/WidgetRefresh.swift) reaches the machine the
+      # way the share extension does: the saved machines, their Keychain secret, the pinned
+      # host keys, and the app's snapshot writer.
+      - path: App/SavedHosts.swift
+      - path: App/KeychainHostKeyPolicy.swift
+      - path: App/ShareStorage.swift
+      - path: App/SessionChoice.swift
+      - path: App/WidgetSync.swift
       # ONLY THE FACES THE WIDGET REGISTERS. `App/Fonts` is shared with the app, and
       # pulling the whole directory in put a second copy of SymbolsNerdFontMono
       # (2.6 MB, more than twice every other bundled face combined) inside the appex,
@@ -387,6 +395,8 @@ targets:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
       - sdk: ActivityKit.framework
+      - package: HerdrKit
+        product: HerdrKit
     info:
       path: HerdrWidgets/Info.plist
       properties:
@@ -405,6 +415,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: inc.simcast.herdrup.widgets
+        # App-only code in the shared files above stays out (see SavedHosts, ShareStorage).
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HERDR_WIDGET_EXTENSION"
+        APPLICATION_EXTENSION_API_ONLY: YES
         # The App Group the home-screen widgets read their snapshot from.
         CODE_SIGN_ENTITLEMENTS: HerdrWidgets/HerdrWidgets.entitlements
         MARKETING_VERSION: "1.2.1"

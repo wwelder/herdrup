@@ -189,6 +189,7 @@ struct RootView: View {
                 onDisconnect: { disconnect() },
                 host: credentials.host,
                 hostKey: SessionChoice.storeKey(credentials),
+                widgetMachine: SessionChoice.widgetKey(credentials),
                 session: credentials.session,
                 onSwitchSession: { switchSession(to: $0) },
                 sessionCache: sessionCache,
@@ -1776,6 +1777,8 @@ struct TerminalHomeView: View {
     /// Canonical `host:port` key that scopes saved terminals to THIS connection (a terminal is a pane
     /// on one daemon). Empty only in the DEBUG mock, which has no real terminals.
     var hostKey: String = ""
+    /// `user@host:port#session`: where the home-screen widget's own refresh asks (WidgetRefresh).
+    var widgetMachine: String = ""
     /// The herdr session this home shows (#347); nil is the default session.
     var session: String? = nil
     /// Switch the app to another herdr session on this machine (nil = default).
@@ -1816,6 +1819,8 @@ struct TerminalHomeView: View {
     /// the non-observable buffer above, so even recording a pending result cannot ask
     /// SwiftUI to lay the moving list out again.
     @State private var displayedRoster = AgentRosterSnapshot()
+    /// The last `accounts.list` answer, for the home-screen widgets (`syncWidgets`).
+    @State private var machineNumbers: (numbers: MachineNumbers, readAt: Date)?
     @State private var pendingRoster = AgentRosterPendingBuffer()
     @State private var rosterLoadGate = AgentRosterLoadGateBuffer()
     @State private var rosterScroll = AgentRosterScrollBuffer()
@@ -3646,9 +3651,11 @@ struct TerminalHomeView: View {
         listed.default ? (session ?? "default") == "default" : listed.name == session
     }
 
-    /// Hand the home-screen widgets what this home sees (WidgetSync skips unchanged snapshots).
+    /// Hand the home-screen widgets the last `accounts.list` answer: usage, APM and cards
+    /// together (WidgetSync skips unchanged snapshots).
     private func syncWidgets() {
-        WidgetSync.update(accounts: accounts, apm: LiveActivityController.shared.apm)
+        guard let machineNumbers else { return }
+        WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine)
     }
 
     /// The connected session's name as the pills show it.
@@ -4928,7 +4935,7 @@ struct TerminalHomeView: View {
         // answers are still applied after the list's, as before. Unstructured, so a
         // failed list returns at once instead of waiting for them.
         let client = client
-        let accountsFetch = Task { try? await client.accountsList() }
+        let accountsFetch = Task { try? await client.machineNumbers() }
         let capabilitiesFetch: Task<Result<ServerCapabilities?, Error>, Never>? =
             checkedSessionTransferCapability ? nil : Task {
                 do { return .success(try await client.serverCapabilities()) } catch { return .failure(error) }
@@ -4978,8 +4985,11 @@ struct TerminalHomeView: View {
             // daemon without accounts.list, keeps the freshest successful value. The
             // post-await generation check prevents a stalled older load from replacing
             // either the visible or pending snapshot after a newer load completes.
-            if let fetchedAccounts = await accountsFetch.value {
+            if let numbers = await accountsFetch.value {
                 guard rosterLoadGate.accepts(loadToken) else { return }
+                let fetchedAccounts = numbers.accounts
+                machineNumbers = (numbers, Date())
+                syncWidgets()
                 // Replayed again: live updates may have landed during this await.
                 receiveRoster(agents: liveEvents.ledger.replay(onto: listing.agents, after: liveMark),
                               accounts: fetchedAccounts)
