@@ -5,12 +5,14 @@ import SwiftUI
 
 /// The `chatview` mock's root: the Agents home over `ChatMockTransport`, with the omp agent
 /// `herdr-app` blocked on a question. Each launch starts from the Settings default named by
-/// `HERDR_MOCK_CHAT_OPENS_IN` (`chat` unless set); the column width starts from its default
+/// `HERDR_MOCK_CHAT_OPENS_IN` (`chat` unless set) and PiP on; the column width starts from its default
 /// in every mock run (`HerdrApp.init`).
 struct ChatViewMockHome: View {
     private static let freshPreference: Void = {
         UserDefaults.standard.set(ProcessInfo.processInfo.environment["HERDR_MOCK_CHAT_OPENS_IN"] ?? ChatPreference.chat,
                                   forKey: ChatPreference.key)
+        // Picture in Picture starts from its default (on) too.
+        UserDefaults.standard.removeObject(forKey: TerminalPiP.enabledKey)
     }()
 
     @State private var client: HerdrClient = {
