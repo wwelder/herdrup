@@ -46,25 +46,33 @@ enum WidgetSync {
     /// Loads, changes and saves under the lock; `change` returns false to leave it as it is.
     @discardableResult
     private static func write(reload: Bool, _ change: (inout WidgetSnapshot) -> Bool) -> WidgetSnapshot? {
-        let (saved, changed): (WidgetSnapshot?, Bool) = locked {
+        let result: (WidgetSnapshot?, Bool)? = locked {
             let previous = WidgetSnapshot.load()
             var snapshot = previous ?? WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: .distantPast)
             guard change(&snapshot), snapshot != previous else { return (previous, false) }
             snapshot.save()
             return (snapshot, true)
         }
+        // Lock busy past its bound: this write is skipped; the next poll or reload writes again.
+        guard let (saved, changed) = result else { return WidgetSnapshot.load() }
         if changed, reload { WidgetCenter.shared.reloadAllTimelines() }
         return saved
     }
 
-    /// `flock` on a file in the app group: shared by the app and the widget extension.
-    private static func locked<T>(_ body: () -> T) -> T {
+    /// `flock` on a file in the app group, shared by the app and the widget extension. Waits at most
+    /// half a second (the holder only loads and saves), so neither side can hang on the other.
+    // ponytail: UserDefaults reaches the other process through cfprefsd, not synchronously under
+    // this lock; a file read and written under it would close that window if it ever matters.
+    private static func locked<T>(_ body: () -> T) -> T? {
         guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: WidgetSnapshot.appGroup)
         else { return body() }
         let fd = open(dir.appendingPathComponent("widget-snapshot.lock").path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return body() }
         defer { close(fd) }   // closing releases the lock
-        flock(fd, LOCK_EX)
-        return body()
+        for _ in 0..<20 {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return body() }
+            usleep(25_000)
+        }
+        return nil
     }
 }
