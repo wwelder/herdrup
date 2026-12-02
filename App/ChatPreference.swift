@@ -23,9 +23,11 @@ enum ChatPreference {
     }
 
     /// The Chat view exists for the agents whose session herdr reads: omp, Claude Code and Codex.
-    static func hasChat(_ agentKind: String?) -> Bool {
-        guard let kind = agentKind?.lowercased() else { return false }
-        return ["omp", "claude", "codex"].contains { kind == $0 || kind.hasPrefix($0 + " ") || kind.hasPrefix($0 + "-") }
+    static func hasChat(_ agentKind: String?) -> Bool { AgentChatSupport.hasChat(agentKind) }
+    static func isAgy(_ agentKind: String?) -> Bool { AgentChatSupport.isAgy(agentKind) }
+    static func maySupportChat(_ agentKind: String?) -> Bool { AgentChatSupport.maySupportChat(agentKind) }
+    static func supportsChat(_ agentKind: String?, transcriptCapable: Bool, agyCapable: Bool) -> Bool {
+        AgentChatSupport.supportsChat(agentKind, transcriptCapable: transcriptCapable, agyCapable: agyCapable)
     }
 }
 

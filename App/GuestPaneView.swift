@@ -27,6 +27,8 @@ struct GuestPaneView: View {
     @StateObject private var chatModel: ChatModel
     /// The host serves `agent.transcript` to guests (its pong's `agent_transcript`).
     @State private var transcriptCapable = false
+    /// The host serves `agy` transcripts to guests (its pong's `transcript_agy`).
+    @State private var transcriptAgyCapable = false
     /// The Chat tab has been made the default once; after that the guest's own pick stands.
     @State private var chatDefaulted = false
 
@@ -102,7 +104,8 @@ struct GuestPaneView: View {
     /// The Chat tab: a shared omp, Claude Code or Codex agent on a host that serves guests its transcript, until
     /// the host says it cannot.
     private var showsChat: Bool {
-        transcriptCapable && ChatPreference.hasChat(agent?.agent) && !chatModel.unsupported
+        ChatPreference.supportsChat(agent?.agent, transcriptCapable: transcriptCapable,
+                                    agyCapable: transcriptAgyCapable) && !chatModel.unsupported
     }
     private var showingChat: Bool { showsChat && tab == .chat }
     /// Neither Gram nor Chat covers the terminal.
@@ -172,7 +175,9 @@ struct GuestPaneView: View {
         }
         // The Chat tab exists only where the host serves guests `agent.transcript`.
         .task(id: access.id) {
-            transcriptCapable = (try? await client.serverCapabilities())?.agentTranscript ?? false
+            let capabilities = try? await client.serverCapabilities()
+            transcriptCapable = capabilities?.agentTranscript ?? false
+            transcriptAgyCapable = capabilities?.transcriptAgy ?? false
         }
         // A shared omp agent opens in Chat, once; afterwards the guest's own pick stands.
         .onChange(of: showsChat, initial: true) { _, available in

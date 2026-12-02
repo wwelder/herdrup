@@ -1179,6 +1179,9 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
     public let paneHistory: Bool
     /// `agent.transcript` pages an omp agent's conversation for the Chat view (herdr#306).
     public let agentTranscript: Bool
+    /// `agent.transcript` also serves Antigravity CLI (`agy`) agents by reading their SQLite
+    /// conversation database. Clients offer Chat for `agy` only when this is true.
+    public let transcriptAgy: Bool
     /// `agent.answer` answers omp's pending `ask` question from the app (herdr#308).
     public let agentAnswer: Bool
     /// `agent.avatar.set` / `agent.avatar.get` exist and `AgentInfo.avatar` is reported
@@ -1202,6 +1205,7 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         case apiBridgeMulti = "api_bridge_multi"
         case paneHistory = "pane_history"
         case agentTranscript = "agent_transcript"
+        case transcriptAgy = "transcript_agy"
         case agentAnswer = "agent_answer"
         case agentAvatar = "agent_avatar"
         case agentGroups = "agent_groups"
@@ -1223,6 +1227,7 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         apiBridgeMulti = try c.decodeIfPresent(Bool.self, forKey: .apiBridgeMulti) ?? false
         paneHistory = try c.decodeIfPresent(Bool.self, forKey: .paneHistory) ?? false
         agentTranscript = try c.decodeIfPresent(Bool.self, forKey: .agentTranscript) ?? false
+        transcriptAgy = try c.decodeIfPresent(Bool.self, forKey: .transcriptAgy) ?? false
         agentAnswer = try c.decodeIfPresent(Bool.self, forKey: .agentAnswer) ?? false
         agentAvatar = try c.decodeIfPresent(Bool.self, forKey: .agentAvatar) ?? false
         agentGroups = try c.decodeIfPresent(Bool.self, forKey: .agentGroups) ?? false
