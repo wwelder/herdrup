@@ -1705,13 +1705,19 @@ struct ScrollActivityObserver: UIViewRepresentable {
             }
         }
 
+        /// Called from `dismantleUIView`, i.e. while SwiftUI is tearing the view graph down.
+        /// Writing SwiftUI state there is an exclusivity violation that aborts the app
+        /// (`swift_beginAccess` fatal in `GraphHost.isUpdating`, TestFlight crash on 1.2.1
+        /// (238): leaving Chat while it was still decelerating). So the final "scrolling
+        /// ended" is delivered on the next main-queue turn, after the teardown finished.
         func stop() {
             displayLink?.invalidate()
             displayLink = nil
             scrollView = nil
             if isActive {
                 isActive = false
-                onChange(false)
+                let onChange = onChange
+                DispatchQueue.main.async { onChange(false) }
             }
         }
     }
@@ -6007,7 +6013,12 @@ struct TerminalPaneContent: View {
                     .allowsHitTesting(!showingChat)
                     .accessibilityHidden(showingChat)
                     .overlay {
-                        if showingChat {
+                        // Only the front pane's chat is mounted, and none in the background
+                        // (`ScenePhase.mountsChat`): a kept-alive pane keeps its ChatModel, so
+                        // fronting it again draws its newest window at once, but not hours of
+                        // drawn rows that every relayout (a rotation, the background
+                        // snapshots) would have to lay out again.
+                        if showingChat, isForeground, scenePhase.mountsChat {
                             ChatView(client: client, model: chatModel, viewer: .owner, eventsPaneID: paneID,
                                      isActive: isForeground, live: true, agentStatus: agent?.agentStatus,
                                      ground: Palette.groundMachine,
@@ -6069,6 +6080,10 @@ struct TerminalPaneContent: View {
         // recognizer to the WINDOW, so N keep-mounted panes would otherwise stack N
         // recognizers that all fire on one edge swipe.
         .overlay { if isForeground && !embedded { EdgeSwipeBack { onClose() } } }
+        // The chat's sheets hang on the page, not on the chat: it unmounts in the background
+        // (`ScenePhase.mountsChat`) and an open note or question must still be open on return.
+        .chatSheets(client: client, model: chatModel, viewer: .owner, presents: showingChat && isForeground,
+                    onOpenTerminal: { setShowsChat(false) })
         // Kept-alive panes behind the front one, Gram or Settings hold their status dot still,
         // and so does the front one while the scene is inactive, like the roster's rings.
         .environment(\.statusMotion, isForeground && scenePhase == .active)

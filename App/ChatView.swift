@@ -66,12 +66,17 @@ final class ChatModel: ObservableObject {
     /// (not per draw), with each row's position by id.
     fileprivate private(set) var rows: [ChatRow] = []
     fileprivate private(set) var rowIndex: [String: Int] = [:]
+    var rowCount: Int { rows.count }
 
     let store: TranscriptStore
+    /// Which sheet the chat has open. Here, not in ChatView, so a sheet survives the chat's
+    /// unmount in the background (`ChatPresentation`).
+    let presentation: ChatPresentation
 
     /// `subagent`: the model pages that subagent's own conversation (read-only) instead.
     init(target: String, subagent: String? = nil) {
         store = TranscriptStore(target: target, subagent: subagent)
+        presentation = ChatPresentation()
         store.onChange = { [weak self] in self?.sync() }
     }
 
@@ -394,6 +399,42 @@ private enum ChatWindow: Equatable {
     case from(String)
 }
 
+/// The chat sheet that is open, and over what. `ChatModel` owns it and the page presents it
+/// (`chatSheets`), both above ChatView, which unmounts in the background
+/// (`ScenePhase.mountsChat`): a sheet open then is still open on return. Its own object, so
+/// opening a sheet redraws neither the chat nor the page.
+@MainActor
+final class ChatPresentation: ObservableObject {
+    enum Sheet: Identifiable {
+        case note(TranscriptNote)
+        case question(id: String)
+        case selectText(ChatSelectableText)
+        case subagent(TranscriptSubagent)
+
+        var id: String {
+            switch self {
+            case .note(let note): "note:\(note.title)\n\(note.body)"
+            case .question(let id): "question:\(id)"
+            case .selectText(let text): "text:\(text.id)"
+            case .subagent(let subagent): "subagent:\(subagent.id)"
+            }
+        }
+    }
+
+    @Published var sheet: Sheet?
+}
+
+extension ScenePhase {
+    /// Whether a chat may stay mounted. Going to the background, iOS snapshots the scene in
+    /// the other orientation and the other appearance, and each snapshot lays the whole tree
+    /// out again on the main thread under a 10 s watchdog (0x8BADF00D, "scene-update watchdog
+    /// transgression"). A chat is the largest part of that tree, so in the background it is
+    /// unmounted: its `ChatModel`, and so the conversation and any open sheet
+    /// (`ChatPresentation`), stays, and the chat mounts again at its newest message when the
+    /// app comes back.
+    var mountsChat: Bool { self != .background }
+}
+
 /// The omp Chat view: the conversation read from omp's session file, newest at the bottom,
 /// older turns loading as the reader scrolls up (Gram's pattern). Owner and guest share it.
 struct ChatView: View {
@@ -422,7 +463,6 @@ struct ChatView: View {
     @AppStorage(ChatTextSize.storageKey) private var chatFontSize = ChatTextSize.defaultPoints
     private var textScale: CGFloat { CGFloat(chatFontSize / ChatTextSize.defaultPoints) }
     @State private var expanded: Set<String> = []
-    @State private var openNote: TranscriptNote?
     @State private var atBottom = true
     @State private var followingLatest = true
     @State private var userScrolling = false
@@ -430,6 +470,8 @@ struct ChatView: View {
     /// The first scroll to the newest turn has landed: until then the top of the list is
     /// on screen for a moment and must not fetch older pages.
     @State private var landed = false
+    /// What the landing task waits on: the first page loaded and Find shut.
+    private struct LandingTrigger: Hashable { let loaded: Bool; let finding: Bool }
     /// The top of the list is within reach (40 pt) of the viewport's top.
     @State private var topVisible = false
     @State private var selectedSearchHit: String?
@@ -437,15 +479,13 @@ struct ChatView: View {
     @State private var searchResult = TranscriptSearchResult.empty
     @State private var searchKey = ChatSearchKey.none
     @State private var searchTexts = ChatSearchTextCache()
-    @State private var openQuestionID: String?
-    /// The message whose Select Text sheet is open.
-    @State private var selectingText: ChatSelectableText?
-    /// The subagent whose conversation is open (owner only).
-    @State private var openSubagent: TranscriptSubagent?
 
     /// Which rows are drawn (`drawnStart`): the newest `renderWindow` until the chat lands,
     /// then from a fixed row down, so rows arriving at the tail never push out the top of
     /// what the reader sees. Reaching the top reveals another window before any fetch.
+    /// While the chat follows its tail the top slides down again (`slideWindowToTail`): the
+    /// rows are an eager stack, so a window that only grew made every relayout lay out every
+    /// row an agent had written since the chat opened, hours of them.
     @State private var drawWindow = ChatWindow.newest
 
     /// Rows drawn at first and revealed per arrival at the top: a few screens, cheap to lay
@@ -457,6 +497,10 @@ struct ChatView: View {
         #endif
         return 40
     }
+
+    /// Following the tail, the drawn window may grow to this many rows before it slides back
+    /// to the newest `renderWindow`.
+    static var followedWindowCap: Int { renderWindow * 2 }
 
     /// How long typing must pause before the term is searched.
     private static let typingPause: Duration = .milliseconds(180)
@@ -561,18 +605,6 @@ struct ChatView: View {
             guard isActive else { return }
             Task { await model.refresh(client: client) }
         }
-        .sheet(item: Binding(get: { openNote.map(IdentifiedNote.init) }, set: { openNote = $0?.note })) { item in
-            ChatNoteSheet(note: item.note)
-        }
-        .sheet(isPresented: Binding(get: { openQuestionID != nil }, set: { if !$0 { openQuestionID = nil } })) {
-            questionSheet
-        }
-        .sheet(item: $selectingText) { item in
-            ChatSelectTextSheet(text: item.text)
-        }
-        .sheet(item: $openSubagent) { subagent in
-            ChatSubagentSheet(client: client, target: model.target, subagent: subagent)
-        }
         .environment(\.chatTextScale, textScale)
         .environment(\.chatSearchQuery, findRequest?.term ?? "")
     }
@@ -617,7 +649,11 @@ struct ChatView: View {
         // The resizer's width is the chat's whole width: the most the column can take.
         .conversationColumnResizer(.chat)
         .background { probe("chat-area", "Chat area") }
-        .task(id: model.loaded) {
+        // Land once loaded and Find is shut. Keyed on both: a ChatView remounted after
+        // `.background` (`ScenePhase.mountsChat`) with Find still open starts unlanded, and
+        // only closing Find (not `model.loaded`) can let it land; the guard keeps it a no-op
+        // once landed. Shared by the owner and guest panes.
+        .task(id: LandingTrigger(loaded: model.loaded, finding: findRequest != nil)) {
             guard model.loaded, !landed, findRequest == nil else { return }
             for _ in 0..<8 {
                 scrollPosition.jumpToLatest()
@@ -627,6 +663,7 @@ struct ChatView: View {
             landed = true
             drawWindow = windowStarting(at: drawnStart)
         }
+        .onChange(of: model.rowCount) { _, _ in slideWindowToTail() }
         // One search update per change: a new term (once typing pauses), a step (Next or
         // Previous), or a new transcript under the same term.
         .task(id: findRequest?.term ?? "") {
@@ -650,9 +687,10 @@ struct ChatView: View {
     private func transcriptColumn(_ proxy: ScrollViewProxy, hits: [TranscriptSearchHit]) -> some View {
         let hitsByRow = Dictionary(grouping: hits, by: \.rowID)
         let actions = rowActions
+        let start = drawnStart
         return VStack(alignment: .leading, spacing: 10) {
             topSentinel(proxy)
-            ForEach(model.rows[drawnStart...]) { row in
+            ForEach(model.rows[start...]) { row in
                 chatRow(row, hits: hitsByRow[row.id] ?? [], actions: actions)
                     .equatable()
                     .id(row.id)
@@ -826,48 +864,14 @@ struct ChatView: View {
     private var rowActions: ChatRowActions {
         ChatRowActions(
             toggle: { key in toggle(key) },
-            openNote: { note in openNote = note },
-            openQuestion: { id in openQuestionID = id },
+            openNote: { note in model.presentation.sheet = .note(note) },
+            openQuestion: { id in model.presentation.sheet = .question(id: id) },
             answer: { id, option in Task { await model.answer(client: client, askID: id, option: option) } },
             openTerminal: {
-                openQuestionID = nil
+                model.presentation.sheet = nil
                 onOpenTerminal()
             },
-            selectText: { text in selectingText = text })
-    }
-
-    private var questionSheet: some View {
-        ChatContentSheet {
-            if let turn = model.turns.first(where: { $0.items.contains(where: { $0.id == openQuestionID }) }),
-               let item = turn.items.first(where: { $0.id == openQuestionID }),
-               case .ask(let id, let ask, let pending) = item {
-                VStack(alignment: .leading, spacing: 12) {
-                    questionCard(id: id, ask: ask, pending: pending)
-                    if case .user(let text, _) = turn.prompt?.kind, !text.isEmpty {
-                        DisclosureGroup("Show context") { ChatMarkdownView(markdown: text).textSelection(.enabled) }
-                            .font(Typography.app(14 * textScale))
-                    }
-                }
-            } else {
-                Text("This question is no longer available.")
-            }
-        }
-        .accessibilityIdentifier("chat-question-sheet")
-    }
-
-    // MARK: - Rows
-
-    private func questionCard(id: String, ask: TranscriptAsk, pending: TranscriptPendingAsk?) -> some View {
-        ChatAskCard(id: id, ask: ask, pending: pending, viewer: viewer,
-                    answering: model.answeringAskID == id,
-                    problem: model.answerProblem?.askID == id ? model.answerProblem : nil,
-                    onAnswer: { option in
-                        Task { await model.answer(client: client, askID: id, option: option) }
-                    },
-                    onOpenTerminal: {
-                        openQuestionID = nil
-                        onOpenTerminal()
-                    })
+            selectText: { text in model.presentation.sheet = .selectText(text) })
     }
 
     // MARK: - Top of the list
@@ -936,6 +940,22 @@ struct ChatView: View {
         guard index < rows.count else { return nil }
         if case .day = rows[index], index + 1 < rows.count { index += 1 }
         return rows[index].id
+    }
+
+    /// New rows arrived while the chat follows its tail: once the window holds more than
+    /// `followedWindowCap` rows, its top slides down to the newest `renderWindow`. The rows that
+    /// go are above the screen, so the reader sees nothing move; the tail is put back before the
+    /// next frame. A reader who scrolled up stops following, and keeps every row until they
+    /// come back down. Not while a search holds the chat.
+    private func slideWindowToTail() {
+        let count = model.rows.count
+        guard landed, followingLatest, findRequest == nil,
+              count - drawnStart > Self.followedWindowCap else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { drawWindow = windowStarting(at: count - Self.renderWindow) }
+        let position = scrollPosition
+        Task { @MainActor in position.jumpToLatest() }
     }
 
     /// The reader reached the top: the next window of rows already loaded, else the next
@@ -1135,7 +1155,7 @@ struct ChatView: View {
 
     private func subagentRow(_ subagent: TranscriptSubagent) -> some View {
         ChatSubagentRow(subagent: subagent, opens: !viewer.isGuest && subagent.hasTranscript) {
-            openSubagent = subagent
+            model.presentation.sheet = .subagent(subagent)
         }
         .equatable()
     }
@@ -1265,6 +1285,7 @@ private struct ChatSubagentSheet: View {
     let subagent: TranscriptSubagent
     @StateObject private var model: ChatModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     init(client: HerdrClient, target: String, subagent: TranscriptSubagent) {
         self.client = client
@@ -1274,19 +1295,115 @@ private struct ChatSubagentSheet: View {
 
     var body: some View {
         NavigationStack {
-            ChatView(client: client, model: model, viewer: .owner, eventsPaneID: nil, isActive: true,
-                     live: subagent.status.isRunning, agentStatus: nil, ground: Palette.groundMachine,
-                     onOpenTerminal: { dismiss() })
-                .navigationTitle(subagent.id)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
-                            .accessibilityIdentifier("chat-subagent-done")
-                    }
+            Group {
+                // Like the page's chat, not mounted in the background (`ScenePhase.mountsChat`):
+                // the sheet stays open, its model keeps the conversation, and the chat mounts
+                // again on return.
+                if scenePhase.mountsChat {
+                    ChatView(client: client, model: model, viewer: .owner, eventsPaneID: nil, isActive: true,
+                             live: subagent.status.isRunning, agentStatus: nil, ground: Palette.groundMachine,
+                             onOpenTerminal: { dismiss() })
+                } else {
+                    Palette.groundMachine.ignoresSafeArea()
                 }
+            }
+            .navigationTitle(subagent.id)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier("chat-subagent-done")
+                }
+            }
         }
         .accessibilityIdentifier("chat-subagent-transcript")
+        // Its own notes, questions and Select Text, above its background unmount too.
+        .chatSheets(client: client, model: model, viewer: .owner, presents: true, onOpenTerminal: { dismiss() })
+    }
+}
+
+extension View {
+    /// The chat's sheets (`ChatPresentation`), attached by the page that mounts the chat rather
+    /// than by ChatView, so they stay presented while the chat is unmounted in the background.
+    /// `presents`: the page shows this chat; once it stops (another pane, the Terminal), an
+    /// open sheet closes, as it did with the ChatView that presented it.
+    func chatSheets(client: HerdrClient, model: ChatModel, viewer: ChatViewer, presents: Bool,
+                    onOpenTerminal: @escaping () -> Void) -> some View {
+        modifier(ChatSheets(client: client, model: model, presentation: model.presentation, viewer: viewer,
+                            presents: presents, onOpenTerminal: onOpenTerminal))
+    }
+}
+
+private struct ChatSheets: ViewModifier {
+    let client: HerdrClient
+    let model: ChatModel
+    @ObservedObject var presentation: ChatPresentation
+    let viewer: ChatViewer
+    let presents: Bool
+    let onOpenTerminal: () -> Void
+    @AppStorage(ChatTextSize.storageKey) private var chatFontSize = ChatTextSize.defaultPoints
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $presentation.sheet) { sheet in
+                sheetContent(sheet)
+                    .environment(\.chatTextScale, CGFloat(chatFontSize / ChatTextSize.defaultPoints))
+            }
+            .onChange(of: presents) { _, presents in
+                if !presents { presentation.sheet = nil }
+            }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ sheet: ChatPresentation.Sheet) -> some View {
+        switch sheet {
+        case .note(let note):
+            ChatNoteSheet(note: note)
+        case .question(let id):
+            ChatQuestionSheet(client: client, model: model, viewer: viewer, questionID: id) {
+                presentation.sheet = nil
+                onOpenTerminal()
+            }
+        case .selectText(let text):
+            ChatSelectTextSheet(text: text.text)
+        case .subagent(let subagent):
+            ChatSubagentSheet(client: client, target: model.target, subagent: subagent)
+        }
+    }
+}
+
+/// A question opened from its card: the question, answerable, over the prompt it answers.
+private struct ChatQuestionSheet: View {
+    let client: HerdrClient
+    @ObservedObject var model: ChatModel
+    let viewer: ChatViewer
+    let questionID: String
+    let onOpenTerminal: () -> Void
+    @Environment(\.chatTextScale) private var textScale
+
+    var body: some View {
+        ChatContentSheet {
+            if let turn = model.turns.first(where: { $0.items.contains(where: { $0.id == questionID }) }),
+               let item = turn.items.first(where: { $0.id == questionID }),
+               case .ask(let id, let ask, let pending) = item {
+                VStack(alignment: .leading, spacing: 12) {
+                    ChatAskCard(id: id, ask: ask, pending: pending, viewer: viewer,
+                                answering: model.answeringAskID == id,
+                                problem: model.answerProblem?.askID == id ? model.answerProblem : nil,
+                                onAnswer: { option in
+                                    Task { await model.answer(client: client, askID: id, option: option) }
+                                },
+                                onOpenTerminal: onOpenTerminal)
+                    if case .user(let text, _) = turn.prompt?.kind, !text.isEmpty {
+                        DisclosureGroup("Show context") { ChatMarkdownView(markdown: text).textSelection(.enabled) }
+                            .font(Typography.app(14 * textScale))
+                    }
+                }
+            } else {
+                Text("This question is no longer available.")
+            }
+        }
+        .accessibilityIdentifier("chat-question-sheet")
     }
 }
 
@@ -1733,11 +1850,6 @@ private struct ChatRowRenderProbe: View {
     }
 }
 #endif
-
-private struct IdentifiedNote: Identifiable {
-    let note: TranscriptNote
-    var id: String { note.title + note.body }
-}
 
 // MARK: - The question card
 
