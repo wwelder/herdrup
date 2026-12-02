@@ -34,9 +34,12 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(text(3 * 86_400 + 3600), "3.0d")
         XCTAssertNil(text(-1), "already reset")
         XCTAssertNil(text(nil))
+        let usage = WidgetSnapshot.Usage(provider: "codex", name: nil, remainingPercent: 50, window: "weekly",
+                                         resetsAt: now.addingTimeInterval(9.5 * 3600))
+        XCTAssertEqual(usage.resetTag(now: now), "/9h")
     }
 
-    func testAccountsGroupByProviderAndTheNearestLimitIsTheMostUsed() {
+    func testAccountsGroupByProvider() {
         func u(_ provider: String, _ name: String?, left: Double) -> WidgetSnapshot.Usage {
             .init(provider: provider, name: name, remainingPercent: left, window: "weekly", resetsAt: nil)
         }
@@ -51,8 +54,6 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(rows[2].accounts.first?.providerTitle, "agy")
         XCTAssertEqual(rows[1].accounts.first?.providerTitle, "Codex")
         XCTAssertEqual(rows.map { $0.accounts[0].providerTag }, ["cl", "cx", "agy"])
-        XCTAssertEqual(snapshot.nearestLimit?.title, "Claude qi")
-        XCTAssertNil(WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: now).nearestLimit)
     }
 
     func testSameContentIgnoresOnlyTheTimestamp() {

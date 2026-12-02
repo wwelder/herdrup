@@ -51,6 +51,9 @@ struct WidgetSnapshot: Codable, Equatable {
             if seconds < 86_400 { return "\(Int(seconds / 3600))h" }
             return String(format: "%.1fd", seconds / 86_400)
         }
+
+        /// The reset as the widget writes it after the percent: "/1.3d", "/9h"; nil when unknown.
+        func resetTag(now: Date) -> String? { resetText(now: now).map { "/" + $0 } }
     }
 
     var apm: Double?
@@ -74,9 +77,6 @@ struct WidgetSnapshot: Codable, Equatable {
         }
         return rows
     }
-
-    /// The account closest to its limit: the one reset time the widget shows.
-    var nearestLimit: Usage? { usage.max { $0.usedPercent < $1.usedPercent } }
 
     /// A tap opens the Feed, where the pending cards are.
     var tapURL: URL { AgentActivityDeepLink.feedURL(card: nil) }

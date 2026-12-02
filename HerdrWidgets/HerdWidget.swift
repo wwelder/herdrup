@@ -2,8 +2,8 @@ import SwiftUI
 import WidgetKit
 
 /// The home-screen widget, small (2x2) and medium (4x2): host APM, Feed cards waiting for
-/// the owner, and every account's usage, one row per provider with a small cell per account,
-/// plus the reset of the account nearest its limit. A tap opens the Feed.
+/// the owner, and every account's usage, one row per provider with a small cell per account
+/// (percent used and its own reset). A tap opens the Feed.
 ///
 /// It shows the last `WidgetSnapshot` the app or the notification service saved; a widget
 /// cannot reach the machine itself. Both reload the timeline when they save.
@@ -48,13 +48,13 @@ private struct HerdWidgetView: View {
         Group {
             if let snapshot {
                 if family == .systemMedium {
-                    HStack(alignment: .top, spacing: 14) {
+                    HStack(alignment: .top, spacing: 10) {
                         VStack(alignment: .leading, spacing: 8) {
                             Metric(label: "APM", value: snapshot.apmText, color: WidgetPalette.text)
                             Metric(label: "Cards", value: snapshot.pendingCards.map(String.init),
                                    color: cardsColor(snapshot))
                         }
-                        .frame(width: 78, alignment: .leading)
+                        .frame(width: 64, alignment: .leading)
                         Usage(snapshot: snapshot, now: now, wide: true)
                     }
                 } else {
@@ -99,8 +99,8 @@ private struct Metric: View {
     }
 }
 
-/// One row per provider, each account a small cell (initials, percent used, a thin bar), then
-/// the reset of the account nearest its limit: the only reset worth the space.
+/// One row per provider, each account a small cell: initials, percent used, its own reset
+/// ("/1.3d"), a thin bar.
 private struct Usage: View {
     let snapshot: WidgetSnapshot
     let now: Date
@@ -109,40 +109,38 @@ private struct Usage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: wide ? 7 : 5) {
             ForEach(snapshot.usageByProvider, id: \.provider) { row in
-                HStack(alignment: .top, spacing: wide ? 8 : 5) {
+                HStack(alignment: .top, spacing: wide ? 6 : 5) {
                     Text(wide ? row.accounts[0].providerTitle : row.accounts[0].providerTag)
                         .font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textFaint)
                         .lineLimit(1)
-                        .frame(width: wide ? 44 : 20, alignment: .leading)
+                        .frame(width: wide ? 40 : 20, alignment: .leading)
                     // ponytail: three cells fit a row; a fourth account of one provider is cut.
                     ForEach(Array(row.accounts.prefix(3).enumerated()), id: \.offset) { _, account in
-                        Cell(usage: account, wide: wide)
+                        Cell(usage: account, now: now, wide: wide)
                     }
                 }
-            }
-            if let nearest = snapshot.nearestLimit, let reset = nearest.resetText(now: now) {
-                (Text("\(wide ? nearest.providerTitle : nearest.providerTag) \(nearest.shortName)")
-                    + Text(" resets \(reset)").foregroundColor(WidgetPalette.textFaint))
-                    .font(WidgetFont.plex(wide ? 10 : 9)).foregroundStyle(WidgetPalette.textDim)
-                    .lineLimit(1).minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
+/// Medium: "qi 44% /1.3d" on one line. Small has no room for that, so the reset goes under it.
 private struct Cell: View {
     let usage: WidgetSnapshot.Usage
+    let now: Date
     let wide: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(usage.shortName).font(WidgetFont.geist(wide ? 11 : 9)).foregroundStyle(WidgetPalette.textDim)
-                    .lineLimit(1)
                 Text("\(Int(usage.usedPercent.rounded()))%").font(WidgetFont.plexMedium(wide ? 12 : 10))
-                    .foregroundStyle(tint).lineLimit(1).minimumScaleFactor(0.7)
+                    .foregroundStyle(tint)
+                if wide, let reset { resetText(reset) }
             }
+            .lineLimit(1).minimumScaleFactor(0.75)
+            if !wide, let reset { resetText(reset) }
             ZStack(alignment: .leading) {
                 Capsule().fill(WidgetPalette.textFaint.opacity(0.3))
                 Capsule().fill(tint).frame(width: width * min(max(usage.usedPercent, 0), 100) / 100)
@@ -152,7 +150,13 @@ private struct Cell: View {
         .frame(width: width, alignment: .leading)
     }
 
-    private var width: CGFloat { wide ? 46 : 32 }
+    private var reset: String? { usage.resetTag(now: now) }
+
+    private func resetText(_ text: String) -> some View {
+        Text(text).font(WidgetFont.plex(wide ? 10 : 8)).foregroundStyle(WidgetPalette.textFaint).lineLimit(1)
+    }
+
+    private var width: CGFloat { wide ? 66 : 32 }
 
     private var tint: Color {
         usage.usedPercent >= 85 ? WidgetPalette.died
