@@ -5669,6 +5669,8 @@ struct TerminalPaneContent: View {
     @State private var keyRowHeight: CGFloat = ChatPaneLayout.lastKeyRowHeight
     /// `transcriptCapable` has its answer (or the capability check failed).
     @State private var capabilitiesResolved = false
+    /// The terminal has been mounted once: from then on it stays (`mountsTerminal`).
+    @State private var terminalMounted = false
     /// Per-agent push mute, toggled from the header's ⋯ menu (keyed by this pane's
     /// public id — the same id the push payload carries).
     @ObservedObject private var mute = MuteStore.shared
@@ -5841,7 +5843,10 @@ struct TerminalPaneContent: View {
     /// the terminal under it, 1.67 s without). Once mounted it stays under Chat, warm for the
     /// switch back and for Picture in Picture (`TerminalPiP`), which shows the front pane's
     /// terminal when the app leaves.
+    /// Only its first mount waits: once mounted it stays, so a first switch to Chat keeps its
+    /// scroll position, history, input sender and Picture in Picture.
     private var mountsTerminal: Bool {
+        if terminalMounted { return true }
         if showingChat { return chatModel.loaded }
         let mayOpenInChat = showsChat && ChatPreference.hasChat(agent?.agent)
         return capabilitiesResolved || !mayOpenInChat
@@ -6014,6 +6019,7 @@ struct TerminalPaneContent: View {
                                          })
                             // Reconnect on refresh: a new id re-creates the view → fresh stream/connection.
                             .id(streamGen)
+                            .onAppear { terminalMounted = true }
                             .accessibilityIdentifier("terminal-surface")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { terminalHeight = $0 }

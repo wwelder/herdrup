@@ -440,12 +440,9 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     /// the shared SSH connection, in this transport's session. nil when the channel
     /// cannot start or the daemon refuses: the caller keeps `pane.send_text`.
     func openPaneInput(openLine: String) async -> PaneInputChannel? {
-        let link: RequestChannelLink
-        do {
-            link = try await backend.openLink(Self.inputStreamBridgeCommand(session: credentials.session))
-        } catch {
-            return nil
-        }
+        // Shared-first, like every long-lived stream: on a host with few sessions the
+        // shared connection may be full, and the channel then gets a connection of its own.
+        let link = backend.openStreamLink(Self.inputStreamBridgeCommand(session: credentials.session))
         let channel = PaneInputChannel(link: link, openLine: openLine)
         do {
             try await channel.start()
@@ -496,7 +493,8 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         guard let command = Self.agentVoiceCommand(pane: pane, session: credentials.session) else {
             throw TransportError.machineCommandFailed(stderr: "Voice can't reach this pane.")
         }
-        let link = try await backend.openLink(command)
+        // Shared-first with a fallback connection, as for the pane input stream.
+        let link = backend.openStreamLink(command)
         let stderr = VoiceStderr()
         do {
             try await link.run(stdin: audio) { chunk in
