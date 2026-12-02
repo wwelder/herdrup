@@ -2040,6 +2040,9 @@ struct TerminalHomeView: View {
     @AppStorage("ui.fontScale") private var uiFontScale: Double = 1.0
     /// First launch shows the gestures tutorial once; the "Gestures" tab reopens it.
     @AppStorage("hasSeenGesturesHelp") private var hasSeenGesturesHelp = false
+    /// Bumped by every pane opened and every cross-session link lookup started, so a lookup
+    /// that answers late (`openOtherSessionAgent`) opens only if nothing came after it.
+    @State private var navigationGeneration = 0
 
     /// DEBUG screenshot/UI-test modes are deterministic fixtures, not first-run
     /// product sessions. Suppress the one-time tutorial for every current and future
@@ -2183,6 +2186,7 @@ struct TerminalHomeView: View {
     /// appended (MRU) and the least-recently-used non-front slot is evicted past the cap
     /// (removal unmounts it → `Coordinator.stop()` closes its stream + SSH connection).
     private func open(_ slot: PaneSlot) {
+        navigationGeneration &+= 1   // a cross-session lookup still out must not replace this
         if let i = slots.firstIndex(where: { $0.id == slot.id }) {
             // Already mounted → keep it warm (instant), but REFRESH its metadata: a re-open from
             // the list carries a fresh title/agent/roster. Identity is the pane id (`.id`), so
@@ -2330,6 +2334,9 @@ struct TerminalHomeView: View {
         // `watchSessions`' last peek): a load fetches only the connected session, so ask that
         // session directly and open from its answer, rather than drop the tap.
         if info == nil, let otherSession {
+            // A malformed name (`..`, from a URL or a payload) would address no session and
+            // fall back to the default one's same-id pane: open nothing, as before.
+            guard CitadelTransport.isSessionName(otherSession) else { return }
             Task { await openOtherSessionAgent(paneID: paneID, session: otherSession) }
             return
         }
@@ -2346,13 +2353,17 @@ struct TerminalHomeView: View {
     /// session can't be reached or the agent is gone: its bare pane id would front this
     /// session's same-id pane instead.
     private func openOtherSessionAgent(paneID: String, session: String) async {
+        // Superseded by anything the owner opens meanwhile, or by a newer link's lookup.
+        navigationGeneration &+= 1
+        let generation = navigationGeneration
         let addressed = session == "default" ? nil : session
         if sessionClients[session] == nil {
             guard let scoped = client.forSession(addressed) else { return }
             sessionClients[session] = scoped
         }
         guard let agents = try? await client.agentList(inSession: addressed),
-              let listed = agents.first(where: { $0.paneID == paneID }) else { return }
+              let listed = agents.first(where: { $0.paneID == paneID }),
+              generation == navigationGeneration else { return }
         let siblings = AgentList(agents: agents.map { $0.inSession(session) }).rows.filter(\.isLive).map(\.info)
         let info = listed.inSession(session)
         open(paneSlot(info, title: info.displayName, siblings: siblings))
