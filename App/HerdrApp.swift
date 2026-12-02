@@ -2320,20 +2320,42 @@ struct TerminalHomeView: View {
         // refresh (if one isn't already running) and let the post-load `afterLoad: true` call open it
         // with the fresh identity + roster. The afterLoad call always proceeds — even an unresolved
         // target opens best-effort then (the agent is genuinely gone → its pane shows the exited state).
-        if !afterLoad, info == nil {
+        if !afterLoad, info == nil, otherSession == nil {
             if !loading { Task { await load() } }
             return
         }
         push.pendingPaneID = nil
         push.pendingPaneSession = nil
+        // Another session's agent that isn't listed yet (a cold launch, or one started since
+        // `watchSessions`' last peek): a load fetches only the connected session, so ask that
+        // session directly and open from its answer, rather than drop the tap.
+        if info == nil, let otherSession {
+            Task { await openOtherSessionAgent(paneID: paneID, session: otherSession) }
+            return
+        }
         let siblings = sourceRoster.agentList.rows.filter(\.isLive).map(\.info)
         if let info {
             open(paneSlot(info, title: info.displayName, siblings: siblings))
-        } else if otherSession == nil {
+        } else {
             open(PaneSlot(paneID: paneID, title: "agent", agent: nil, initialReply: "", siblings: siblings))
         }
-        // Another session's agent that isn't listed has no client here: opening its bare pane id
-        // would front this session's same-id pane instead.
+    }
+
+    /// Fronts `paneID` from herdr session `session` (its name; "default" for the default one)
+    /// by fetching that session's list, tagged as the All view tags it. Nothing opens if the
+    /// session can't be reached or the agent is gone: its bare pane id would front this
+    /// session's same-id pane instead.
+    private func openOtherSessionAgent(paneID: String, session: String) async {
+        let addressed = session == "default" ? nil : session
+        if sessionClients[session] == nil {
+            guard let scoped = client.forSession(addressed) else { return }
+            sessionClients[session] = scoped
+        }
+        guard let agents = try? await client.agentList(inSession: addressed),
+              let listed = agents.first(where: { $0.paneID == paneID }) else { return }
+        let siblings = AgentList(agents: agents.map { $0.inSession(session) }).rows.filter(\.isLive).map(\.info)
+        let info = listed.inSession(session)
+        open(paneSlot(info, title: info.displayName, siblings: siblings))
     }
 
     /// A tapped question selects the Feed tab at its card. Like `applyDeepLink`, it is

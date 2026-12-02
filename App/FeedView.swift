@@ -168,8 +168,17 @@ final class FeedStore: ObservableObject {
     /// The card named `id`. A question push, and a mark from before cards had a machine, name
     /// it `source/id`: that finds the card of that name on whichever machine serves it.
     func entry(id: String) -> FeedEntry? {
-        entries.first { $0.id == id } ?? starred.first { $0.id == id }
-            ?? entries.first { $0.legacyID == id }
+        if let entry = entries.first(where: { $0.id == id }) ?? starred.first(where: { $0.id == id }) { return entry }
+        let named = legacyMatches(id)
+        return named.count == 1 ? named[0] : nil
+    }
+
+    /// The cards a push or Live Activity names by `source/id`, which carries no machine. Two
+    /// machines can serve the same id (each its own approvals, its own daily), and opening the
+    /// first would let the owner answer the wrong machine's card, so `entry(id:)` opens one
+    /// only when exactly one machine has it.
+    func legacyMatches(_ id: String) -> [FeedEntry] {
+        entries.filter { $0.legacyID == id }
     }
 
     /// The saved machine's name, for a card's source line. Nil while one machine serves the
@@ -913,6 +922,13 @@ struct FeedReaderView: View {
                     if entry.isPending() { answerBar(entry) }
                 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
+            } else if store.legacyMatches(entryID).count > 1 {
+                Text("More than one machine has a card by this name. Open it from the timeline.")
+                    .font(Typography.app(15))
+                    .foregroundStyle(Palette.textDim)
+                    .multilineTextAlignment(.center)
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.loading {
                 // A new card's push opens it before the phone has fetched it.
                 ProgressView()

@@ -23,30 +23,30 @@ import jwt  # PyJWT (installed in the extension-signing venv)
 # Profile filenames are local to the signing runner. Only app/share need App Groups.
 TARGETS = {
     "app": {
-        "bundle_id": "com.jerryfane.herdr",
+        "bundle_id": "inc.simcast.herdrup",
         "bundle_name": "Herdrup",
         "profile_name": "Herdrup App Store",
         "file": "herdr.mobileprovision",
         "label": "app",
-        "app_group": "group.com.jerryfane.herdr",
+        "app_group": "group.inc.simcast.herdrup",
     },
     "share": {
-        "bundle_id": "com.jerryfane.herdr.share",
+        "bundle_id": "inc.simcast.herdrup.share",
         "bundle_name": "Herdrup Share Extension",
         "profile_name": "Herdrup Share Extension App Store",
         "file": "herdr-share.mobileprovision",
         "label": "share extension",
-        "app_group": "group.com.jerryfane.herdr",
+        "app_group": "group.inc.simcast.herdrup",
     },
     "widgets": {
-        "bundle_id": "com.jerryfane.herdr.widgets",
+        "bundle_id": "inc.simcast.herdrup.widgets",
         "bundle_name": "Herdrup Widgets",
         "profile_name": "Herdrup Widgets App Store",
         "file": "herdr-widgets.mobileprovision",
         "label": "widget",
     },
     "notificationservice": {
-        "bundle_id": "com.jerryfane.herdr.notificationservice",
+        "bundle_id": "inc.simcast.herdrup.notificationservice",
         "bundle_name": "Herdrup Notification Service",
         "profile_name": "Herdrup Notification Service App Store",
         "file": "herdr-notificationservice.mobileprovision",
@@ -233,7 +233,7 @@ def main(names):
         if not supports_app_group(t, prof):
             die(f"Profile for {t['bundle_id']} lacks {t['app_group']}. In Apple Developer "
                 "Certificates, Identifiers & Profiles, register the App Group and assign it "
-                "to both com.jerryfane.herdr and com.jerryfane.herdr.share, then rerun. "
+                "to both inc.simcast.herdrup and inc.simcast.herdrup.share, then rerun. "
                 "No archive was signed with an incomplete profile.")
         install(t, prof)
 
