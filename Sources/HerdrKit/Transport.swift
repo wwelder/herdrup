@@ -183,6 +183,14 @@ public enum TransportError: Error, CustomStringConvertible {
     /// `roundTripLimit` fails with this too; `host` is then the relay's host name.
     case requestTimedOut(host: String)
 
+    /// The machine answered and has no herdr to ask: none installed, or none running.
+    public var machineHasNoHerdr: Bool {
+        switch self {
+        case .herdrNotInstalled, .daemonUnavailable: return true
+        default: return false
+        }
+    }
+
     public var description: String {
         switch self {
         case .socketCreationFailed(let e): return "socket() failed (errno \(e))"

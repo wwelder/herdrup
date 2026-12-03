@@ -263,11 +263,22 @@ final class FeedStore: ObservableObject {
     private func load(_ host: SavedHost) async {
         let machine = host.id.uuidString
         // A machine saved without its secret on this phone has no feed to read here.
-        guard let client = FleetClients.shared.client(for: host) else { return }
+        guard let client = FleetClients.shared.feedClient(for: host) else { return }
         let started = generation
         let asked = Date()
         do {
-            guard let files = try await client.feedList() else {
+            let listed: [FeedCardFile]?
+            do {
+                listed = try await client.feedList()
+            } catch TransportError.daemonUnavailable {
+                // The session asked is stopped. The feed is the machine's, so a session that
+                // runs there serves it; with none running this rethrows.
+                guard let other = await FleetClients.shared.feedClientElsewhere(for: host) else {
+                    throw TransportError.daemonUnavailable(host: host.label)
+                }
+                listed = try await other.feedList()
+            }
+            guard let files = listed else {
                 machines[machine] = Served(problem: .unsupported)
                 merge()
                 return
@@ -291,8 +302,18 @@ final class FeedStore: ObservableObject {
             settleMarks(machine, cards)
         } catch {
             var kept = machines[machine] ?? Served()
-            kept.problem = .failed(error.localizedDescription)
-            kept.unreadable = ["\(host.label): couldn't be reached (\(error.localizedDescription))"]
+            let transport = error as? TransportError
+            if transport?.machineHasNoHerdr == true, kept.entries.isEmpty {
+                // No herdr to ask there (none installed, or no session running): a machine
+                // without a feed, which is not a problem. It is one only while cards it
+                // served before are on screen, since those may be out of date.
+                kept.problem = nil
+                kept.unreadable = []
+            } else {
+                let why = transport?.description ?? error.localizedDescription
+                kept.problem = .failed(why)
+                kept.unreadable = ["\(host.label): couldn't be reached (\(why))"]
+            }
             machines[machine] = kept
         }
         merge()
@@ -351,7 +372,7 @@ final class FeedStore: ObservableObject {
             let marks = unsent.compactMap { id, read in served[id].map { (card: $0, read: read) } }
                 .filter { $0.card.read != nil }
             for (machine, marks) in Dictionary(grouping: marks, by: { $0.card.machine ?? "" }) {
-                guard let client = FleetClients.shared.client(forMachine: machine) else { continue }
+                guard let client = FleetClients.shared.feedClient(forMachine: machine) else { continue }
                 for read in [true, false] {
                     let cards = marks.filter { $0.read == read }.map(\.card)
                     guard !cards.isEmpty,
@@ -417,7 +438,7 @@ final class FeedStore: ObservableObject {
     func send(_ choice: Choice) async {
         let entry = choice.entry
         guard !sending.contains(entry.id) else { return }
-        guard let client = FleetClients.shared.client(forMachine: entry.machine) else {
+        guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
             failure = "The machine this card came from is no longer saved on this phone."
             return
         }

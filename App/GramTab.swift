@@ -12,6 +12,8 @@ final class FleetClients {
     static let shared = FleetClients()
 
     private var live: [UUID: (host: SavedHost, client: HerdrClient)] = [:]
+    /// The session that serves a machine's feed while its default one is stopped.
+    private var feedMoved: [UUID: HerdrClient] = [:]
 
     /// A client for the machine's default herdr session, or nil when this phone holds no key
     /// or password for it.
@@ -25,13 +27,43 @@ final class FleetClients {
         let transport = CitadelTransport(credentials: credentials, hostKeyPolicy: KeychainHostKeyPolicy.shared)
         let client = HerdrClient(transport: transport, contentCache: AppContentCache.scope(for: credentials))
         live[host.id] = (host, client)
+        feedMoved[host.id] = nil
         return client
+    }
+
+    /// A client for the machine's feed. The feed is the machine's, not a session's (herdr
+    /// keeps one `feeds` folder), so while the default session is stopped a running one
+    /// serves it (`feedClientElsewhere`).
+    func feedClient(for host: SavedHost) -> HerdrClient? {
+        guard let client = client(for: host) else { return nil }
+        return feedMoved[host.id] ?? client
+    }
+
+    /// For when the feed's client found its session stopped (`daemonUnavailable`): asks the
+    /// machine which sessions run and moves the feed to one. Nil when none runs or the
+    /// machine cannot say, so there is no feed to read there now.
+    // ponytail: with several sessions running and the default stopped, the first one in the
+    // list answers. An agent's question from another session cannot be answered through it;
+    // send such an answer to the session the card names if that ever comes up.
+    func feedClientElsewhere(for host: SavedHost) async -> HerdrClient? {
+        feedMoved[host.id] = nil
+        guard let client = client(for: host),
+              let running = HerdrSession.anyRunning((try? await client.listSessions()) ?? []) else { return nil }
+        if running.default { return client }
+        feedMoved[host.id] = client.forSession(running.name)
+        return feedMoved[host.id]
     }
 
     /// The same, by the id a feed card carries (`FeedEntry.machine`).
     func client(forMachine id: String?) -> HerdrClient? {
         guard let id, let host = SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == id }) else { return nil }
         return client(for: host)
+    }
+
+    /// `feedClient(for:)` by the id a feed card carries.
+    func feedClient(forMachine id: String?) -> HerdrClient? {
+        guard let id, let host = SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == id }) else { return nil }
+        return feedClient(for: host)
     }
 }
 
