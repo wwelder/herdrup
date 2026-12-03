@@ -4672,7 +4672,8 @@ struct TerminalHomeView: View {
             .padding(.trailing, DesignTokens.Space.avatarGap)
             VStack(alignment: .leading, spacing: DesignTokens.Space.stackTight) {
                 HStack(spacing: DesignTokens.Space.stackSmall) {
-                    Text(row.title).font(.system(size: nameSize * Typography.scale, weight: nameWeight)).foregroundStyle(Palette.text)
+                    Text(row.title).font(.system(size: nameSize * Typography.scale, weight: nameWeight))
+                        .foregroundStyle(row.info.isOrchestrator ? Palette.orchestrator : Palette.text)
                         .lineLimit(1)
                     if starred {
                         Image(systemName: "star.fill")
