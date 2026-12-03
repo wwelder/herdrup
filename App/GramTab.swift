@@ -45,12 +45,25 @@ final class FleetClients {
             feedMoved[host.id] = nil
             return cards
         } catch TransportError.daemonUnavailable {
-            feedMoved[host.id] = nil
-            guard let running = HerdrSession.anyRunning((try? await client.listSessions()) ?? []) else {
+            // The pick in use stays until this listing knows what replaces it, so an answer
+            // or a mark sent meanwhile still goes to a session that runs.
+            let sessions: [HerdrSession]
+            do {
+                sessions = try await client.listSessions()
+            } catch TransportError.machineCommandFailed {
+                // A herdr from before sessions: the default one is all there is.
+                sessions = []
+            }
+            guard let running = HerdrSession.anyRunning(sessions) else {
+                feedMoved[host.id] = nil
                 throw TransportError.daemonUnavailable(host: host.label)
             }
             // The default one came up meanwhile, or the machine cannot address another.
-            guard !running.default, let other = client.forSession(running.name) else { return try await client.feedList() }
+            guard !running.default, let other = client.forSession(running.name) else {
+                let cards = try await client.feedList()
+                feedMoved[host.id] = nil
+                return cards
+            }
             let cards = try await other.feedList()
             // The machine may have been edited while this was out: the pick belongs to the
             // client it was made from.
