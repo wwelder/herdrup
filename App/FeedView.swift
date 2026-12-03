@@ -263,22 +263,11 @@ final class FeedStore: ObservableObject {
     private func load(_ host: SavedHost) async {
         let machine = host.id.uuidString
         // A machine saved without its secret on this phone has no feed to read here.
-        guard let client = FleetClients.shared.feedClient(for: host) else { return }
+        guard FleetClients.shared.client(for: host) != nil else { return }
         let started = generation
         let asked = Date()
         do {
-            let listed: [FeedCardFile]?
-            do {
-                listed = try await client.feedList()
-            } catch TransportError.daemonUnavailable {
-                // The session asked is stopped. The feed is the machine's, so a session that
-                // runs there serves it; with none running this rethrows.
-                guard let other = await FleetClients.shared.feedClientElsewhere(for: host) else {
-                    throw TransportError.daemonUnavailable(host: host.label)
-                }
-                listed = try await other.feedList()
-            }
-            guard let files = listed else {
+            guard let files = try await FleetClients.shared.feedList(for: host) else {
                 machines[machine] = Served(problem: .unsupported)
                 merge()
                 return
@@ -438,6 +427,8 @@ final class FeedStore: ObservableObject {
     func send(_ choice: Choice) async {
         let entry = choice.entry
         guard !sending.contains(entry.id) else { return }
+        // Whichever session serves the feed takes the answer, an agent's question included:
+        // herdr hands the answer to the asking pane's own session itself.
         guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
             failure = "The machine this card came from is no longer saved on this phone."
             return
