@@ -11,6 +11,33 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(AgentActivityDeepLink.feedCard(from: snapshot.tapURL), "")
     }
 
+    func testAMachinesCardCountIsOnlyReplacedByANewerReading() {
+        var snapshot = WidgetSnapshot(apm: nil, usage: [], pendingCards: nil, updatedAt: now)
+        // Nothing counted yet: the widget's own reading has no part to replace.
+        XCTAssertFalse(snapshot.setPending(on: "r2", 1, readAt: now))
+
+        // The Feed counted 5: 3 on r2, 1 on mini, and one more from a cache it has no machine for.
+        snapshot.setPending(total: 5, byMachine: ["r2": (3, now), "mini": (1, now)])
+        XCTAssertEqual(snapshot.pendingCards, 5)
+
+        // Two widget refreshes of r2 answer out of order: the later reading stands.
+        XCTAssertTrue(snapshot.setPending(on: "r2", 1, readAt: now.addingTimeInterval(60)))
+        XCTAssertFalse(snapshot.setPending(on: "r2", 2, readAt: now.addingTimeInterval(30)))
+        XCTAssertEqual(snapshot.pendingCards, 3)
+        XCTAssertEqual(snapshot.pendingByMachine, ["r2": 1, "mini": 1])
+
+        // The Feed writes again from what it read before that refresh (an answer given on mini
+        // meanwhile): r2 keeps the widget's newer count, mini takes the Feed's.
+        snapshot.setPending(total: 4, byMachine: ["r2": (3, now), "mini": (0, now.addingTimeInterval(90))])
+        XCTAssertEqual(snapshot.pendingCards, 2)
+        XCTAssertEqual(snapshot.pendingByMachine, ["r2": 1, "mini": 0])
+
+        // A fresh load of r2 by the Feed is newer than the widget's reading, and wins.
+        snapshot.setPending(total: 2, byMachine: ["r2": (2, now.addingTimeInterval(120)), "mini": (0, now.addingTimeInterval(120))])
+        XCTAssertEqual(snapshot.pendingCards, 2)
+        XCTAssertFalse(snapshot.setPending(on: "r2", 9, readAt: now.addingTimeInterval(100)))
+    }
+
     func testAnOlderBuildsSnapshotStillDecodes() throws {
         let old = #"{"host":"r2","apm":3.5,"running":2,"blocked":1,"updatedAt":0,"#
             + #""usage":[{"provider":"claude","remainingPercent":62,"window":"5h"}],"#

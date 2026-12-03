@@ -90,6 +90,63 @@ final class FeedTests: XCTestCase {
         XCTAssertNil(FeedCards.next(after: "kg/a", in: [waiting[0]]), "no other card waits")
     }
 
+    func testTheMachinesReadMarksWinExceptWhatThisDeviceHasYetToSend() throws {
+        func card(_ id: String, read: Bool?) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "kg", id: id, card: #"{"title":"t"}"#, read: read))
+        }
+        let cards = try [card("there", read: true), card("here", read: false), card("neither", read: false),
+                         card("old", read: nil), card("undone", read: true), card("agreed", read: true)]
+
+        // The first time: what was read here goes up, what was read there comes down.
+        let first = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: true)
+        XCTAssertEqual(first.read, ["kg/here", "kg/old", "kg/there", "kg/undone", "kg/agreed"])
+        XCTAssertEqual(first.unsent, ["kg/here": true])
+
+        // After that the machine decides: a card marked unread on another device is unread here.
+        let later = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: false)
+        XCTAssertEqual(later.read, ["kg/old", "kg/there", "kg/undone", "kg/agreed"])
+        XCTAssertEqual(later.unsent, [:])
+
+        // A change made here stands until its request is acknowledged, also when this listing
+        // already agrees: "neither" was marked read and then unread here, the listing is from
+        // before the first request landed, and the second still has to go. A change for a
+        // card the machine no longer lists is dropped.
+        let unsent = FeedMarks.settle(read: ["kg/agreed"],
+                                      unsent: ["kg/neither": false, "kg/undone": false, "kg/agreed": true, "kg/gone": true],
+                                      cards: cards, firstMeeting: false)
+        XCTAssertEqual(unsent.read, ["kg/there", "kg/agreed"])
+        XCTAssertEqual(unsent.unsent, ["kg/neither": false, "kg/undone": false, "kg/agreed": true])
+    }
+
+    func testAReadMarkFromBeforeMachinesCarriesOverToTheMachinesCard() throws {
+        func card(_ id: String) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "kg", id: id, card: #"{"title":"t"}"#, read: false), machine: "r2")
+        }
+        let cards = try [card("old"), card("both"), card("new")]
+        XCTAssertEqual(FeedMarks.legacy(read: ["kg/old", "kg/both", "r2|kg/both"], cards: cards), ["r2|kg/old"])
+
+        // Carried over before the machine's marks are settled, it goes up the first time.
+        let read = Set(["kg/old", "r2|kg/old"])
+        let first = FeedMarks.settle(read: read, unsent: [:], cards: cards, firstMeeting: true)
+        XCTAssertEqual(first.unsent, ["r2|kg/old": true])
+        XCTAssertTrue(first.read.contains("r2|kg/old"))
+    }
+
+    func testAnsweredCardsAreTheLatestAnswerFirstAndKeepTheMachinesMark() throws {
+        func file(_ id: String, at: String?) -> FeedCardFile {
+            FeedCardFile(source: "kg", id: id, card: question,
+                         reply: at.map { #"{"action":"add","at":"\#($0)"}"# }, read: at != nil)
+        }
+        let cards = try [file("a", at: "2026-11-05T08:00:00Z"), file("open", at: nil),
+                         // herdr's own copy, served once the script removed the card.
+                         file("b@1793872800", at: "2026-11-05T10:00:00Z")].map { try FeedCards.entry($0) }
+        XCTAssertEqual(FeedCards.answered(cards).map(\.cardID), ["b@1793872800", "a"])
+        XCTAssertEqual(cards.map(\.read), [true, false, true])
+        XCTAssertFalse(cards[2].isPending(), "a kept copy still has its buttons, and its answer")
+        let old = try JSONDecoder().decode(FeedCardFile.self, from: Data(#"{"source":"kg","id":"a","card":"{}"}"#.utf8))
+        XCTAssertNil(old.read, "a herdr without read marks")
+    }
+
     func testNewestFirstKeepsUndatedCardsLast() throws {
         let cards = try [#"{"title":"u"}"#, #"{"title":"old","date":"2026-11-03T07:00:00Z"}"#,
                          #"{"title":"new","date":"2026-11-04T07:00:00Z"}"#]
