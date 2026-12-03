@@ -3,7 +3,8 @@ import HerdrKit
 
 /// The widget's own refresh, so its numbers move while the app is closed: one `accounts.list`
 /// over SSH to the machine the app last showed (usage and APM in one answer), the way the share
-/// extension reaches it. iOS decides when a timeline reloads (roughly every 15-30 min for a
+/// extension reaches it, and that machine's `feed.pending`, so cards answered on another device
+/// leave the count. iOS decides when a timeline reloads (roughly every 15-30 min for a
 /// widget on screen); this runs at each reload.
 ///
 /// The machine's key is readable only while the phone is unlocked (Keychain
@@ -26,16 +27,28 @@ enum WidgetRefresh {
         let key = SessionChoice.widgetKey(target)
         let started = Date()
         let transport = CitadelTransport(credentials: target, hostKeyPolicy: KeychainHostKeyPolicy.shared)
-        let numbers = await firstOf(
-            { try? await HerdrClient(transport: transport).machineNumbers() },
-            orNilAfter: deadline)
+        let answer = await firstOf({ () -> Answer? in
+            let client = HerdrClient(transport: transport)
+            guard let numbers = try? await client.machineNumbers() else { return nil }
+            return Answer(numbers: numbers, pendingCards: (try? await client.feedPending()) ?? nil)
+        }, orNilAfter: deadline)
         // Closing also unblocks a request still stuck in SSH setup after the deadline.
         await transport.close()
-        guard let numbers else { return WidgetSnapshot.load() }
+        guard let answer else { return WidgetSnapshot.load() }
+        let numbers = answer.numbers
         // Read time = when the request started, so an answer the app saved meanwhile is newer and
         // wins; and none of it lands if the app moved to another machine while this was out.
         await WidgetSync.update(numbers, readAt: started, machine: key, onlyFor: saved?.machine, reload: false)
+        if let cards = answer.pendingCards {
+            await WidgetSync.update(pendingOn: SessionChoice.machineKey(target), cards)
+        }
         return WidgetSnapshot.load()
+    }
+
+    private struct Answer: Sendable {
+        let numbers: MachineNumbers
+        /// Nil from a herdr without `feed.pending`.
+        let pendingCards: Int?
     }
 
     /// The saved machine behind a `user@host:port#session` key, with its secret.

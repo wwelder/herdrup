@@ -6,8 +6,10 @@ import HerdrKit
 /// APM are exactly one `accounts.list` answer (`MachineNumbers`) and the time it was read, whoever
 /// asked: the app's roster poll while it is open, or the widget's own refresh (`WidgetRefresh`)
 /// while it is not. Nothing from an earlier answer or another source is carried over, so the time
-/// on the widget is the age of every number beside it. The card count stays the Feed's
-/// (`update(pendingCards:)`): it covers the machines the Feed reads, which one answer does not.
+/// on the widget is the age of every number beside it. The card count is the Feed's
+/// (`update(pendingCards:byMachine:)`): it covers the machines the Feed reads, which one answer
+/// does not. While the app is closed the widget's refresh replaces the part of the machine it
+/// asked (`update(pendingOn:_:)`), so cards answered on another device stop counting.
 ///
 /// The app and the widget extension both write, from different processes: every write runs
 /// under one file lock in the app group, and the answer read last wins.
@@ -35,10 +37,25 @@ enum WidgetSync {
         }
     }
 
-    /// The Feed's side: cards waiting for the owner, as the Live Activity counts them.
-    static func update(pendingCards: Int) {
+    /// The Feed's side: cards waiting for the owner, as the Live Activity counts them, and how
+    /// many of them each machine holds (by `SessionChoice.machineKey`).
+    static func update(pendingCards: Int, byMachine: [String: Int]) {
         write(reload: true) {
             $0.pendingCards = pendingCards
+            $0.pendingByMachine = byMachine
+            return true
+        }
+    }
+
+    /// The widget's side: `machine` (`SessionChoice.machineKey`) now holds `count` waiting
+    /// cards (`feed.pending`). Only a machine the Feed counted is replaced; the others keep
+    /// what the app last read from them.
+    static func update(pendingOn machine: String, _ count: Int) {
+        write(reload: false) {
+            guard var counts = $0.pendingByMachine, counts[machine] != nil else { return false }
+            counts[machine] = count
+            $0.pendingByMachine = counts
+            $0.pendingCards = counts.values.reduce(0, +)
             return true
         }
     }

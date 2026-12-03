@@ -433,6 +433,39 @@ public actor HerdrClient {
                        as: FeedActResult.self).output
     }
 
+    private struct FeedMarkParams: Encodable {
+        struct Card: Encodable {
+            let source: String
+            let id: String
+        }
+        let cards: [Card]
+        let read: Bool
+    }
+
+    private struct FeedMarkResult: Decodable {}
+
+    /// Tells the machine the owner has read these cards, or has not (`feed.mark`), so every
+    /// device that lists its feed shows the same. THROWS on a herdr that keeps no read marks.
+    public func feedMark(_ cards: [(source: String, id: String)], read: Bool) async throws {
+        _ = try await call("feed.mark",
+                           FeedMarkParams(cards: cards.map { .init(source: $0.source, id: $0.id) }, read: read),
+                           as: FeedMarkResult.self)
+    }
+
+    private struct FeedPendingResult: Decodable {
+        let pending: Int
+    }
+
+    /// How many of the machine's cards still wait for the owner (`feed.pending`). nil from a
+    /// herdr that predates it.
+    public func feedPending() async throws -> Int? {
+        do {
+            return try await call("feed.pending", EmptyParams(), as: FeedPendingResult.self).pending
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.pending") {
+            return nil
+        }
+    }
+
     struct AgentKindsResult: Decodable {
         let kinds: [AgentKind]
     }

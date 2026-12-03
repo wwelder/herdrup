@@ -90,6 +90,45 @@ final class FeedTests: XCTestCase {
         XCTAssertNil(FeedCards.next(after: "kg/a", in: [waiting[0]]), "no other card waits")
     }
 
+    func testTheMachinesReadMarksWinExceptWhatThisDeviceHasYetToSend() throws {
+        func card(_ id: String, read: Bool?) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "kg", id: id, card: #"{"title":"t"}"#, read: read))
+        }
+        let cards = try [card("there", read: true), card("here", read: false), card("neither", read: false),
+                         card("old", read: nil), card("undone", read: true), card("agreed", read: true)]
+
+        // The first time: what was read here goes up, what was read there comes down.
+        let first = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: true)
+        XCTAssertEqual(first.read, ["kg/here", "kg/old", "kg/there", "kg/undone", "kg/agreed"])
+        XCTAssertEqual(first.send, ["kg/here": true])
+
+        // After that the machine decides: a card marked unread on another device is unread here.
+        let later = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: false)
+        XCTAssertEqual(later.read, ["kg/old", "kg/there", "kg/undone", "kg/agreed"])
+        XCTAssertEqual(later.send, [:])
+
+        // A change made here stands until the machine has it; one it already has is done.
+        let unsent = FeedMarks.settle(read: ["kg/neither"], unsent: ["kg/neither": true, "kg/undone": false, "kg/agreed": true],
+                                      cards: cards, firstMeeting: false)
+        XCTAssertEqual(unsent.read, ["kg/neither", "kg/there", "kg/agreed"])
+        XCTAssertEqual(unsent.send, ["kg/neither": true, "kg/undone": false])
+    }
+
+    func testAnsweredCardsAreTheLatestAnswerFirstAndKeepTheMachinesMark() throws {
+        func file(_ id: String, at: String?) -> FeedCardFile {
+            FeedCardFile(source: "kg", id: id, card: question,
+                         reply: at.map { #"{"action":"add","at":"\#($0)"}"# }, read: at != nil)
+        }
+        let cards = try [file("a", at: "2026-11-05T08:00:00Z"), file("open", at: nil),
+                         // herdr's own copy, served once the script removed the card.
+                         file("b@1793872800", at: "2026-11-05T10:00:00Z")].map { try FeedCards.entry($0) }
+        XCTAssertEqual(FeedCards.answered(cards).map(\.cardID), ["b@1793872800", "a"])
+        XCTAssertEqual(cards.map(\.read), [true, false, true])
+        XCTAssertFalse(cards[2].isPending(), "a kept copy still has its buttons, and its answer")
+        let old = try JSONDecoder().decode(FeedCardFile.self, from: Data(#"{"source":"kg","id":"a","card":"{}"}"#.utf8))
+        XCTAssertNil(old.read, "a herdr without read marks")
+    }
+
     func testNewestFirstKeepsUndatedCardsLast() throws {
         let cards = try [#"{"title":"u"}"#, #"{"title":"old","date":"2026-11-03T07:00:00Z"}"#,
                          #"{"title":"new","date":"2026-11-04T07:00:00Z"}"#]

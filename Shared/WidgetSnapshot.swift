@@ -3,11 +3,12 @@ import Foundation
 /// What the home-screen widgets show, saved in the app group: by the app from its accounts,
 /// APM and Feed while it is open, and by the widget's own refresh (`WidgetRefresh`) otherwise.
 ///
-/// The pending count is only ever the app's (`FeedStore.pendingCount`, every machine the Feed
-/// reads). A new-card push carries one machine's count and the phone cannot tell which machine
+/// The pending count is the app's (`FeedStore.pendingCount`, every machine the Feed reads),
+/// kept per machine so that the widget's own refresh can replace the part of the one machine
+/// it asks. A new-card push carries one machine's count and the phone cannot tell which machine
 /// sent it, so the notification service does not touch it.
-// ponytail: the count can lag while the app stays closed; herdr naming its machine in the push
-// would let the service keep a count per machine.
+// ponytail: between the widget's refreshes (15-30 min) the count can lag while the app stays
+// closed, and the machines the widget does not ask keep the app's last count.
 ///
 /// Foundation-only, like AgentActivityState.swift beside it, so SwiftPM can test it.
 /// A snapshot an older build saved still decodes: removed keys are ignored, added ones are
@@ -59,8 +60,12 @@ struct WidgetSnapshot: Codable, Equatable {
     var apm: Double?
     /// Every account the machine reports usage for.
     var usage: [Usage]
-    /// Feed cards waiting for the owner, as the app last counted them; nil until first counted.
+    /// Feed cards waiting for the owner: the sum of `pendingByMachine` once that is known;
+    /// nil until first counted.
     var pendingCards: Int?
+    /// The same per machine (`user@host:port`), as the app's Feed or the widget's refresh last
+    /// read each. Nil in an older snapshot.
+    var pendingByMachine: [String: Int]?
     /// When these numbers were last read from the machine; the widget shows it.
     var updatedAt: Date
     /// The machine they came from, `user@host:port#session` (`SessionChoice.widgetKey`): where

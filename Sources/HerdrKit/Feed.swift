@@ -6,6 +6,11 @@ import Foundation
 // A card is something to read, or a question: actions to pick and/or a text field. The owner
 // answers with `feed.act`; herdr records the answer beside the card (`<id>.reply.json`) and runs
 // the source's `on-reply` script.
+//
+// What the owner has dealt with is the machine's to keep, so every device shows the same: an
+// answered card is read, `feed.mark` records the rest, and `feed.list` serves both as `read`.
+// herdr also keeps an answered card for 30 days after the answer, whatever its script does
+// with the card: once the script has removed it, herdr serves its own copy as `<id>@<time>`.
 
 /// One card file from `feed.list`: its JSON and the owner's answer, unparsed, or why the
 /// machine could not serve it.
@@ -15,13 +20,18 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     public let card: String?
     public let reply: String?
     public let error: String?
+    /// Whether the owner has dealt with the card on any device, as the machine keeps it. Nil
+    /// from a herdr that keeps no read marks: there the marks stay on each device.
+    public let read: Bool?
 
-    public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil) {
+    public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
+                read: Bool? = nil) {
         self.source = source
         self.id = id
         self.card = card
         self.reply = reply
         self.error = error
+        self.read = read
     }
 }
 
@@ -103,6 +113,8 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public var machine: String? = nil
     /// The agent that asked, for a card from `herdr feed ask`. Nil for a script's card.
     public var asker: FeedAsker? = nil
+    /// The machine's read mark (`FeedCardFile.read`). Nil when the machine keeps none.
+    public var read: Bool? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -150,7 +162,13 @@ public enum FeedCards {
             date: card.date.flatMap(parseDate), link: card.link.flatMap { URL(string: $0) },
             actions: card.actions ?? [], input: card.input, confirm: card.confirm,
             expires: card.expires.flatMap(parseDate), outcome: card.outcome, reply: reply, machine: machine,
-            asker: card.asker?.value)
+            asker: card.asker?.value, read: file.read)
+    }
+
+    /// The cards the owner answered, the latest answer first: what they can look back on.
+    public static func answered(_ entries: [FeedEntry]) -> [FeedEntry] {
+        entries.filter { $0.reply != nil }
+            .sorted { ($0.reply?.at ?? .distantPast) > ($1.reply?.at ?? .distantPast) }
     }
 
     /// Where the owner goes once they have answered `id`, one of the `waiting` cards in the
@@ -212,5 +230,36 @@ public enum FeedCards {
         let action: String?
         let text: String?
         let at: String?
+    }
+}
+
+/// The read marks of one device, brought in line with a machine that keeps them (`feed.mark`).
+public enum FeedMarks {
+    /// What the device's marks become after `machine` listed `cards`, and which of them the
+    /// machine has yet to be told (`send`: card id to read or not).
+    ///
+    /// The machine's word is final, with two exceptions. A change made here that it has not
+    /// confirmed (`unsent`) stands and is sent again. And the first time a machine with marks
+    /// is met (`firstMeeting`), what this device had read is sent up rather than dropped, so
+    /// a card read on either device ends up read on both.
+    /// Cards without a mark from the machine (an older herdr) are left as they are.
+    public static func settle(read: Set<String>, unsent: [String: Bool], cards: [FeedEntry],
+                              firstMeeting: Bool) -> (read: Set<String>, send: [String: Bool]) {
+        var read = read
+        var send: [String: Bool] = [:]
+        for card in cards {
+            guard let served = card.read else { continue }
+            if let wanted = unsent[card.id] {
+                if wanted { read.insert(card.id) } else { read.remove(card.id) }
+                if wanted != served { send[card.id] = wanted }
+            } else if served {
+                read.insert(card.id)
+            } else if firstMeeting, read.contains(card.id) {
+                send[card.id] = true
+            } else {
+                read.remove(card.id)
+            }
+        }
+        return (read, send)
     }
 }

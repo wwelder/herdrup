@@ -10,14 +10,23 @@ enum FeedPreference {
 
 /// The feed's state, shared by the tab and the iPad sidebar: what the feed's machine serves
 /// (`FeedPreference`; every saved machine merged into one timeline until one is picked), and
-/// the owner's read and starred marks, which stay on the phone. The feed does not follow the
-/// machine open in Agents, and an answer goes back to the machine that serves the card. A
-/// singleton like `PushCenter`, so it outlives the home view's per-session remount.
+/// the owner's read and starred marks. Read marks are the machine's (`feed.mark`), so a card
+/// dealt with on one device is dealt with on all of them; this device's copy is what shows
+/// until the machine answers, and all there is for a herdr that keeps none. Stars stay on the
+/// device. The feed does not follow the machine open in Agents, and an answer goes back to the
+/// machine that serves the card. A singleton like `PushCenter`, so it outlives the home view's
+/// per-session remount.
 @MainActor
 final class FeedStore: ObservableObject {
     static let shared = FeedStore()
 
-    enum Filter: Hashable { case all, starred, feed(String) }
+    enum Filter: Hashable {
+        case all, starred, answered, feed(String)
+
+        /// All or one source: the cards as they came, with "Needs you" above them. Starred and
+        /// Answered are collections the owner made.
+        var isTimeline: Bool { self != .starred && self != .answered }
+    }
 
     /// One source folder, on any machine.
     struct Source: Identifiable, Hashable {
@@ -41,7 +50,7 @@ final class FeedStore: ObservableObject {
         didSet {
             LiveActivityController.shared.setPendingCards(
                 pendingCount, newest: entries.first { $0.isPending() }?.id)
-            WidgetSync.update(pendingCards: pendingCount)
+            WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -51,9 +60,15 @@ final class FeedStore: ObservableObject {
     @Published private(set) var loaded = false
     @Published private(set) var loading = false
     @Published var filter: Filter = .all { didSet { settle() } }
-    /// Off (the default), the timeline holds what is unread, plus what was read since it last
-    /// settled, so a row doesn't vanish under the finger or out of the reader's paging.
-    @Published var showRead = false { didSet { settle() } }
+    /// On (the default), what the owner has read or answered stays in the timeline, drawn as
+    /// read. Off, the timeline holds what is unread, plus what was read since it last settled,
+    /// so a row doesn't vanish under the finger or out of the reader's paging.
+    @Published var showRead = UserDefaults.standard.object(forKey: "feed.showRead") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showRead, forKey: "feed.showRead")
+            settle()
+        }
+    }
     @Published private(set) var readIDs: Set<String>
     @Published private(set) var readSinceSettled: Set<String> = []
     @Published private(set) var starred: [FeedEntry]
@@ -76,6 +91,13 @@ final class FeedStore: ObservableObject {
     // ponytail: the newest 3000 read marks; older ones fall off and would show unread again.
     private static let readCap = 3000
     private var readOrder: [String]
+    /// Read marks changed here that their machine has yet to confirm, by card: kept across
+    /// launches, and sent again at every load until it has them.
+    private var unsent: [String: Bool]
+    /// The machines this device's own read marks have gone up to (`FeedMarks.settle`).
+    private var met: Set<String>
+    private var sendingMarks = false
+    private var marksChanged = false
     /// What one machine served last. A machine that cannot be reached keeps its cards on
     /// screen and says why in `unreadable`.
     private struct Served {
@@ -94,6 +116,8 @@ final class FeedStore: ObservableObject {
         let defaults = UserDefaults.standard
         readOrder = defaults.stringArray(forKey: "feed.read") ?? []
         readIDs = Set(readOrder)
+        unsent = defaults.dictionary(forKey: "feed.read.unsent") as? [String: Bool] ?? [:]
+        met = Set(defaults.stringArray(forKey: "feed.read.met") ?? [])
         starred = defaults.data(forKey: "feed.starred")
             .flatMap { try? JSONDecoder().decode([FeedEntry].self, from: $0) } ?? []
         // Last launch's cards, so the Feed is full the moment the app opens; `load` refreshes.
@@ -122,11 +146,24 @@ final class FeedStore: ObservableObject {
 
     /// The cards that wait for the owner, newest first: "Needs you", above the timeline.
     var pending: [FeedEntry] {
-        filter == .starred ? [] : picked.filter { $0.isPending() }
+        filter.isTimeline ? picked.filter { $0.isPending() } : []
     }
 
     /// The Feed tab's badge: every card waiting for the owner, whatever the filter.
     var pendingCount: Int { entries.filter { $0.isPending() }.count }
+
+    /// The same count for each machine that served its feed, by `SessionChoice.machineKey`:
+    /// the widget's own refresh asks one machine, and replaces only that machine's part.
+    private var pendingByMachine: [String: Int] {
+        var counts: [String: Int] = [:]
+        for host in SavedHostsStore.shared.hosts {
+            guard let served = machines[host.id.uuidString], served.served,
+                  let endpoint = HostEndpoint.parse(host.host) else { continue }
+            let key = SessionChoice.machineKey(username: host.username, host: endpoint.host, port: endpoint.port)
+            counts[key, default: 0] += served.entries.filter { $0.isPending() }.count
+        }
+        return counts
+    }
 
     /// The timeline the filter picks, newest first, without the cards that wait for the owner.
     /// Starred items are kept whole on the phone, so they outlive the feed dropping them;
@@ -135,7 +172,9 @@ final class FeedStore: ObservableObject {
         switch filter {
         case .all, .feed:
             let settled = picked.filter { !$0.isPending() }
-            return showRead ? settled : settled.filter { !readIDs.contains($0.id) || readSinceSettled.contains($0.id) }
+            return showRead ? settled : settled.filter { !isRead($0) || readSinceSettled.contains($0.id) }
+        case .answered:
+            return FeedCards.answered(entries)
         case .starred:
             let served = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             return FeedCards.newestFirst(starred.map { served[$0.id] ?? $0 })
@@ -144,7 +183,7 @@ final class FeedStore: ObservableObject {
 
     /// How many read items the unread timeline leaves out.
     var hiddenReadCount: Int {
-        guard !showRead, filter != .starred else { return 0 }
+        guard !showRead, filter.isTimeline else { return 0 }
         return picked.filter { !$0.isPending() }.count - visible.count
     }
 
@@ -161,6 +200,7 @@ final class FeedStore: ObservableObject {
         switch filter {
         case .all: return "Feed"
         case .starred: return "Starred"
+        case .answered: return "Answered"
         case .feed(let source): return source
         }
     }
@@ -233,6 +273,7 @@ final class FeedStore: ObservableObject {
             }
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true)
             for card in cards where card.outcome != nil { outputs[card.id] = nil }
+            settleMarks(machine, cards)
         } catch {
             var kept = machines[machine] ?? Served()
             kept.problem = .failed(error.localizedDescription)
@@ -240,6 +281,62 @@ final class FeedStore: ObservableObject {
             machines[machine] = kept
         }
         merge()
+    }
+
+    /// Takes a machine's read marks as it just served them, and sends it the ones it lacks.
+    private func settleMarks(_ machine: String, _ cards: [FeedEntry]) {
+        guard cards.contains(where: { $0.read != nil }) else { return }
+        let settled = FeedMarks.settle(read: readIDs, unsent: unsent, cards: cards, firstMeeting: !met.contains(machine))
+        let dropped = readIDs.subtracting(settled.read)
+        readOrder.removeAll { dropped.contains($0) }
+        readOrder.append(contentsOf: settled.read.subtracting(readIDs).sorted())
+        readIDs = settled.read
+        // This machine's cards only: a mark for a card it no longer serves has nowhere to go.
+        unsent = unsent.filter { !$0.key.hasPrefix(machine + "|") }.merging(settled.send) { _, new in new }
+        met.insert(machine)
+        saveMarks()
+        UserDefaults.standard.set(met.sorted(), forKey: "feed.read.met")
+        Task { await sendMarks() }
+    }
+
+    private func saveMarks() {
+        if readOrder.count > Self.readCap {
+            let dropped = readOrder.prefix(readOrder.count - Self.readCap)
+            readIDs.subtract(dropped)
+            readOrder.removeFirst(dropped.count)
+        }
+        UserDefaults.standard.set(readOrder, forKey: "feed.read")
+        UserDefaults.standard.set(unsent, forKey: "feed.read.unsent")
+    }
+
+    /// Tells each machine the read marks it has yet to confirm, one request for the cards read
+    /// and one for those unread. What fails stays in `unsent` for the next load.
+    private func sendMarks() async {
+        guard !sendingMarks else {
+            marksChanged = true
+            return
+        }
+        sendingMarks = true
+        defer { sendingMarks = false }
+        repeat {
+            marksChanged = false
+            let served = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let marks = unsent.compactMap { id, read in served[id].map { (card: $0, read: read) } }
+                .filter { $0.card.read != nil }
+            for (machine, marks) in Dictionary(grouping: marks, by: { $0.card.machine ?? "" }) {
+                guard let client = FleetClients.shared.client(forMachine: machine) else { continue }
+                for read in [true, false] {
+                    let cards = marks.filter { $0.read == read }.map(\.card)
+                    guard !cards.isEmpty,
+                          (try? await client.feedMark(cards.map { (source: $0.source, id: $0.cardID) }, read: read)) != nil
+                    else { continue }
+                    // A list fetched before the machine had the marks must not undo them.
+                    generation += 1
+                    for card in cards where unsent[card.id] == read { unsent[card.id] = nil }
+                }
+            }
+            saveMarks()
+        } while marksChanged
     }
 
     /// One timeline out of what the machines served.
@@ -337,7 +434,8 @@ final class FeedStore: ObservableObject {
         await load()
     }
 
-    func isRead(_ entry: FeedEntry) -> Bool { readIDs.contains(entry.id) }
+    /// An answered card is read, on every device, whatever was marked.
+    func isRead(_ entry: FeedEntry) -> Bool { entry.reply != nil || readIDs.contains(entry.id) }
     func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.id == entry.id } }
 
     func setRead(_ entries: [FeedEntry], _ read: Bool) {
@@ -348,14 +446,14 @@ final class FeedStore: ObservableObject {
                 readSinceSettled.insert(entry.id)
             } else if !read, readIDs.remove(entry.id) != nil {
                 readOrder.removeAll { $0 == entry.id }
+            } else {
+                continue
             }
+            // The machine keeps the mark, for the other devices; an answer already is one.
+            if entry.read != nil, entry.reply == nil { unsent[entry.id] = read }
         }
-        if readOrder.count > Self.readCap {
-            let dropped = readOrder.prefix(readOrder.count - Self.readCap)
-            readIDs.subtract(dropped)
-            readOrder.removeFirst(dropped.count)
-        }
-        UserDefaults.standard.set(readOrder, forKey: "feed.read")
+        saveMarks()
+        Task { await sendMarks() }
     }
 
     func toggleStar(_ entry: FeedEntry) {
@@ -401,7 +499,7 @@ struct FeedView: View {
             // "" (a Live Activity tap that names no card) closes any open reader, so the
             // unanswered cards on top of the timeline show rather than an old card.
             path = card.isEmpty ? [] : [store.entry(id: card)?.id ?? card]
-            if card.isEmpty, store.filter == .starred { store.filter = .all }
+            if card.isEmpty, !store.filter.isTimeline { store.filter = .all }
             Task { await store.load() }
         }
         .modifier(FeedAnswerPrompts(shown: path.isEmpty))
@@ -419,6 +517,7 @@ struct FeedView: View {
                 Picker("Timeline", selection: $store.filter) {
                     Label("All", systemImage: "tray.full").tag(FeedStore.Filter.all)
                     Label("Starred", systemImage: "star").tag(FeedStore.Filter.starred)
+                    Label("Answered", systemImage: "arrowshape.turn.up.left").tag(FeedStore.Filter.answered)
                     ForEach(store.sources) { source in
                         Text(verbatim: source.title).tag(FeedStore.Filter.feed(source.id))
                     }
@@ -497,7 +596,8 @@ struct FeedView: View {
                     sectionHeader("Needs you", tint: Palette.waiting)
                 }
             }
-            ForEach(days(entries), id: \.day) { day in
+            // Answered cards are in the order of the answers, so under the day of the answer.
+            ForEach(days(entries, by: store.filter == .answered ? { $0.reply?.at } : { $0.date }), id: \.day) { day in
                 Section {
                     ForEach(day.entries) { entry in row(entry) }
                 } header: {
@@ -506,13 +606,14 @@ struct FeedView: View {
             }
             if entries.isEmpty {
                 Text(store.filter == .starred ? "Star an item to keep it here."
+                     : store.filter == .answered ? "A card you answer stays here for 30 days."
                      : store.hiddenReadCount > 0 || !pending.isEmpty ? "All caught up." : "Nothing here yet.")
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
                     .listRowBackground(Palette.ground)
                     .listRowSeparator(.hidden)
             }
-            if store.filter != .starred, store.showRead || store.hiddenReadCount > 0 {
+            if store.filter.isTimeline, store.showRead || store.hiddenReadCount > 0 {
                 Button { store.showRead.toggle() } label: {
                     Text(verbatim: store.showRead ? "Hide read" : "Show \(store.hiddenReadCount) read")
                         .font(Typography.app(15, .semibold))
@@ -569,10 +670,13 @@ struct FeedView: View {
         .listRowSeparatorTint(Palette.hairlineQuiet)
         .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
         .swipeActions(edge: .leading) {
-            Button { store.setRead([entry], !read) } label: {
-                Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
+            // An answered card stays read.
+            if entry.reply == nil {
+                Button { store.setRead([entry], !read) } label: {
+                    Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
+                }
+                .tint(Palette.brand)
             }
-            .tint(Palette.brand)
         }
         .swipeActions(edge: .trailing) {
             Button { store.toggleStar(entry) } label: {
@@ -581,8 +685,10 @@ struct FeedView: View {
             .tint(Palette.waiting)
         }
         .contextMenu {
-            Button { store.setRead([entry], !read) } label: {
-                Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
+            if entry.reply == nil {
+                Button { store.setRead([entry], !read) } label: {
+                    Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
+                }
             }
             Button { store.toggleStar(entry) } label: {
                 Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star")
@@ -596,10 +702,10 @@ struct FeedView: View {
     private struct Day { let day: String; let entries: [FeedEntry] }
 
     /// Consecutive entries under their day ("Today", "Yesterday", a weekday, a date).
-    private func days(_ entries: [FeedEntry]) -> [Day] {
+    private func days(_ entries: [FeedEntry], by date: (FeedEntry) -> Date?) -> [Day] {
         var result: [Day] = []
         for entry in entries {
-            let day = entry.date.map { GramDates.separator(for: $0).day } ?? "Undated"
+            let day = date(entry).map { GramDates.separator(for: $0).day } ?? "Undated"
             if result.last?.day == day {
                 result[result.count - 1] = Day(day: day, entries: result[result.count - 1].entries + [entry])
             } else {
@@ -708,9 +814,7 @@ private struct FeedMeta: View {
             }
             Spacer(minLength: 0)
             if let expires = entry.expires, entry.isPending() {
-                Text(verbatim: "Until " + (Calendar.current.isDateInToday(expires)
-                    ? expires.formatted(date: .omitted, time: .shortened)
-                    : expires.formatted(.dateTime.month(.abbreviated).day().hour().minute())))
+                Text(verbatim: "Until " + feedTime(expires))
                     .font(Typography.app(12))
                     .foregroundStyle(Palette.waiting)
             }
@@ -722,6 +826,13 @@ private struct FeedMeta: View {
         }
         .foregroundStyle(Palette.textFaint)
     }
+}
+
+/// A time today, or the day and the time.
+private func feedTime(_ date: Date) -> String {
+    Calendar.current.isDateInToday(date)
+        ? date.formatted(date: .omitted, time: .shortened)
+        : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
 }
 
 /// The preview line under a card's title: its summary, or its body as plain text.
@@ -826,11 +937,17 @@ private struct FeedStatusLine: View {
     let output: String?
 
     var body: some View {
+        // The answer, what came of it, and when the owner gave it: also under a card whose
+        // publisher has since written its outcome.
+        if let answer = entry.replySummary {
+            line("arrowshape.turn.up.left.fill",
+                 [[answer, output].compactMap { $0 }.joined(separator: " — "), entry.reply?.at.map(feedTime)]
+                    .compactMap { $0 }.joined(separator: " · "),
+                 Palette.textDim)
+        }
         if let outcome = entry.outcome {
             line("checkmark.circle.fill", outcome, Palette.done)
-        } else if let answer = entry.replySummary {
-            line("arrowshape.turn.up.left.fill", [answer, output].compactMap { $0 }.joined(separator: " — "), Palette.textDim)
-        } else if entry.asks, entry.isExpired() {
+        } else if entry.replySummary == nil, entry.asks, entry.isExpired() {
             line("clock", "Expired", Palette.textFaint)
         }
     }
@@ -1219,6 +1336,7 @@ struct FeedTimelineList: View {
         VStack(spacing: 2) {
             item(.all, "All", icon: "tray.full")
             item(.starred, "Starred", icon: "star")
+            item(.answered, "Answered", icon: "arrowshape.turn.up.left")
             ForEach(store.sources) { source in
                 item(.feed(source.id), source.title, icon: "folder")
             }
