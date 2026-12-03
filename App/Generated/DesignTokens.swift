@@ -20,6 +20,7 @@ enum DesignTokens {
             static let textDim: UInt32 = 0x99A0BC
             static let textFaint: UInt32 = 0x666D91
             static let brand: UInt32 = 0x7A6FF0
+            static let orchestrator: UInt32 = 0xA6E3A1
             static let onAccent: UInt32 = 0xFFFFFF
             static let onAccentDimOpacity: Double = 0.82
         }

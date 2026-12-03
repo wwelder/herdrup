@@ -417,6 +417,17 @@ public struct AgentInfo: Decodable, Equatable, Sendable, Identifiable {
                               machineID: machineID, machineLabel: machineLabel)
     }
 
+    /// The fleet orchestrator: the agent named `orchestrator`, on a federated peer
+    /// `<machine id>/orchestrator`. It leads the agent list whatever its state and its title
+    /// is light green, so it is never mistaken for another agent.
+    public var isOrchestrator: Bool {
+        guard let name else { return false }
+        if let machineID, name.hasPrefix("\(machineID)/") {
+            return name.dropFirst(machineID.count + 1) == "orchestrator"
+        }
+        return name == "orchestrator"
+    }
+
     /// Activity without the CLI's leading prompt/spinner decoration.
     public var activityText: String? {
         guard let terminalTitleStripped else { return nil }

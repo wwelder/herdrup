@@ -245,6 +245,8 @@ public struct AgentFolderSummary: Equatable, Sendable {
 ///   by their order), and when open its agents follow it, most urgent first.
 /// - A folder with none of its agents in the list is kept in `emptyFolders`, so it can still
 ///   be renamed or deleted.
+/// - The orchestrator (`AgentInfo.isOrchestrator`) is the list's first row whatever its state,
+///   above the starred agents and out of any folder.
 public struct AgentFolderLayout: Equatable, Sendable {
     public struct Section: Equatable, Sendable {
         public let group: AgentGroup
@@ -273,7 +275,9 @@ public struct AgentFolderLayout: Equatable, Sendable {
         for folder in groups.orderedFolders {
             for member in folder.members where folderOf[member] == nil { folderOf[member] = folder.id }
         }
-        func folderID(_ row: AgentRow) -> String? { groupName(row).flatMap { folderOf[$0] } }
+        func folderID(_ row: AgentRow) -> String? {
+            row.info.isOrchestrator ? nil : groupName(row).flatMap { folderOf[$0] }
+        }
 
         // Folder members, most urgent first: the sections are already in state order.
         var membersByFolder: [String: [AgentRow]] = [:]
@@ -298,7 +302,7 @@ public struct AgentFolderLayout: Equatable, Sendable {
 
         var built: [Section] = []
         for section in sections {
-            let loose = section.rows.filter { folderID($0) == nil }
+            let loose = section.rows.filter { folderID($0) == nil && !$0.info.isOrchestrator }
             var items: [AgentListItem] = loose.filter(starred)
                 .map { .agent($0, starred: true, folderID: nil) }
             var count = loose.count
@@ -311,6 +315,21 @@ public struct AgentFolderLayout: Equatable, Sendable {
             }
             items += loose.filter { !starred($0) }.map { .agent($0, starred: false, folderID: nil) }
             if !items.isEmpty { built.append(Section(group: section.group, items: items, agentCount: count)) }
+        }
+        // The orchestrator leads the first section. When its own state is more urgent than
+        // that section's, it opens a section of that state, so the list still has one section
+        // per state and the waiting rows are still the needs-you section.
+        let pinned = sections.flatMap { section in
+            section.rows.filter(\.info.isOrchestrator).map { (group: section.group, row: $0) }
+        }
+        if let lead = pinned.first?.group {
+            let items = pinned.map { AgentListItem.agent($0.row, starred: starred($0.row), folderID: nil) }
+            if let first = built.first, first.group <= lead {
+                built[0] = Section(group: first.group, items: items + first.items,
+                                   agentCount: first.agentCount + items.count)
+            } else {
+                built.insert(Section(group: lead, items: items, agentCount: items.count), at: 0)
+            }
         }
         // A folder whose most urgent agent's state has no section of its own here cannot
         // happen: that agent came from one of `sections`.

@@ -54,6 +54,76 @@ final class AgentGroupsTests: XCTestCase {
                        "stars sort within a state, not above everything")
     }
 
+    // MARK: the orchestrator
+
+    /// Owner 2026-12-02: the agent named `orchestrator` is always the first row, so he never
+    /// opens another agent by mistake. By name, whatever its state, star or folder.
+    func testOrchestratorIsTheFirstRowWhateverItsState() throws {
+        let fleet = AgentFolder(id: "f-fleet", name: "Fleet", order: 0, members: ["orchestrator", "jarvis"])
+        let doc = AgentGroupsDocument(folders: [fleet], stars: ["vetrina"])
+        for status in ["idle", "working", "done", "blocked", "unknown"] {
+            let list = try list(roster + [("orchestrator", status), ("orchestrator-notes", "blocked")],
+                                stopped: status == "unknown" ? ["orchestrator"] : [])
+            let layout = AgentFolderLayout(sections: list.sections, groups: doc, openFolders: [])
+            XCTAssertEqual(layout.sections.map(\.group), [.needsYou, .working, .idle],
+                           "\(status): it leaves its own state's section")
+            XCTAssertEqual(names(layout.sections[0]),
+                           ["orchestrator", "vetrina*", "[Fleet]", "enyo-review", "orchestrator-notes"],
+                           "\(status): above the starred agent, out of its folder; a longer name is not it")
+            guard case .folder(let summary) = layout.sections[0].items[2] else { return XCTFail("folder") }
+            XCTAssertEqual(summary.members.map(\.title), ["jarvis"], "\(status): shown once")
+            XCTAssertEqual(layout.sections.flatMap(names).filter { $0.contains("orchestrator") }.count, 2)
+        }
+    }
+
+    /// With nothing else as urgent, it opens a section of its own state instead of joining a
+    /// quieter one: the waiting rows stay the needs-you section.
+    func testOrchestratorWaitingAloneOpensTheNeedsYouSection() throws {
+        let waiting = try list([("worker", "working"), ("orchestrator", "blocked"), ("idler", "idle")])
+        var layout = AgentFolderLayout(sections: waiting.sections, groups: nil, openFolders: [])
+        XCTAssertEqual(layout.sections.map(\.group), [.needsYou, .working, .idle])
+        XCTAssertEqual(layout.sections.map(names), [["orchestrator"], ["worker"], ["idler"]])
+
+        let idle = try list([("worker", "working"), ("orchestrator", "idle")])
+        layout = AgentFolderLayout(sections: idle.sections, groups: nil, openFolders: [])
+        XCTAssertEqual(layout.sections.map(\.group), [.working])
+        XCTAssertEqual(layout.sections.map(names), [["orchestrator", "worker"]])
+    }
+
+    /// herdr marks every agent pane but a workspace's oldest as a subagent, and the list folds
+    /// those under the oldest. By name, not pane position: the orchestrator keeps its own row.
+    func testOrchestratorIsNotFoldedUnderAnOlderAgentOfItsWorkspace() throws {
+        func pane(_ id: String, _ name: String, subagent: Bool) throws -> AgentInfo {
+            let object: [String: Any] = ["pane_id": id, "name": name, "agent_status": "idle",
+                                         "workspace_id": "w1", "subagent": subagent]
+            return try JSONDecoder().decode(AgentInfo.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        let list = AgentList(agents: [try pane("w1:p1", "older", subagent: false),
+                                      try pane("w1:p2", "orchestrator", subagent: true),
+                                      try pane("w1:p3", "helper", subagent: true)])
+        XCTAssertEqual(list.subagents["w1:p1"]?.map(\.title), ["helper"], "other subagents still fold")
+        let layout = AgentFolderLayout(sections: list.sections, groups: nil, openFolders: [])
+        XCTAssertEqual(layout.sections.map(names), [["orchestrator", "older"]])
+    }
+
+    /// On a federated peer the name carries the machine's id; another session's agent keeps
+    /// its plain name.
+    func testOrchestratorIsRecognisedByNameOnEveryMachineAndSession() throws {
+        func named(_ name: String?, machine: String? = nil) throws -> AgentInfo {
+            var object: [String: Any] = ["pane_id": "p1", "agent_status": "idle"]
+            object["name"] = name
+            object["machine_id"] = machine
+            return try JSONDecoder().decode(AgentInfo.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        XCTAssertTrue(try named("orchestrator").isOrchestrator)
+        XCTAssertTrue(try named("orchestrator").inSession("top-l").isOrchestrator)
+        XCTAssertTrue(try named("2cc0ffe/orchestrator", machine: "2cc0ffe").isOrchestrator)
+        XCTAssertFalse(try named("2cc0ffe/orchestrator-2", machine: "2cc0ffe").isOrchestrator)
+        XCTAssertFalse(try named("other/orchestrator", machine: "2cc0ffe").isOrchestrator)
+        XCTAssertFalse(try named("Orchestrator").isOrchestrator, "herdr names are lowercase")
+        XCTAssertFalse(try named(nil).isOrchestrator, "an unnamed agent titled orchestrator is not it")
+    }
+
     /// The All view lists other herdr sessions' agents beside the connected one's. Pane ids
     /// repeat across sessions, and stars/folders belong to the connected session only.
     func testAnotherSessionsAgentKeepsItsOwnIdentityAndIgnoresThisSessionsStars() throws {
