@@ -279,11 +279,16 @@ public struct AgentFolderLayout: Equatable, Sendable {
             row.info.isOrchestrator ? nil : groupName(row).flatMap { folderOf[$0] }
         }
 
-        // Folder members, most urgent first: the sections are already in state order.
+        // Folder members, most urgent first: the sections are already in state order. A
+        // folder sits in the section its first member is listed in, which is not always that
+        // member's own state: a caller is listed where its most urgent subagent would be.
         var membersByFolder: [String: [AgentRow]] = [:]
+        var sectionOfFolder: [String: AgentGroup] = [:]
         for section in sections {
             for row in starredFirst(section.rows) {
-                if let id = folderID(row) { membersByFolder[id, default: []].append(row) }
+                guard let id = folderID(row) else { continue }
+                membersByFolder[id, default: []].append(row)
+                if sectionOfFolder[id] == nil { sectionOfFolder[id] = section.group }
             }
         }
 
@@ -293,7 +298,7 @@ public struct AgentFolderLayout: Equatable, Sendable {
             let members = membersByFolder[folder.id] ?? []
             let summary = AgentFolderSummary(folder: folder, members: members,
                                              isOpen: openFolders.contains(folder.id))
-            if let urgent = members.first?.group {
+            if let urgent = sectionOfFolder[folder.id] {
                 summaries[urgent, default: []].append(summary)
             } else {
                 empty.append(summary)
@@ -331,8 +336,6 @@ public struct AgentFolderLayout: Equatable, Sendable {
                 built.insert(Section(group: lead, items: items, agentCount: items.count), at: 0)
             }
         }
-        // A folder whose most urgent agent's state has no section of its own here cannot
-        // happen: that agent came from one of `sections`.
         self.sections = built
         self.emptyFolders = empty
     }

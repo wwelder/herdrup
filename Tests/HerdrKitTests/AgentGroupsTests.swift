@@ -106,6 +106,25 @@ final class AgentGroupsTests: XCTestCase {
         XCTAssertEqual(layout.sections.map(names), [["orchestrator", "older"]])
     }
 
+    /// A caller is listed where its most urgent subagent would be. Its folder sits in that
+    /// section, with or without the orchestrator (taken out of the folder) ahead of it.
+    func testFolderOfACallerWithAWaitingSubagentKeepsItsRow() throws {
+        func pane(_ id: String, _ name: String, _ status: String, workspace: String,
+                  subagent: Bool = false) throws -> AgentInfo {
+            let object: [String: Any] = ["pane_id": id, "name": name, "agent_status": status,
+                                         "workspace_id": workspace, "subagent": subagent]
+            return try JSONDecoder().decode(AgentInfo.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        let list = AgentList(agents: [try pane("w1:p1", "orchestrator", "blocked", workspace: "w1"),
+                                      try pane("w2:p1", "worker", "idle", workspace: "w2"),
+                                      try pane("w2:p2", "helper", "blocked", workspace: "w2", subagent: true)])
+        let fleet = AgentFolder(id: "f1", name: "Fleet", order: 0, members: ["orchestrator", "worker"])
+        let layout = AgentFolderLayout(sections: list.sections, groups: AgentGroupsDocument(folders: [fleet]),
+                                       openFolders: ["f1"])
+        XCTAssertEqual(layout.sections.map(\.group), [.needsYou])
+        XCTAssertEqual(layout.sections.map(names), [["orchestrator", "[Fleet]", "  worker"]])
+    }
+
     /// On a federated peer the name carries the machine's id; another session's agent keeps
     /// its plain name.
     func testOrchestratorIsRecognisedByNameOnEveryMachineAndSession() throws {
