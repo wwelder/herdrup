@@ -60,12 +60,16 @@ struct WidgetSnapshot: Codable, Equatable {
     var apm: Double?
     /// Every account the machine reports usage for.
     var usage: [Usage]
-    /// Feed cards waiting for the owner: the sum of `pendingByMachine` once that is known;
-    /// nil until first counted.
+    /// Feed cards waiting for the owner, as the app's Feed last counted them, with each
+    /// machine's part replaced by a newer reading of that machine; nil until first counted.
     var pendingCards: Int?
     /// The same per machine (`user@host:port`), as the app's Feed or the widget's refresh last
     /// read each. Nil in an older snapshot.
     var pendingByMachine: [String: Int]?
+    /// When each machine's count in `pendingByMachine` was read from it (when the request
+    /// started), by the app's Feed or the widget's refresh: an answer read before that is
+    /// dropped, whoever it comes from. Nil in an older snapshot.
+    var pendingReadAt: [String: Date]?
     /// When these numbers were last read from the machine; the widget shows it.
     var updatedAt: Date
     /// The machine they came from, `user@host:port#session` (`SessionChoice.widgetKey`): where
@@ -73,6 +77,38 @@ struct WidgetSnapshot: Codable, Equatable {
     var machine: String?
 
     var apmText: String? { AgentActivityState.apmText(apm) }
+
+    /// The Feed's count: `total` cards wait for the owner, and `byMachine` is how many of them
+    /// each machine that served its feed holds, with when that was read. A machine read
+    /// again since (by the widget's refresh) keeps the newer count.
+    mutating func setPending(total: Int, byMachine: [String: (count: Int, readAt: Date)]) {
+        var total = total
+        var counts: [String: Int] = [:]
+        var times: [String: Date] = [:]
+        for (machine, read) in byMachine {
+            counts[machine] = read.count
+            times[machine] = read.readAt
+            if let saved = pendingReadAt?[machine], saved > read.readAt, let newer = pendingByMachine?[machine] {
+                counts[machine] = newer
+                times[machine] = saved
+                total += newer - read.count
+            }
+        }
+        pendingCards = max(0, total)
+        pendingByMachine = counts
+        pendingReadAt = times
+    }
+
+    /// One machine's own count (`feed.pending`), read at `readAt`. False, and nothing changed,
+    /// if that machine's count was read again since, or the Feed does not count that machine.
+    /// The rest of the total stays what the Feed last counted.
+    mutating func setPending(on machine: String, _ count: Int, readAt: Date) -> Bool {
+        guard let was = pendingByMachine?[machine], readAt > pendingReadAt?[machine] ?? .distantPast else { return false }
+        pendingByMachine?[machine] = count
+        pendingCards = max(0, (pendingCards ?? 0) + count - was)
+        pendingReadAt = (pendingReadAt ?? [:]).merging([machine: readAt]) { _, new in new }
+        return true
+    }
 
     /// The accounts one row per provider, in the machine's order: Claude's, Codex's, agy's.
     var usageByProvider: [(provider: String, accounts: [Usage])] {

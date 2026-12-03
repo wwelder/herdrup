@@ -40,7 +40,7 @@ enum WidgetRefresh {
         // wins; and none of it lands if the app moved to another machine while this was out.
         await WidgetSync.update(numbers, readAt: started, machine: key, onlyFor: saved?.machine, reload: false)
         if let cards = answer.pendingCards {
-            await WidgetSync.update(pendingOn: SessionChoice.machineKey(target), cards)
+            await WidgetSync.update(pendingOn: SessionChoice.machineKey(target), cards, readAt: started)
         }
         return WidgetSnapshot.load()
     }

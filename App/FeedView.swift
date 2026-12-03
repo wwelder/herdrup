@@ -96,6 +96,10 @@ final class FeedStore: ObservableObject {
     private var unsent: [String: Bool]
     /// The machines this device's own read marks have gone up to (`FeedMarks.settle`).
     private var met: Set<String>
+    /// The machines whose cards have taken over the read marks from before the feed had
+    /// several machines (`FeedMarks.legacy`): once each, so such a mark cannot come back
+    /// over a card the owner has since marked unread, here or on another device.
+    private var adopted: Set<String>
     private var sendingMarks = false
     private var marksChanged = false
     /// What one machine served last. A machine that cannot be reached keeps its cards on
@@ -107,6 +111,9 @@ final class FeedStore: ObservableObject {
         /// Nil once the machine has served its feed; before that, why it has not.
         var problem: Problem?
         var served = false
+        /// When the request that served `entries` started, or when an answer given here
+        /// last changed them: how old this machine's count of waiting cards is.
+        var readAt = Date.distantPast
     }
     private var machines: [String: Served] = [:]
     /// Bumped by an answer, so a list fetched before it can't put the card back as unanswered.
@@ -118,6 +125,7 @@ final class FeedStore: ObservableObject {
         readIDs = Set(readOrder)
         unsent = defaults.dictionary(forKey: "feed.read.unsent") as? [String: Bool] ?? [:]
         met = Set(defaults.stringArray(forKey: "feed.read.met") ?? [])
+        adopted = Set(defaults.stringArray(forKey: "feed.read.adopted") ?? [])
         starred = defaults.data(forKey: "feed.starred")
             .flatMap { try? JSONDecoder().decode([FeedEntry].self, from: $0) } ?? []
         // Last launch's cards, so the Feed is full the moment the app opens; `load` refreshes.
@@ -154,13 +162,15 @@ final class FeedStore: ObservableObject {
 
     /// The same count for each machine that served its feed, by `SessionChoice.machineKey`:
     /// the widget's own refresh asks one machine, and replaces only that machine's part.
-    private var pendingByMachine: [String: Int] {
-        var counts: [String: Int] = [:]
+    private var pendingByMachine: [String: (count: Int, readAt: Date)] {
+        var counts: [String: (count: Int, readAt: Date)] = [:]
         for host in SavedHostsStore.shared.hosts {
             guard let served = machines[host.id.uuidString], served.served,
                   let endpoint = HostEndpoint.parse(host.host) else { continue }
             let key = SessionChoice.machineKey(username: host.username, host: endpoint.host, port: endpoint.port)
-            counts[key, default: 0] += served.entries.filter { $0.isPending() }.count
+            let waiting = served.entries.filter { $0.isPending() }.count
+            // Two saved entries for one machine: as old as the older reading.
+            counts[key] = (waiting + (counts[key]?.count ?? 0), min(served.readAt, counts[key]?.readAt ?? served.readAt))
         }
         return counts
     }
@@ -255,6 +265,7 @@ final class FeedStore: ObservableObject {
         // A machine saved without its secret on this phone has no feed to read here.
         guard let client = FleetClients.shared.client(for: host) else { return }
         let started = generation
+        let asked = Date()
         do {
             guard let files = try await client.feedList() else {
                 machines[machine] = Served(problem: .unsupported)
@@ -271,8 +282,12 @@ final class FeedStore: ObservableObject {
                     broken.append("\(host.label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
                 }
             }
-            machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true)
+            machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
+                                       readAt: asked)
             for card in cards where card.outcome != nil { outputs[card.id] = nil }
+            // Before the machine's marks are settled, so what an old mark carries over is
+            // sent up with the rest the first time.
+            adoptLegacyReadMarks(machine, cards)
             settleMarks(machine, cards)
         } catch {
             var kept = machines[machine] ?? Served()
@@ -281,6 +296,18 @@ final class FeedStore: ObservableObject {
             machines[machine] = kept
         }
         merge()
+    }
+
+    /// Read marks made when the feed came from one machine name a card `source/id`. They
+    /// carry over to the card of that name on `machine`, the first time it serves its feed.
+    private func adoptLegacyReadMarks(_ machine: String, _ cards: [FeedEntry]) {
+        guard !adopted.contains(machine) else { return }
+        let carried = FeedMarks.legacy(read: readIDs, cards: cards)
+        readIDs.formUnion(carried)
+        readOrder.append(contentsOf: carried)
+        adopted.insert(machine)
+        UserDefaults.standard.set(readOrder, forKey: "feed.read")
+        UserDefaults.standard.set(adopted.sorted(), forKey: "feed.read.adopted")
     }
 
     /// Takes a machine's read marks as it just served them, and sends it the ones it lacks.
@@ -292,7 +319,7 @@ final class FeedStore: ObservableObject {
         readOrder.append(contentsOf: settled.read.subtracting(readIDs).sorted())
         readIDs = settled.read
         // This machine's cards only: a mark for a card it no longer serves has nowhere to go.
-        unsent = unsent.filter { !$0.key.hasPrefix(machine + "|") }.merging(settled.send) { _, new in new }
+        unsent = unsent.filter { !$0.key.hasPrefix(machine + "|") }.merging(settled.unsent) { _, new in new }
         met.insert(machine)
         saveMarks()
         UserDefaults.standard.set(met.sorted(), forKey: "feed.read.met")
@@ -358,20 +385,13 @@ final class FeedStore: ObservableObject {
             }.first
         }
         if !all.isEmpty { loaded = true }
-        adoptLegacyMarks()
+        adoptLegacyStars()
         if case .feed(let source) = filter, loaded, !sources.contains(where: { $0.id == source }) { filter = .all }
     }
 
-    /// Read and starred marks made when the feed came from one machine name a card
-    /// `source/id`. They carry over to the card of that name on whichever machine serves it.
-    private func adoptLegacyMarks() {
-        var adopted = false
-        for entry in entries where entry.machine != nil && !readIDs.contains(entry.id) && readIDs.contains(entry.legacyID) {
-            readIDs.insert(entry.id)
-            readOrder.append(entry.id)
-            adopted = true
-        }
-        if adopted { UserDefaults.standard.set(readOrder, forKey: "feed.read") }
+    /// A star made when the feed came from one machine names a card `source/id`. It carries
+    /// over to the card of that name on whichever machine serves it.
+    private func adoptLegacyStars() {
         var restarred = false
         for (index, star) in starred.enumerated() where star.machine == nil {
             if let now = entries.first(where: { $0.legacyID == star.id }) {
@@ -417,6 +437,7 @@ final class FeedStore: ObservableObject {
             if let machine = entry.machine,
                let index = machines[machine]?.entries.firstIndex(where: { $0.id == entry.id }) {
                 machines[machine]?.entries[index].reply = reply
+                machines[machine]?.readAt = Date()
                 saveCache()
             }
             outputs[entry.id] = output
@@ -613,7 +634,7 @@ struct FeedView: View {
                     .listRowBackground(Palette.ground)
                     .listRowSeparator(.hidden)
             }
-            if store.filter.isTimeline, store.showRead || store.hiddenReadCount > 0 {
+            if store.filter.isTimeline, store.hiddenReadCount > 0 || (store.showRead && entries.contains(where: store.isRead)) {
                 Button { store.showRead.toggle() } label: {
                     Text(verbatim: store.showRead ? "Hide read" : "Show \(store.hiddenReadCount) read")
                         .font(Typography.app(15, .semibold))

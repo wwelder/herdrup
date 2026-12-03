@@ -236,30 +236,39 @@ public enum FeedCards {
 /// The read marks of one device, brought in line with a machine that keeps them (`feed.mark`).
 public enum FeedMarks {
     /// What the device's marks become after `machine` listed `cards`, and which of them the
-    /// machine has yet to be told (`send`: card id to read or not).
+    /// machine has yet to confirm (`unsent`: card id to read or not).
     ///
     /// The machine's word is final, with two exceptions. A change made here that it has not
-    /// confirmed (`unsent`) stands and is sent again. And the first time a machine with marks
-    /// is met (`firstMeeting`), what this device had read is sent up rather than dropped, so
-    /// a card read on either device ends up read on both.
-    /// Cards without a mark from the machine (an older herdr) are left as they are.
+    /// confirmed (`unsent`) stands, and stays queued until the request that carries it is
+    /// acknowledged: a listing that happens to agree does not settle it, because an earlier,
+    /// opposite request may still be on its way. And the first time a machine with marks is
+    /// met (`firstMeeting`), what this device had read is sent up rather than dropped, so a
+    /// card read on either device ends up read on both.
+    /// Cards without a mark from the machine (an older herdr) are left as they are, and a
+    /// queued change for a card the machine no longer lists is dropped.
     public static func settle(read: Set<String>, unsent: [String: Bool], cards: [FeedEntry],
-                              firstMeeting: Bool) -> (read: Set<String>, send: [String: Bool]) {
+                              firstMeeting: Bool) -> (read: Set<String>, unsent: [String: Bool]) {
         var read = read
-        var send: [String: Bool] = [:]
+        var queued: [String: Bool] = [:]
         for card in cards {
             guard let served = card.read else { continue }
             if let wanted = unsent[card.id] {
                 if wanted { read.insert(card.id) } else { read.remove(card.id) }
-                if wanted != served { send[card.id] = wanted }
+                queued[card.id] = wanted
             } else if served {
                 read.insert(card.id)
             } else if firstMeeting, read.contains(card.id) {
-                send[card.id] = true
+                queued[card.id] = true
             } else {
                 read.remove(card.id)
             }
         }
-        return (read, send)
+        return (read, queued)
+    }
+
+    /// The cards among `cards` that a read mark from before the feed had several machines
+    /// (`FeedEntry.legacyID`, a bare `source/id`) carries over to.
+    public static func legacy(read: Set<String>, cards: [FeedEntry]) -> [String] {
+        cards.filter { $0.machine != nil && !read.contains($0.id) && read.contains($0.legacyID) }.map(\.id)
     }
 }

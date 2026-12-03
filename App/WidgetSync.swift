@@ -9,7 +9,8 @@ import HerdrKit
 /// on the widget is the age of every number beside it. The card count is the Feed's
 /// (`update(pendingCards:byMachine:)`): it covers the machines the Feed reads, which one answer
 /// does not. While the app is closed the widget's refresh replaces the part of the machine it
-/// asked (`update(pendingOn:_:)`), so cards answered on another device stop counting.
+/// asked (`update(pendingOn:_:readAt:)`), so cards answered on another device stop counting.
+/// Each machine's count carries the time it was read, and an older reading never replaces it.
 ///
 /// The app and the widget extension both write, from different processes: every write runs
 /// under one file lock in the app group, and the answer read last wins.
@@ -37,27 +38,25 @@ enum WidgetSync {
         }
     }
 
-    /// The Feed's side: cards waiting for the owner, as the Live Activity counts them, and how
-    /// many of them each machine holds (by `SessionChoice.machineKey`).
-    static func update(pendingCards: Int, byMachine: [String: Int]) {
-        write(reload: true) {
-            $0.pendingCards = pendingCards
-            $0.pendingByMachine = byMachine
+    /// The Feed's side (`WidgetSnapshot.setPending(total:byMachine:)`): the cards waiting for
+    /// the owner, as the Live Activity counts them, and each machine's part of them (by
+    /// `SessionChoice.machineKey`) with when it was read. The widgets reload when the count moved.
+    static func update(pendingCards total: Int, byMachine: [String: (count: Int, readAt: Date)]) {
+        var moved = false
+        write(reload: false) {
+            let before = $0.pendingCards
+            $0.setPending(total: total, byMachine: byMachine)
+            moved = $0.pendingCards != before
             return true
         }
+        if moved { WidgetCenter.shared.reloadAllTimelines() }
     }
 
-    /// The widget's side: `machine` (`SessionChoice.machineKey`) now holds `count` waiting
-    /// cards (`feed.pending`). Only a machine the Feed counted is replaced; the others keep
-    /// what the app last read from them.
-    static func update(pendingOn machine: String, _ count: Int) {
-        write(reload: false) {
-            guard var counts = $0.pendingByMachine, counts[machine] != nil else { return false }
-            counts[machine] = count
-            $0.pendingByMachine = counts
-            $0.pendingCards = counts.values.reduce(0, +)
-            return true
-        }
+    /// The widget's side (`WidgetSnapshot.setPending(on:_:readAt:)`): `machine`
+    /// (`SessionChoice.machineKey`) held `count` waiting cards (`feed.pending`) at `readAt`,
+    /// when the request started. Dropped if that machine's count was read again since.
+    static func update(pendingOn machine: String, _ count: Int, readAt: Date) {
+        write(reload: false) { $0.setPending(on: machine, count, readAt: readAt) }
     }
 
     /// Loads, changes and saves under the lock; `change` returns false to leave it as it is.

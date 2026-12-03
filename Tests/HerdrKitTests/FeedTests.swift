@@ -100,18 +100,36 @@ final class FeedTests: XCTestCase {
         // The first time: what was read here goes up, what was read there comes down.
         let first = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: true)
         XCTAssertEqual(first.read, ["kg/here", "kg/old", "kg/there", "kg/undone", "kg/agreed"])
-        XCTAssertEqual(first.send, ["kg/here": true])
+        XCTAssertEqual(first.unsent, ["kg/here": true])
 
         // After that the machine decides: a card marked unread on another device is unread here.
         let later = FeedMarks.settle(read: ["kg/here", "kg/old"], unsent: [:], cards: cards, firstMeeting: false)
         XCTAssertEqual(later.read, ["kg/old", "kg/there", "kg/undone", "kg/agreed"])
-        XCTAssertEqual(later.send, [:])
+        XCTAssertEqual(later.unsent, [:])
 
-        // A change made here stands until the machine has it; one it already has is done.
-        let unsent = FeedMarks.settle(read: ["kg/neither"], unsent: ["kg/neither": true, "kg/undone": false, "kg/agreed": true],
+        // A change made here stands until its request is acknowledged, also when this listing
+        // already agrees: "neither" was marked read and then unread here, the listing is from
+        // before the first request landed, and the second still has to go. A change for a
+        // card the machine no longer lists is dropped.
+        let unsent = FeedMarks.settle(read: ["kg/agreed"],
+                                      unsent: ["kg/neither": false, "kg/undone": false, "kg/agreed": true, "kg/gone": true],
                                       cards: cards, firstMeeting: false)
-        XCTAssertEqual(unsent.read, ["kg/neither", "kg/there", "kg/agreed"])
-        XCTAssertEqual(unsent.send, ["kg/neither": true, "kg/undone": false])
+        XCTAssertEqual(unsent.read, ["kg/there", "kg/agreed"])
+        XCTAssertEqual(unsent.unsent, ["kg/neither": false, "kg/undone": false, "kg/agreed": true])
+    }
+
+    func testAReadMarkFromBeforeMachinesCarriesOverToTheMachinesCard() throws {
+        func card(_ id: String) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "kg", id: id, card: #"{"title":"t"}"#, read: false), machine: "r2")
+        }
+        let cards = try [card("old"), card("both"), card("new")]
+        XCTAssertEqual(FeedMarks.legacy(read: ["kg/old", "kg/both", "r2|kg/both"], cards: cards), ["r2|kg/old"])
+
+        // Carried over before the machine's marks are settled, it goes up the first time.
+        let read = Set(["kg/old", "r2|kg/old"])
+        let first = FeedMarks.settle(read: read, unsent: [:], cards: cards, firstMeeting: true)
+        XCTAssertEqual(first.unsent, ["r2|kg/old": true])
+        XCTAssertTrue(first.read.contains("r2|kg/old"))
     }
 
     func testAnsweredCardsAreTheLatestAnswerFirstAndKeepTheMachinesMark() throws {
