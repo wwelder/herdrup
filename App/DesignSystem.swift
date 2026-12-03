@@ -47,6 +47,8 @@ enum Palette {
     // with `text` (ink). `brand` (violet) is retired per-screen in the layout slices;
     // kept here unchanged until those call sites migrate to the ink fill.
     static let brand = Color(hex: Dark.brand)
+    /// The orchestrator's title in the agent list: light green, where every other title is `text`.
+    static let orchestrator = Color(hex: Dark.orchestrator)
     /// Text and glyphs ON a coloured fill (Gram's violet bubble, its send button, the selected
     /// conversation row, an agent avatar's gradient): pure white (spec #FFFFFF).
     static let onAccent = Color(hex: Dark.onAccent)

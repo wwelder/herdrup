@@ -448,7 +448,8 @@ public struct AgentList: Equatable, Sendable {
         }
         // A subagent folds under its caller, the agent of its session and workspace that is
         // not one (herdr's workspace lead), as herdr's agent panel folds it. Folded, it counts
-        // toward nothing. With no caller listed it keeps a row of its own.
+        // toward nothing. With no caller listed it keeps a row of its own, and so does the
+        // orchestrator always: the list's first row is never folded away.
         func workspace(_ row: AgentRow) -> String? {
             row.info.workspaceID.map { "\(row.info.session ?? "")|\($0)" }
         }
@@ -458,7 +459,8 @@ public struct AgentList: Equatable, Sendable {
         }
         var folded: [String: [AgentRow]] = [:]
         let rows = allRows.filter { row in
-            guard row.info.isSubagent, let caller = workspace(row).flatMap({ callerOf[$0] }) else { return true }
+            guard row.info.isSubagent, !row.info.isOrchestrator,
+                  let caller = workspace(row).flatMap({ callerOf[$0] }) else { return true }
             folded[caller, default: []].append(row)
             return false
         }

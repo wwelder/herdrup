@@ -21,6 +21,7 @@ final class DesignTokensTests: XCTestCase {
             ("textDim", Palette.textDim, Color(hex: 0x99A0BC)),
             ("textFaint", Palette.textFaint, Color(hex: 0x666D91)),
             ("brand", Palette.brand, Color(hex: 0x7A6FF0)),
+            ("orchestrator", Palette.orchestrator, Color(hex: 0xA6E3A1)),
             ("onAccent", Palette.onAccent, Color.white),
             ("onAccentDim", Palette.onAccentDim, Color.white.opacity(0.82)),
             ("waiting", Palette.waiting, Color(hex: 0xE9A63C)),
