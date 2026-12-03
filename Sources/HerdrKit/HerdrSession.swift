@@ -15,6 +15,12 @@ public struct HerdrSession: Codable, Equatable, Sendable, Identifiable {
         self.default = isDefault
     }
 
+    /// The session to ask for what belongs to the machine rather than to one session (its
+    /// feed): the default one when it runs, else the first running one.
+    public static func anyRunning(_ sessions: [HerdrSession]) -> HerdrSession? {
+        sessions.first { $0.running && $0.default } ?? sessions.first { $0.running }
+    }
+
     /// Decodes `{"sessions":[...]}`, keeping only names the app can pass back to
     /// `--session` safely: named sessions by name, then the default session (the
     /// order of the #353 pills: work · personal · default).

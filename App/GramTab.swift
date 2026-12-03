@@ -12,6 +12,10 @@ final class FleetClients {
     static let shared = FleetClients()
 
     private var live: [UUID: (host: SavedHost, client: HerdrClient)] = [:]
+    /// The session that served a machine's feed last, when that was not its default one,
+    /// with the client it was made from: a machine edited in place gets a new client, and a
+    /// pick made for the old one must not be used with it.
+    private var feedMoved: [UUID: (from: HerdrClient, to: HerdrClient)] = [:]
 
     /// A client for the machine's default herdr session, or nil when this phone holds no key
     /// or password for it.
@@ -28,10 +32,66 @@ final class FleetClients {
         return client
     }
 
+    /// Reads the machine's feed. The feed is the machine's, not a session's (herdr keeps one
+    /// `feeds` folder), so while the default session is stopped a running one serves it.
+    /// The default session is asked first every time, so it serves again once it is back.
+    /// Nil is what `feedList` gives: a herdr without feeds, or no key for the machine here.
+    // ponytail: a machine whose default session stays stopped costs one refused request and
+    // one `session list` a listing. Remember the pick across listings if that ever matters.
+    func feedList(for host: SavedHost) async throws -> [FeedCardFile]? {
+        guard let client = client(for: host) else { return nil }
+        do {
+            let cards = try await client.feedList()
+            feedMoved[host.id] = nil
+            return cards
+        } catch TransportError.daemonUnavailable {
+            // The pick in use stays until this listing knows what replaces it, so an answer
+            // or a mark sent meanwhile still goes to a session that runs.
+            let sessions: [HerdrSession]
+            do {
+                sessions = try await client.listSessions()
+            } catch TransportError.machineCommandFailed {
+                // A herdr from before sessions: the default one is all there is.
+                sessions = []
+            }
+            guard let running = HerdrSession.anyRunning(sessions) else {
+                feedMoved[host.id] = nil
+                throw TransportError.daemonUnavailable(host: host.label)
+            }
+            // The default one came up meanwhile, or the machine cannot address another.
+            guard !running.default, let other = client.forSession(running.name) else {
+                let cards = try await client.feedList()
+                feedMoved[host.id] = nil
+                return cards
+            }
+            let cards = try await other.feedList()
+            // The machine may have been edited while this was out: the pick belongs to the
+            // client it was made from.
+            if live[host.id]?.client === client { feedMoved[host.id] = (client, other) }
+            return cards
+        }
+    }
+
+    /// A client for what belongs to a machine's feed rather than to one session (read marks
+    /// and answers): the session that served the feed last. An agent's question is no
+    /// exception: herdr delivers its answer with `herdr --session <asker's> agent prompt`,
+    /// whichever session received it.
+    func feedClient(for host: SavedHost) -> HerdrClient? {
+        guard let client = client(for: host) else { return nil }
+        if let moved = feedMoved[host.id], moved.from === client { return moved.to }
+        return client
+    }
+
     /// The same, by the id a feed card carries (`FeedEntry.machine`).
     func client(forMachine id: String?) -> HerdrClient? {
         guard let id, let host = SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == id }) else { return nil }
         return client(for: host)
+    }
+
+    /// `feedClient(for:)` by the id a feed card carries.
+    func feedClient(forMachine id: String?) -> HerdrClient? {
+        guard let id, let host = SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == id }) else { return nil }
+        return feedClient(for: host)
     }
 }
 
