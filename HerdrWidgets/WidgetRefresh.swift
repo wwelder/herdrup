@@ -27,28 +27,24 @@ enum WidgetRefresh {
         let key = SessionChoice.widgetKey(target)
         let started = Date()
         let transport = CitadelTransport(credentials: target, hostKeyPolicy: KeychainHostKeyPolicy.shared)
-        let answer = await firstOf({ () -> Answer? in
+        let expected = saved?.machine
+        let cardsKey = SessionChoice.machineKey(target)
+        // Each answer is saved as it arrives, so usage and APM are not held back by the card
+        // count: an older herdr does not answer it, and a dropped link may never. Read time =
+        // when the request started, so an answer the app saved meanwhile is newer and wins;
+        // and the numbers do not land if the app moved to another machine while this was out.
+        _ = await firstOf({ () -> Bool? in
             let client = HerdrClient(transport: transport)
             guard let numbers = try? await client.machineNumbers() else { return nil }
-            return Answer(numbers: numbers, pendingCards: (try? await client.feedPending()) ?? nil)
+            await WidgetSync.update(numbers, readAt: started, machine: key, onlyFor: expected, reload: false)
+            if let cards = try? await client.feedPending() {
+                await WidgetSync.update(pendingOn: cardsKey, cards, readAt: started)
+            }
+            return true
         }, orNilAfter: deadline)
         // Closing also unblocks a request still stuck in SSH setup after the deadline.
         await transport.close()
-        guard let answer else { return WidgetSnapshot.load() }
-        let numbers = answer.numbers
-        // Read time = when the request started, so an answer the app saved meanwhile is newer and
-        // wins; and none of it lands if the app moved to another machine while this was out.
-        await WidgetSync.update(numbers, readAt: started, machine: key, onlyFor: saved?.machine, reload: false)
-        if let cards = answer.pendingCards {
-            await WidgetSync.update(pendingOn: SessionChoice.machineKey(target), cards, readAt: started)
-        }
         return WidgetSnapshot.load()
-    }
-
-    private struct Answer: Sendable {
-        let numbers: MachineNumbers
-        /// Nil from a herdr without `feed.pending`.
-        let pendingCards: Int?
     }
 
     /// The saved machine behind a `user@host:port#session` key, with its secret.
