@@ -466,6 +466,20 @@ public actor HerdrClient {
         }
     }
 
+    /// The machine's board and the owner's order, as `BoardFiles.parse` reads them. nil on a
+    /// machine without a board, or one not reached over SSH.
+    public func boardFiles() async throws -> Data? {
+        try await (transport as? CitadelTransport)?.boardFiles()
+    }
+
+    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
+    public func writeBoardOrder(_ order: Data) async throws {
+        guard let machine = transport as? CitadelTransport else {
+            throw TransportError.machineCommandFailed(stderr: "The board needs an SSH machine.")
+        }
+        try await machine.writeBoardOrder(order)
+    }
+
     struct AgentKindsResult: Decodable {
         let kinds: [AgentKind]
     }

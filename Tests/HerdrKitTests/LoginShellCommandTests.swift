@@ -104,6 +104,67 @@ final class LoginShellCommandTests: XCTestCase {
         }
     }
 
+    /// The board's two commands, as every installed login shell runs them: the order is the
+    /// bytes the app sent, whole, in a file readable by the owner alone, and is read back
+    /// after the board.
+    func testTheBoardIsReadAndItsOrderWrittenUnderEveryInstalledLoginShell() throws {
+        let files = FileManager.default
+        let folder = home.appendingPathComponent(".config/herdr/board")
+        let file = folder.appendingPathComponent("fleet.order.json")
+        let board = Data(#"{"generated_at":"2026-12-04T02:15:50Z","items":[]}"#.utf8)
+        let line = "\n\(BoardFiles.separator)\n"
+        // Larger than one payload word, with bytes a shell would mangle unquoted.
+        let order = Data((#"{"order":["it's \"q\" \\ !x $(id) `id` € "#
+            + String(repeating: "né ", count: 3_000) + #""]}"#).utf8)
+        let second = Data(#"{"order":["b","a"]}"#.utf8)
+        XCTAssertGreaterThan(order.base64EncodedString().utf8.count, CitadelTransport.payloadWordBytes)
+        let write = try CitadelTransport.boardOrderCommand(order)
+        for command in [CitadelTransport.boardReadCommand, write] {
+            XCTAssertTrue(CitadelTransport.isShellLiteral(String(command.dropFirst("/bin/sh -c '".count)
+                .replacingOccurrences(of: "'", with: ""))), "not literal inside its quotes: \(command.prefix(200))")
+        }
+
+        for shell in Self.installedShells() {
+            try? files.removeItem(at: home.appendingPathComponent(".config"))
+            // No board on this machine: nothing is read, and nothing is started by a write.
+            for command in [CitadelTransport.boardReadCommand, write] {
+                XCTAssertEqual(try run(shell, command, path: emptyPath).status, 3, shell.name)
+            }
+            XCTAssertFalse(files.fileExists(atPath: folder.path), shell.name)
+
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try board.write(to: folder.appendingPathComponent("fleet.json"))
+            var read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
+            XCTAssertEqual(read.status, 0, "\(shell.name): \(read.stderr)")
+            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + line, shell.name)
+
+            // A later order replaces the earlier one whole.
+            for (command, bytes) in [(write, order), (try CitadelTransport.boardOrderCommand(second), second), (write, order)] {
+                let written = try run(shell, command, path: emptyPath)
+                XCTAssertEqual(written.status, 0, "\(shell.name): \(written.stderr)")
+                XCTAssertTrue(try Data(contentsOf: file) == bytes, "\(shell.name): the order file is not the bytes sent")
+                XCTAssertEqual(try files.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600, shell.name)
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: folder.path).sorted(), ["fleet.json", "fleet.order.json"],
+                               "\(shell.name): a write left something behind")
+            }
+            read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
+            XCTAssertTrue(read.stdout == String(decoding: board, as: UTF8.self) + line + String(decoding: order, as: UTF8.self),
+                          "\(shell.name): the read is not the board, the line, the order")
+
+            // A file that is there and cannot be read or replaced is a failure, not "none".
+            // (Root, which the Linux container runs as, can do both.)
+            if NSUserName() != "root" {
+                try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+                XCTAssertEqual(try run(shell, CitadelTransport.boardReadCommand, path: emptyPath).status, 4, shell.name)
+                try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+                XCTAssertEqual(try run(shell, try CitadelTransport.boardOrderCommand(second), path: emptyPath).status, 4, shell.name)
+                try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+                XCTAssertTrue(try Data(contentsOf: file) == order, "\(shell.name): a failed write changed the order")
+            }
+        }
+    }
+
     // MARK: - helpers
 
     private struct Shell { let name: String; let path: String }
