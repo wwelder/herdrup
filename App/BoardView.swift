@@ -2,10 +2,9 @@ import HerdrKit
 import SwiftUI
 
 /// The board's state, shared by its tab on every layout: the tasks a script on one of the
-/// owner's machines ranks (`board/fleet.json` there), and what the owner wants of them,
-/// written back beside it: their order (`fleet.order.json`) and a note on any (a file each in
-/// `fleet.notes/`). The machine is the source of truth for all of it, so every device shows
-/// the same; this device's copy is what shows until the machine answers.
+/// owner's machines ranks (`board/fleet.json` there), and the order the owner wants them in,
+/// written back beside it (`fleet.order.json`). The machine is the source of truth for both,
+/// so every device shows the same; this device's copy is what shows until the machine answers.
 @MainActor
 final class BoardStore: ObservableObject {
     static let shared = BoardStore()
@@ -13,7 +12,7 @@ final class BoardStore: ObservableObject {
     @Published private(set) var board: Board?
     @Published private(set) var order = BoardOrder()
     /// The saved machine the board came from (`SavedHost.id.uuidString`): asked alone from
-    /// then on, and where the owner's order and notes go.
+    /// then on, and where the owner's order goes.
     @Published private(set) var machine: String?
     /// Why the board on screen may be out of date, or why none was found.
     @Published private(set) var problems: [String] = []
@@ -24,13 +23,8 @@ final class BoardStore: ObservableObject {
     private var again = false
     /// Bumped by a change made here, so a board read before it can't put the old order back.
     private var generation = 0
-    /// One wish of the owner's, as the one file it is on the machine.
-    private enum Edit {
-        case order(BoardOrder)
-        case note(id: String, BoardOrder.Note?)
-    }
-    /// Changes the machine has yet to take, in the order the owner made them.
-    private var edits: [Edit] = []
+    /// The order the machine has yet to take: the last one the owner made.
+    private var pending: BoardOrder?
     private var sending = false
 
     /// What the machine printed last, kept between launches so the tab is full at once.
@@ -128,7 +122,7 @@ final class BoardStore: ObservableObject {
         guard let newest else { return unreadable || !failed.isEmpty || asked == 0 }
         // A change made here since the read started, or one still on its way to the machine,
         // is newer than what was read: the read after the send shows it.
-        guard generation == started, !sending, edits.isEmpty else { return true }
+        guard generation == started, !sending, pending == nil else { return true }
         // A machine removed from this device while it was being read shows nothing here.
         guard SavedHostsStore.shared.hosts.contains(where: { $0.id.uuidString == newest.machine }) else { return true }
         (board, order, machine) = (newest.board, newest.order, newest.machine)
@@ -147,55 +141,32 @@ final class BoardStore: ObservableObject {
         order.order = ids
         // Newer than the board it was made on, whatever this device's clock says.
         order.orderAt = max(Date(), board.generatedAt.addingTimeInterval(1))
-        change(.order(order))
-    }
-
-    /// The owner's note on a task; an empty one takes it away.
-    func setNote(_ text: String, for id: String) {
-        // ponytail: a longer note is cut without a word. A counter in the alert if he ever
-        // writes that much.
-        let text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BoardOrder.Note.maxLength))
-        guard text != order.notes[id]?.text ?? "" else { return }
-        let note = text.isEmpty ? nil : BoardOrder.Note(text: text, at: Date())
-        order.notes[id] = note
-        change(.note(id: id, note))
-    }
-
-    /// Sends a change already made on screen to the board's machine.
-    private func change(_ edit: Edit) {
         generation += 1
-        edits.append(edit)
+        pending = order
         Task { await send() }
     }
 
-    /// Writes each change as its own file on the machine, in the order the owner made them.
-    /// No write reads first or holds anything another device wrote: the order is one file,
-    /// a note is one file per task, and the later write of either is the owner's later wish.
+    /// Writes the order to the board's machine, whole: the file is the order and nothing else,
+    /// so nothing is read first and the later write is the owner's later wish.
     private func send() async {
         guard !sending else { return }
         sending = true
-        while !edits.isEmpty {
-            let edit = edits.removeFirst()
+        while let order = pending {
+            pending = nil
             do {
                 guard let client = FleetClients.shared.client(forMachine: machine) else {
                     throw TransportError.machineCommandFailed(stderr: "The machine the board came from is no longer saved here.")
                 }
-                switch edit {
-                case .order(let order):
-                    try await client.writeBoardOrder(BoardFiles.encode(order))
-                case .note(let id, let note):
-                    try await client.writeBoardNote(note.map { BoardFiles.encode(note: $0, for: id) },
-                                                    named: BoardFiles.noteName(for: id))
-                }
+                try await client.writeBoardOrder(BoardFiles.encode(order))
                 generation += 1
             } catch {
-                // Back to what the machine has: a change that did not arrive must not show.
-                edits = []
+                // Back to what the machine has: an order that did not arrive must not show.
+                pending = nil
                 failure = (error as? TransportError)?.description ?? error.localizedDescription
             }
         }
-        // Released before the read, with no suspension since the queue was found empty: a
-        // change made while it runs starts its own send.
+        // Released before the read, with no suspension since nothing was found pending: a
+        // drag made while it runs starts its own send.
         sending = false
         await load()
     }
@@ -203,13 +174,10 @@ final class BoardStore: ObservableObject {
 
 /// The Board tab: the tasks the orchestrator ranks for the owner, each with its state, what
 /// it waits on and for how long, its next step and when it is due. The owner drags them into
-/// the order they want and leaves a note on any; both go back to the machine the board came
-/// from. Finished tasks sit below, faded.
+/// the order they want, which goes back to the machine the board came from. Finished tasks
+/// sit below, faded.
 struct BoardView: View {
     @ObservedObject private var store = BoardStore.shared
-    /// The task whose note is being written.
-    @State private var noting: BoardItem?
-    @State private var note = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -226,14 +194,6 @@ struct BoardView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await store.load() }
-        }
-        .alert("What you want here", isPresented: Binding(get: { noting != nil }, set: { if !$0 { noting = nil } }),
-               presenting: noting) { item in
-            TextField("A note for the orchestrator", text: $note)
-            Button("Save") { store.setNote(note, for: item.id) }
-            Button("Cancel", role: .cancel) {}
-        } message: { item in
-            Text(verbatim: item.title)
         }
         .alert("Couldn't send", isPresented: Binding(get: { store.failure != nil }, set: { if !$0 { store.failure = nil } })) {
             Button("OK", role: .cancel) {}
@@ -302,7 +262,6 @@ struct BoardView: View {
             ForEach(Array(open.enumerated()), id: \.element.id) { index, item in
                 row(item, place: index + 1, longest: item.id == longest)
                     .contextMenu {
-                        Button { edit(item) } label: { Label("Note", systemImage: "square.and.pencil") }
                         if index > 0 {
                             Button { store.reorder([item.id] + open.map(\.id).filter { $0 != item.id }) } label: {
                                 Label("Move to top", systemImage: "arrow.up.to.line")
@@ -315,7 +274,7 @@ struct BoardView: View {
                 ids.move(fromOffsets: from, toOffset: to)
                 store.reorder(ids)
             }
-            if !open.isEmpty { caption("Drag a task to where you want it. Tap one to leave a note.") }
+            if !open.isEmpty { caption("Drag a task to where you want it.") }
             let done = board.done
             if !done.isEmpty {
                 caption("Done")
@@ -335,18 +294,11 @@ struct BoardView: View {
     }
 
     private func row(_ item: BoardItem, place: Int?, longest: Bool) -> some View {
-        BoardRow(item: item, place: place, longest: longest, note: store.order.notes[item.id]?.text)
-            .contentShape(Rectangle())
-            .onTapGesture { edit(item) }
+        BoardRow(item: item, place: place, longest: longest)
             .listRowBackground(Palette.ground)
             .listRowSeparatorTint(Palette.hairlineQuiet)
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 12))
             .accessibilityIdentifier("board-task-\(item.id)")
-    }
-
-    private func edit(_ item: BoardItem) {
-        note = store.order.notes[item.id]?.text ?? ""
-        noting = item
     }
 
     private func caption(_ text: String) -> some View {
@@ -369,13 +321,12 @@ struct BoardView: View {
 }
 
 /// One task: its place and title, its state (for a blocked one, for how long, counted live),
-/// what it waits on, its next step and when it is due, and the owner's note.
+/// what it waits on, its next step and when it is due.
 private struct BoardRow: View {
     let item: BoardItem
     /// Its place among the open tasks; nil for a finished one.
     let place: Int?
     let longest: Bool
-    let note: String?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -396,16 +347,6 @@ private struct BoardRow: View {
                 if item.state != .done {
                     if let next = item.next { line("Next", next) }
                     if let eta = item.eta { line("ETA", eta) }
-                }
-                if let note {
-                    // Not a Label: the list would start the row's separator at its text.
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "square.and.pencil")
-                            .frame(width: 34, alignment: .leading)
-                        Text(verbatim: note)
-                    }
-                    .font(Typography.app(13, .medium))
-                    .foregroundStyle(Palette.brand)
                 }
             }
         }

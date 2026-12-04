@@ -657,46 +657,25 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     private static let boardFolder =
         #"PATH=/usr/bin:/bin:$PATH; d="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/board"; "#
 
-    /// Prints the machine's board (`fleet.json`), then, each after a line of its own
-    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`, nothing when there is
-    /// none) and his notes (`fleet.notes/*.json`). Exits 3 on a machine without a board, 4
-    /// when a file that is there cannot be read. What it prints is bounded whatever the
-    /// folder holds, so no note can cost the board (`boardFiles` reads 1 MiB): the 64 notes
-    /// written last, the first 8 KiB of each.
-    /// Like every command here it is fixed, and `isShellLiteral`, so the account's shell
-    /// hands it to `/bin/sh` unchanged.
+    /// Prints the machine's board (`fleet.json`), then, after a line of its own
+    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`; nothing when there is
+    /// none). Exits 3 on a machine without a board, 4 when a file that is there cannot be
+    /// read. Like every command here it is fixed, and `isShellLiteral`, so the account's
+    /// shell hands it to `/bin/sh` unchanged.
     static let boardReadCommand = "/bin/sh -c '" + boardFolder
-        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); if [ -f "$d/fleet.order.json" ]; then cat "$d/fleet.order.json" || exit 4; fi; "#
-        + #"[ -d "$d/fleet.notes" ] || exit 0; cd "$d/fleet.notes" || exit 4; "#
-        + #"for f in $(ls -t | grep "[.]json$" | head -n 64); do [ -f "./$f" ] || continue; echo; echo \#(BoardFiles.separator); head -c 8192 "./$f" || exit 4; done; exit 0'"#
+        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); "#
+        + #"if [ -f "$d/fleet.order.json" ]; then cat "$d/fleet.order.json" || exit 4; fi; exit 0'"#
 
     /// Replaces the owner's order with `order`, whole and at once: written beside it under a
     /// hidden name, readable by the owner alone, then renamed over it, so the script that
     /// reads it never sees half of one. base64, so no byte of it needs quoting. Nothing is
-    /// read first: the order is one wish, and the later one is the owner's. Exits 3 on a
-    /// machine without a board folder: the app does not start a board where no script keeps one.
+    /// read first: the file is the order and nothing else, and the later one is the owner's.
+    /// Exits 3 on a machine without a board folder: the app does not start a board where no
+    /// script keeps one.
     static func boardOrderCommand(_ order: Data) throws -> String {
         var command = "/bin/sh -c '" + boardFolder
             + #"[ -d "$d" ] || exit 3; umask 077; IFS=; t="$d/.fleet.order.json.$$"; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$d/fleet.order.json" || { rm -f "${t:?}"; exit 4; }' sh"#
         appendPayloadWords(order.base64EncodedString(), to: &command)
-        guard command.utf8.count <= maxCommandBytes else {
-            throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
-        }
-        return command
-    }
-
-    /// Writes the note file `name` (`BoardFiles.noteName`) in `fleet.notes/`, the same way,
-    /// or takes it away when `note` is nil (a file already gone is taken away; one that
-    /// cannot be removed exits 4). A note is a file of its own, so writing one touches no
-    /// other note and not the order.
-    static func boardNoteCommand(named name: String, _ note: Data?) throws -> String {
-        guard name.utf8.count == 64, name.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-            throw TransportError.machineCommandFailed(stderr: "Not a note's name")
-        }
-        var command = "/bin/sh -c '" + boardFolder
-            + #"[ -d "$d" ] || exit 3; umask 077; k=$1; shift; n="$d/fleet.notes"; [ $# = 0 ] && { rm -f "${n:?}/${k:?}.json" || exit 4; exit 0; }; "#
-            + #"IFS=; mkdir -p "$n" || exit 4; t="$n/.$k.$$"; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$n/$k.json" || { rm -f "${t:?}"; exit 4; }' sh '"# + name + "'"
-        if let note { appendPayloadWords(note.base64EncodedString(), to: &command) }
         guard command.utf8.count <= maxCommandBytes else {
             throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
         }
@@ -726,22 +705,12 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
 
     /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
     public func writeBoardOrder(_ order: Data) async throws {
-        try await writeBoard(try Self.boardOrderCommand(order))
-    }
-
-    /// Writes the owner's note on a task (`BoardFiles.encode(note:for:)`) as the file `name`
-    /// (`BoardFiles.noteName`), or takes that file away when `note` is nil.
-    public func writeBoardNote(_ note: Data?, named name: String) async throws {
-        try await writeBoard(try Self.boardNoteCommand(named: name, note))
-    }
-
-    private func writeBoard(_ command: String) async throws {
-        let output = try await backend.execute(command)
+        let output = try await backend.execute(try Self.boardOrderCommand(order))
         do {
             for try await _ in output {}
         } catch let failure as RemoteExitError {
             throw TransportError.machineCommandFailed(stderr: failure.remoteExitCode == 3
-                ? "This machine has no board." : "The board could not be written (exit \(failure.remoteExitCode))")
+                ? "This machine has no board." : "The board's order could not be written (exit \(failure.remoteExitCode))")
         }
     }
 
