@@ -153,7 +153,7 @@ final class LoginShellCommandTests: XCTestCase {
 
             // A file that is there and cannot be read or replaced is a failure, not "none".
             // (Root, which the Linux container runs as, can do both.)
-            if getuid() != 0 {
+            if NSUserName() != "root" {
                 try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
                 XCTAssertEqual(try run(shell, CitadelTransport.boardReadCommand, path: emptyPath).status, 4, shell.name)
                 try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
