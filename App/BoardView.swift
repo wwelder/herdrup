@@ -152,7 +152,9 @@ final class BoardStore: ObservableObject {
 
     /// The owner's note on a task; an empty one takes it away.
     func setNote(_ text: String, for id: String) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // ponytail: a longer note is cut without a word. A counter in the alert if he ever
+        // writes that much.
+        let text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BoardOrder.Note.maxLength))
         guard text != order.notes[id]?.text ?? "" else { return }
         let note = text.isEmpty ? nil : BoardOrder.Note(text: text, at: Date())
         order.notes[id] = note

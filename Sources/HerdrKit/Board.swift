@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 // HerdrUp's board: the tasks a script on a machine ranks for the owner, in
@@ -109,6 +109,10 @@ public struct BoardOrder: Codable, Sendable, Equatable {
     public struct Note: Codable, Sendable, Equatable {
         public var text: String
         public var at: Date
+
+        /// The longest note the app sends, in characters: its file stays well inside the
+        /// 8 KiB of each note a read takes (`CitadelTransport.boardReadCommand`).
+        public static let maxLength = 1000
 
         public init(text: String, at: Date) {
             self.text = text

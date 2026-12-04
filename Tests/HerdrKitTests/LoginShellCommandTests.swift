@@ -163,9 +163,13 @@ final class LoginShellCommandTests: XCTestCase {
             XCTAssertEqual(try files.contentsOfDirectory(atPath: notes.path).sorted(), names.map { $0 + ".json" }.sorted(), shell.name)
 
             read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
-            let inNameOrder = zip(names, [note, second]).sorted { $0.0 < $1.0 }.map { String(decoding: $0.1, as: UTF8.self) }
-            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + line + String(decoding: order, as: UTF8.self)
-                           + inNameOrder.map { line + $0 }.joined(), shell.name)
+            // The board, the order, then the notes, the one written last first (or in any
+            // order: both were written within the second).
+            var printed = read.stdout.components(separatedBy: line)
+            XCTAssertEqual(printed.count, 4, shell.name)
+            XCTAssertEqual(Array(printed.prefix(2)), [board, order].map { String(decoding: $0, as: UTF8.self) }, shell.name)
+            printed.removeFirst(min(2, printed.count))
+            XCTAssertEqual(Set(printed), Set([note, second].map { String(decoding: $0, as: UTF8.self) }), shell.name)
 
             // Taking a note away leaves the other note and the order as they were. Twice is once.
             XCTAssertEqual(try run(shell, remove, path: emptyPath).status, 0, shell.name)
@@ -173,6 +177,39 @@ final class LoginShellCommandTests: XCTestCase {
             XCTAssertEqual(try files.contentsOfDirectory(atPath: notes.path), [names[1] + ".json"], shell.name)
             XCTAssertEqual(try Data(contentsOf: notes.appendingPathComponent(names[1] + ".json")), second, shell.name)
             XCTAssertEqual(try Data(contentsOf: file), order, shell.name)
+
+            // A file that is there and cannot be read or removed is a failure, not "none".
+            // (Root, which the Linux container runs as, can do both.)
+            if getuid() != 0 {
+                let kept = notes.appendingPathComponent(names[1] + ".json")
+                try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: notes.path)
+                let removeKept = try CitadelTransport.boardNoteCommand(named: names[1], nil)
+                XCTAssertEqual(try run(shell, removeKept, path: emptyPath).status, 4, shell.name)
+                try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: notes.path)
+                XCTAssertEqual(try Data(contentsOf: kept), second, shell.name)
+                try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: kept.path)
+                XCTAssertEqual(try run(shell, CitadelTransport.boardReadCommand, path: emptyPath).status, 4, shell.name)
+                try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kept.path)
+            }
+
+            // What a read prints is bounded whatever the folder holds: the 64 notes written
+            // last, 8 KiB of each, and only files named as notes.
+            for old in 0..<70 {
+                let url = notes.appendingPathComponent("old\(old).json")
+                try Data("x\(old)".utf8).write(to: url)
+                try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3_600 - Double(old) * 10)], ofItemAtPath: url.path)
+            }
+            try Data(repeating: 0x61, count: 10_000).write(to: notes.appendingPathComponent("long.json"))
+            try Data("not a note".utf8).write(to: notes.appendingPathComponent("readme.txt"))
+            read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
+            XCTAssertEqual(read.status, 0, "\(shell.name): \(read.stderr)")
+            let parts = read.stdout.components(separatedBy: line)
+            XCTAssertEqual(parts.count, 2 + 64, shell.name)
+            XCTAssertTrue(parts.contains(String(repeating: "a", count: 8_192)), shell.name)
+            XCTAssertTrue(parts.contains(String(decoding: second, as: UTF8.self)), shell.name)
+            XCTAssertTrue(parts.contains("x61"), "\(shell.name): the newest 64 are 2 of now and old0...old61")
+            XCTAssertFalse(parts.contains("x62"), shell.name)
+            XCTAssertFalse(parts.contains("not a note"), shell.name)
         }
     }
 

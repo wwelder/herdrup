@@ -659,12 +659,16 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
 
     /// Prints the machine's board (`fleet.json`), then, each after a line of its own
     /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`, nothing when there is
-    /// none) and every note (`fleet.notes/*.json`). Exits 3 on a machine without a board.
+    /// none) and his notes (`fleet.notes/*.json`). Exits 3 on a machine without a board, 4
+    /// when a file that is there cannot be read. What it prints is bounded whatever the
+    /// folder holds, so no note can cost the board (`boardFiles` reads 1 MiB): the 64 notes
+    /// written last, the first 8 KiB of each.
     /// Like every command here it is fixed, and `isShellLiteral`, so the account's shell
     /// hands it to `/bin/sh` unchanged.
     static let boardReadCommand = "/bin/sh -c '" + boardFolder
-        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); [ -f "$d/fleet.order.json" ] && cat "$d/fleet.order.json"; "#
-        + #"for f in "$d"/fleet.notes/*.json; do [ -f "$f" ] || continue; echo; echo \#(BoardFiles.separator); cat "$f"; done; exit 0'"#
+        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); if [ -f "$d/fleet.order.json" ]; then cat "$d/fleet.order.json" || exit 4; fi; "#
+        + #"[ -d "$d/fleet.notes" ] || exit 0; cd "$d/fleet.notes" || exit 4; "#
+        + #"for f in $(ls -t | grep "[.]json$" | head -n 64); do [ -f "./$f" ] || continue; echo; echo \#(BoardFiles.separator); head -c 8192 "./$f" || exit 4; done; exit 0'"#
 
     /// Replaces the owner's order with `order`, whole and at once: written beside it under a
     /// hidden name, readable by the owner alone, then renamed over it, so the script that
@@ -682,14 +686,15 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     }
 
     /// Writes the note file `name` (`BoardFiles.noteName`) in `fleet.notes/`, the same way,
-    /// or takes it away when `note` is nil. A note is a file of its own, so writing one
-    /// touches no other note and not the order.
+    /// or takes it away when `note` is nil (a file already gone is taken away; one that
+    /// cannot be removed exits 4). A note is a file of its own, so writing one touches no
+    /// other note and not the order.
     static func boardNoteCommand(named name: String, _ note: Data?) throws -> String {
         guard name.utf8.count == 64, name.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw TransportError.machineCommandFailed(stderr: "Not a note's name")
         }
         var command = "/bin/sh -c '" + boardFolder
-            + #"[ -d "$d" ] || exit 3; umask 077; k=$1; shift; n="$d/fleet.notes"; [ $# = 0 ] && { rm -f "${n:?}/${k:?}.json"; exit 0; }; "#
+            + #"[ -d "$d" ] || exit 3; umask 077; k=$1; shift; n="$d/fleet.notes"; [ $# = 0 ] && { rm -f "${n:?}/${k:?}.json" || exit 4; exit 0; }; "#
             + #"IFS=; mkdir -p "$n" || exit 4; t="$n/.$k.$$"; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$n/$k.json" || { rm -f "${t:?}"; exit 4; }' sh '"# + name + "'"
         if let note { appendPayloadWords(note.base64EncodedString(), to: &command) }
         guard command.utf8.count <= maxCommandBytes else {
