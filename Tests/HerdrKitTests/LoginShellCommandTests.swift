@@ -104,70 +104,76 @@ final class LoginShellCommandTests: XCTestCase {
         }
     }
 
-    /// The board's two commands, as every installed login shell runs them: the order the app
-    /// writes is the file's bytes, readable by the owner alone, and reads back after the
-    /// board with its revision; a write made on an order no longer there changes nothing.
-    func testTheBoardIsReadAndItsOrderWrittenUnderEveryInstalledLoginShell() throws {
+    /// The board's commands, as every installed login shell runs them: the order and a note
+    /// are each the bytes the app sent, in a file of their own readable by the owner alone,
+    /// and read back after the board; writing or removing one leaves the others as they were.
+    func testTheBoardIsReadAndItsOrderAndNotesWrittenUnderEveryInstalledLoginShell() throws {
+        let files = FileManager.default
         let folder = home.appendingPathComponent(".config/herdr/board")
+        let notes = folder.appendingPathComponent("fleet.notes")
         let file = folder.appendingPathComponent("fleet.order.json")
         let board = Data(#"{"generated_at":"2026-12-04T02:15:50Z","items":[]}"#.utf8)
         let line = "\n\(BoardFiles.separator)\n"
         // Larger than one payload word, with bytes a shell would mangle unquoted.
-        let order = Data((#"{"notes":{"a":"it's \"q\" \\ !x $(id) `id` € "#
-            + String(repeating: "né ", count: 3_000) + #""}}"#).utf8)
-        let next = Data(#"{"order":["b"]}"#.utf8)
+        let order = Data((#"{"order":["it's \"q\" \\ !x $(id) `id` € "#
+            + String(repeating: "né ", count: 3_000) + #""]}"#).utf8)
+        let note = Data(#"{"at":"2026-12-04T02:21:00Z","id":"r2:c","text":"it's \"q\" \\ !x $(id) `id` €"}"#.utf8)
+        let second = Data(#"{"at":"2026-12-04T02:22:00Z","id":"r2:d","text":"another"}"#.utf8)
+        let names = [BoardFiles.noteName(for: "r2:c"), BoardFiles.noteName(for: "r2:d")]
         XCTAssertGreaterThan(order.base64EncodedString().utf8.count, CitadelTransport.payloadWordBytes)
-        // What `cksum` says of no bytes: the revision of an order not written yet.
-        let none = "4294967295 0"
-        let write = try CitadelTransport.boardWriteCommand(order, replacing: none)
-        XCTAssertTrue(CitadelTransport.isShellLiteral(String(write.dropFirst("/bin/sh -c '".count)
-            .replacingOccurrences(of: "'", with: ""))), "the write is not literal inside its quotes")
-        func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() }
+        let write = try CitadelTransport.boardOrderCommand(order)
+        let writeNote = try CitadelTransport.boardNoteCommand(named: names[0], note)
+        let writeSecond = try CitadelTransport.boardNoteCommand(named: names[1], second)
+        let remove = try CitadelTransport.boardNoteCommand(named: names[0], nil)
+        for command in [CitadelTransport.boardReadCommand, write, writeNote, remove] {
+            XCTAssertTrue(CitadelTransport.isShellLiteral(String(command.dropFirst("/bin/sh -c '".count)
+                .replacingOccurrences(of: "'", with: ""))), "not literal inside its quotes: \(command.prefix(200))")
+        }
+        // Only a hash names a note's file: nothing that could leave the folder or the quotes.
+        for name in ["../x", "a", names[0].uppercased(), names[0] + "0", String(names[0].dropLast()) + "'"] {
+            XCTAssertThrowsError(try CitadelTransport.boardNoteCommand(named: name, note), name)
+        }
+        func mode(_ url: URL) throws -> Int? { try files.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int }
 
         for shell in Self.installedShells() {
-            try? FileManager.default.removeItem(at: home.appendingPathComponent(".config"))
+            try? files.removeItem(at: home.appendingPathComponent(".config"))
             // No board on this machine: nothing is read, and nothing is started by a write.
-            XCTAssertEqual(try run(shell, CitadelTransport.boardReadCommand, path: emptyPath).status, 3, shell.name)
-            XCTAssertEqual(try run(shell, write, path: emptyPath).status, 3, shell.name)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), shell.name)
+            for command in [CitadelTransport.boardReadCommand, write, writeNote, remove] {
+                XCTAssertEqual(try run(shell, command, path: emptyPath).status, 3, shell.name)
+            }
+            XCTAssertFalse(files.fileExists(atPath: folder.path), shell.name)
 
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
             try board.write(to: folder.appendingPathComponent("fleet.json"))
             var read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
             XCTAssertEqual(read.status, 0, "\(shell.name): \(read.stderr)")
-            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + line + line + none + "\n", shell.name)
+            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + line, shell.name)
 
-            let written = try run(shell, write, path: emptyPath)
-            XCTAssertEqual(written.status, 0, "\(shell.name): \(written.stderr)")
-            XCTAssertEqual(try Data(contentsOf: file), order, "\(shell.name): the order is not the bytes sent")
-            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600, shell.name)
-            XCTAssertEqual(try files(), ["fleet.json", "fleet.order.json"], "\(shell.name): the write left something behind")
+            for (command, url, bytes) in [(write, file, order),
+                                          (writeNote, notes.appendingPathComponent(names[0] + ".json"), note),
+                                          (writeSecond, notes.appendingPathComponent(names[1] + ".json"), second)] {
+                let written = try run(shell, command, path: emptyPath)
+                XCTAssertEqual(written.status, 0, "\(shell.name): \(written.stderr)")
+                XCTAssertEqual(try Data(contentsOf: url), bytes, "\(shell.name): \(url.lastPathComponent) is not the bytes sent")
+                XCTAssertEqual(try mode(url), 0o600, shell.name)
+            }
+            XCTAssertEqual(try mode(notes), 0o700, shell.name)
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: folder.path).sorted(),
+                           ["fleet.json", "fleet.notes", "fleet.order.json"], "\(shell.name): a write left something behind")
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: notes.path).sorted(), names.map { $0 + ".json" }.sorted(), shell.name)
+
             read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
-            XCTAssertTrue(read.stdout.hasPrefix(String(decoding: board, as: UTF8.self) + line
-                                                + String(decoding: order, as: UTF8.self) + line), shell.name)
-            let revision = try XCTUnwrap(BoardFiles.revision(in: Data(read.stdout.utf8)), shell.name)
-            XCTAssertNotEqual(revision, none, shell.name)
+            let inNameOrder = zip(names, [note, second]).sorted { $0.0 < $1.0 }.map { String(decoding: $0.1, as: UTF8.self) }
+            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + line + String(decoding: order, as: UTF8.self)
+                           + inNameOrder.map { line + $0 }.joined(), shell.name)
 
-            // Made on the order that is no longer there (another device wrote since): refused.
-            let late = try run(shell, try CitadelTransport.boardWriteCommand(next, replacing: none), path: emptyPath)
-            XCTAssertEqual(late.status, 5, "\(shell.name): \(late.stderr)")
-            XCTAssertEqual(try Data(contentsOf: file), order, "\(shell.name): a refused write changed the order")
-            XCTAssertEqual(try files(), ["fleet.json", "fleet.order.json"], shell.name)
-            // Made on the one that is there: taken.
-            XCTAssertEqual(try run(shell, try CitadelTransport.boardWriteCommand(next, replacing: revision), path: emptyPath).status, 0, shell.name)
-            XCTAssertEqual(try Data(contentsOf: file), next, shell.name)
+            // Taking a note away leaves the other note and the order as they were. Twice is once.
+            XCTAssertEqual(try run(shell, remove, path: emptyPath).status, 0, shell.name)
+            XCTAssertEqual(try run(shell, remove, path: emptyPath).status, 0, shell.name)
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: notes.path), [names[1] + ".json"], shell.name)
+            XCTAssertEqual(try Data(contentsOf: notes.appendingPathComponent(names[1] + ".json")), second, shell.name)
+            XCTAssertEqual(try Data(contentsOf: file), order, shell.name)
         }
-
-        // A lock left by a connection that died holding it is taken over, after 3 s.
-        let shell = try XCTUnwrap(Self.installedShells().first)
-        try FileManager.default.createDirectory(at: folder.appendingPathComponent(".fleet.order.lock"), withIntermediateDirectories: false)
-        let read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
-        let revision = try XCTUnwrap(BoardFiles.revision(in: Data(read.stdout.utf8)))
-        let started = Date()
-        XCTAssertEqual(try run(shell, try CitadelTransport.boardWriteCommand(order, replacing: revision), path: emptyPath).status, 0)
-        XCTAssertGreaterThan(Date().timeIntervalSince(started), 2)
-        XCTAssertEqual(try Data(contentsOf: file), order)
-        XCTAssertEqual(try files(), ["fleet.json", "fleet.order.json"], "the lock was not given back")
     }
 
     // MARK: - helpers

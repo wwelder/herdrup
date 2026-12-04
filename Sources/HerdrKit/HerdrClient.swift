@@ -472,13 +472,22 @@ public actor HerdrClient {
         try await (transport as? CitadelTransport)?.boardFiles()
     }
 
-    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board, in place of
-    /// the one `revision` was read for; `BoardFiles.Failure.changed` when that is gone.
-    public func writeBoardOrder(_ order: Data, replacing revision: String) async throws {
+    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
+    public func writeBoardOrder(_ order: Data) async throws {
+        try await boardMachine().writeBoardOrder(order)
+    }
+
+    /// Writes the owner's note on a task as the file `name` (`BoardFiles.noteName`), or takes
+    /// it away when `note` is nil.
+    public func writeBoardNote(_ note: Data?, named name: String) async throws {
+        try await boardMachine().writeBoardNote(note, named: name)
+    }
+
+    private func boardMachine() throws -> CitadelTransport {
         guard let machine = transport as? CitadelTransport else {
             throw TransportError.machineCommandFailed(stderr: "The board needs an SSH machine.")
         }
-        try await machine.writeBoardOrder(order, replacing: revision)
+        return machine
     }
 
     struct AgentKindsResult: Decodable {

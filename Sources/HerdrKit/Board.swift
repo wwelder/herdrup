@@ -1,10 +1,14 @@
+import CryptoKit
 import Foundation
 
 // HerdrUp's board: the tasks a script on a machine ranks for the owner, in
-// `~/.config/herdr/board/fleet.json`, and what the owner wants of them (their order, a note on
-// any), which the app writes beside it as `fleet.order.json` for that script to read. Both
-// travel over the owner's own SSH connection as fixed commands
-// (`CitadelTransport.boardReadCommand`); herdr has no part in it.
+// `~/.config/herdr/board/fleet.json`, and what the owner wants of them, which the app writes
+// beside it for that script to read: their order as `fleet.order.json`, and a note on any as
+// a file of its own in `fleet.notes/`. Each wish is one file, replaced whole, so no write
+// has to read what is there first and none can undo another device's: the later order is
+// the order, the later note on a task is that task's note. All of it travels over the
+// owner's own SSH connection as fixed commands (`CitadelTransport.boardReadCommand`); herdr
+// has no part in it.
 
 /// One task on the board.
 public struct BoardItem: Identifiable, Decodable, Sendable, Hashable {
@@ -100,7 +104,7 @@ public struct Board: Decodable, Sendable, Equatable {
     }
 }
 
-/// What the owner wants of the board's tasks, as `fleet.order.json` holds it.
+/// What the owner wants of the board's tasks.
 public struct BoardOrder: Codable, Sendable, Equatable {
     public struct Note: Codable, Sendable, Equatable {
         public var text: String
@@ -114,10 +118,11 @@ public struct BoardOrder: Codable, Sendable, Equatable {
 
     /// The ids of the open tasks, top first, as the owner left them.
     public var order: [String]
-    /// When the owner last moved a task. A note leaves it alone.
+    /// When the owner last moved a task.
     public var orderAt: Date?
-    /// The owner's standing note on a task, by its id.
-    public var notes: [String: Note]
+    /// The owner's standing note on a task, by its id. Not in `fleet.order.json`: each is a
+    /// file of its own (`BoardFiles.encode(note:for:)`).
+    public var notes: [String: Note] = [:]
 
     public init(order: [String] = [], orderAt: Date? = nil, notes: [String: Note] = [:]) {
         self.order = order
@@ -126,7 +131,7 @@ public struct BoardOrder: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case order, notes
+        case order
         case orderAt = "order_at"
     }
 
@@ -134,67 +139,66 @@ public struct BoardOrder: Codable, Sendable, Equatable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         order = (try? fields.decode([String].self, forKey: .order)) ?? []
         orderAt = try? fields.decode(Date.self, forKey: .orderAt)
-        notes = (try? fields.decode([String: Note].self, forKey: .notes)) ?? [:]
     }
 }
 
 public enum BoardFiles {
-    public enum Failure: Error, Equatable, LocalizedError {
-        /// What the machine printed holds no board.
-        case notABoard
-        /// The order on the machine is no longer the one a write was made on.
-        case changed
+    public enum Failure: Error, Equatable { case notABoard }
 
-        public var errorDescription: String? {
-            switch self {
-            case .notABoard: return "The board could not be read."
-            case .changed: return "The board's order kept changing on the machine while this was sent. Try again."
-            }
-        }
-    }
-
-    /// The line `boardReadCommand` prints between the two files. No JSON has such a line.
+    /// The line `boardReadCommand` prints between files. No JSON has such a line.
     static let separator = "__HERDRUP_BOARD_ORDER__"
 
-    /// What `boardReadCommand` printed: the board, and the owner's order. Throws for a board
-    /// that is not one, which a file read while its script was writing it is.
+    /// A note as its file holds it: the task's id is inside, since the file's name is only
+    /// a hash of it.
+    private struct NoteFile: Codable {
+        let at: Date
+        let id: String
+        let text: String
+    }
+
+    /// What `boardReadCommand` printed: the board, and what the owner wants of it (the order
+    /// file, then every note file). Throws for a board that is not one, which a file read
+    /// while its script was writing it is. An order or a note that does not read is none.
     public static func parse(_ output: Data) throws -> (board: Board, order: BoardOrder) {
-        guard let board = try? JSONDecoder().decode(Board.self, from: Data(parts(output)[0].utf8)) else {
+        let parts = String(decoding: output, as: UTF8.self).components(separatedBy: "\n" + separator + "\n")
+        guard let board = try? JSONDecoder().decode(Board.self, from: Data(parts[0].utf8)) else {
             throw Failure.notABoard
         }
-        return (board, order(in: output))
-    }
-
-    /// The owner's order in what `boardReadCommand` printed, whatever state the board beside
-    /// it is in. Empty when there is none yet.
-    public static func order(in output: Data) -> BoardOrder {
-        let parts = parts(output)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (parts.count > 1 ? try? decoder.decode(BoardOrder.self, from: Data(parts[1].utf8)) : nil) ?? BoardOrder()
+        var order = (parts.count > 1 ? try? decoder.decode(BoardOrder.self, from: Data(parts[1].utf8)) : nil) ?? BoardOrder()
+        for part in parts.dropFirst(2) {
+            guard let note = try? decoder.decode(NoteFile.self, from: Data(part.utf8)), !note.text.isEmpty else { continue }
+            // Two files for one task (one made by hand): the later note.
+            if order.notes[note.id].map({ $0.at < note.at }) ?? true {
+                order.notes[note.id] = .init(text: note.text, at: note.at)
+            }
+        }
+        return (board, order)
     }
 
-    /// The revision of the owner's order in what `boardReadCommand` printed: what a write
-    /// hands back, so it replaces that order and no later one. nil when the machine printed
-    /// none this build can hand back (digits and spaces: it goes into a command).
-    public static func revision(in output: Data) -> String? {
-        let parts = parts(output)
-        guard parts.count > 2 else { return nil }
-        let text = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
-        let plain = text.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 }
-        return plain && !text.isEmpty && text.utf8.count <= 40 ? text : nil
-    }
-
-    private static func parts(_ output: Data) -> [String] {
-        String(decoding: output, as: UTF8.self).components(separatedBy: "\n" + separator + "\n")
-    }
-
-    /// `fleet.order.json`: times as ISO 8601, keys sorted so the same wishes are the same bytes.
-    public static func encode(_ order: BoardOrder) -> Data {
+    private static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        // Keys sorted, so the same wish is the same bytes.
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(order)) ?? Data("{}".utf8)
+        return encoder
+    }
+
+    /// `fleet.order.json`: the order and when it was made, times as ISO 8601.
+    public static func encode(_ order: BoardOrder) -> Data {
+        (try? encoder().encode(order)) ?? Data("{}".utf8)
+    }
+
+    /// The file of the owner's note on the task `id`, in `fleet.notes/`.
+    public static func encode(note: BoardOrder.Note, for id: String) -> Data {
+        (try? encoder().encode(NoteFile(at: note.at, id: id, text: note.text))) ?? Data("{}".utf8)
+    }
+
+    /// The name of that file, without `.json`: a hash, since an id may hold anything and a
+    /// file's name may not. 64 hex digits.
+    public static func noteName(for id: String) -> String {
+        SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 

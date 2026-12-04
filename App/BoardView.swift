@@ -2,10 +2,10 @@ import HerdrKit
 import SwiftUI
 
 /// The board's state, shared by its tab on every layout: the tasks a script on one of the
-/// owner's machines ranks (`board/fleet.json` there), and what the owner wants of them (their
-/// order, a note on any), written back beside it (`fleet.order.json`). The machine is the
-/// source of truth for both, so every device shows the same; this device's copy is what
-/// shows until the machine answers.
+/// owner's machines ranks (`board/fleet.json` there), and what the owner wants of them,
+/// written back beside it: their order (`fleet.order.json`) and a note on any (a file each in
+/// `fleet.notes/`). The machine is the source of truth for all of it, so every device shows
+/// the same; this device's copy is what shows until the machine answers.
 @MainActor
 final class BoardStore: ObservableObject {
     static let shared = BoardStore()
@@ -13,7 +13,7 @@ final class BoardStore: ObservableObject {
     @Published private(set) var board: Board?
     @Published private(set) var order = BoardOrder()
     /// The saved machine the board came from (`SavedHost.id.uuidString`): asked alone from
-    /// then on, and where the owner's order goes.
+    /// then on, and where the owner's order and notes go.
     @Published private(set) var machine: String?
     /// Why the board on screen may be out of date, or why none was found.
     @Published private(set) var problems: [String] = []
@@ -24,8 +24,13 @@ final class BoardStore: ObservableObject {
     private var again = false
     /// Bumped by a change made here, so a board read before it can't put the old order back.
     private var generation = 0
+    /// One wish of the owner's, as the one file it is on the machine.
+    private enum Edit {
+        case order(BoardOrder)
+        case note(id: String, BoardOrder.Note?)
+    }
     /// Changes the machine has yet to take, in the order the owner made them.
-    private var edits: [(inout BoardOrder) -> Void] = []
+    private var edits: [Edit] = []
     private var sending = false
 
     /// What the machine printed last, kept between launches so the tab is full at once.
@@ -66,12 +71,20 @@ final class BoardStore: ObservableObject {
             if let host = saved.first(where: { $0.id.uuidString == machine }) {
                 if await read([host]) { continue }
                 // That machine keeps no board any more: look for one elsewhere.
-                (board, order, machine) = (nil, BoardOrder(), nil)
-                try? FileManager.default.removeItem(at: Self.cacheURL)
+                forget()
+            } else if machine != nil {
+                // Its machine was removed from this device: its board goes with it.
+                forget()
             }
             let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey) ?? ""
             _ = await read(saved.contains { $0.id.uuidString == picked } ? saved.filter { $0.id.uuidString == picked } : saved)
         } while again
+    }
+
+    /// Drops the board on screen and this device's copy of it.
+    private func forget() {
+        (board, order, machine) = (nil, BoardOrder(), nil)
+        try? FileManager.default.removeItem(at: Self.cacheURL)
     }
 
     /// Asks `hosts` for their board and shows the one generated last. False when they were
@@ -113,8 +126,11 @@ final class BoardStore: ObservableObject {
         problems = newest == nil ? failed.sorted() : []
         // "It has none" is an answer: a machine that could not be asked has not given it.
         guard let newest else { return unreadable || !failed.isEmpty || asked == 0 }
-        // A change made here since the read started is newer than what it read.
-        guard generation == started else { return true }
+        // A change made here since the read started, or one still on its way to the machine,
+        // is newer than what was read: the read after the send shows it.
+        guard generation == started, !sending, edits.isEmpty else { return true }
+        // A machine removed from this device while it was being read shows nothing here.
+        guard SavedHostsStore.shared.hosts.contains(where: { $0.id.uuidString == newest.machine }) else { return true }
         (board, order, machine) = (newest.board, newest.order, newest.machine)
         if let data = try? JSONEncoder().encode(Cached(machine: newest.machine, files: newest.files)) {
             try? data.write(to: Self.cacheURL, options: .atomic)
@@ -123,11 +139,15 @@ final class BoardStore: ObservableObject {
     }
 
     /// The owner dragged the open tasks into the order `ids`.
+    // ponytail: the order is one value and the last drag is it. A drag on a device that has
+    // not yet shown another device's drag (up to a minute, the poll) replaces that one.
+    // Moves as operations ("this before that") if two devices ever reorder at once.
     func reorder(_ ids: [String]) {
         guard let board else { return }
+        order.order = ids
         // Newer than the board it was made on, whatever this device's clock says.
-        let at = max(Date(), board.generatedAt.addingTimeInterval(1))
-        change { $0.order = ids; $0.orderAt = at }
+        order.orderAt = max(Date(), board.generatedAt.addingTimeInterval(1))
+        change(.order(order))
     }
 
     /// The owner's note on a task; an empty one takes it away.
@@ -135,55 +155,37 @@ final class BoardStore: ObservableObject {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text != order.notes[id]?.text ?? "" else { return }
         let note = text.isEmpty ? nil : BoardOrder.Note(text: text, at: Date())
-        change { $0.notes[id] = note }
+        order.notes[id] = note
+        change(.note(id: id, note))
     }
 
-    /// Shows a change at once and sends it to the board's machine.
-    private func change(_ edit: @escaping (inout BoardOrder) -> Void) {
-        edit(&order)
+    /// Sends a change already made on screen to the board's machine.
+    private func change(_ edit: Edit) {
         generation += 1
         edits.append(edit)
         Task { await send() }
     }
 
-    /// Makes the owner's changes on what the machine holds now, not on what this device last
-    /// read, and writes the result in place of exactly that: when another device wrote in
-    /// between, the machine refuses and the changes are made again on what it left, so a
-    /// note written there meanwhile is kept.
+    /// Writes each change as its own file on the machine, in the order the owner made them.
+    /// No write reads first or holds anything another device wrote: the order is one file,
+    /// a note is one file per task, and the later write of either is the owner's later wish.
     private func send() async {
         guard !sending else { return }
         sending = true
         while !edits.isEmpty {
-            let batch = edits
-            edits = []
+            let edit = edits.removeFirst()
             do {
-                var held = BoardOrder()
-                var refused = 0
-                while true {
-                    guard let client = FleetClients.shared.client(forMachine: machine),
-                          let files = try await client.boardFiles() else {
-                        throw TransportError.machineCommandFailed(stderr: "The machine the board came from no longer has one.")
-                    }
-                    guard let revision = BoardFiles.revision(in: files) else {
-                        throw TransportError.machineCommandFailed(stderr: "The board's order could not be read.")
-                    }
-                    held = BoardFiles.order(in: files)
-                    for edit in batch { edit(&held) }
-                    // A note outlives its task only until the next change. By the board as the
-                    // machine has it now: a task this device has yet to see keeps its note.
-                    if let tasks = (try? BoardFiles.parse(files))?.board.items {
-                        let onBoard = Set(tasks.map(\.id))
-                        held.notes = held.notes.filter { onBoard.contains($0.key) }
-                    }
-                    do {
-                        try await client.writeBoardOrder(BoardFiles.encode(held), replacing: revision)
-                        break
-                    } catch BoardFiles.Failure.changed where refused < 4 {
-                        refused += 1
-                    }
+                guard let client = FleetClients.shared.client(forMachine: machine) else {
+                    throw TransportError.machineCommandFailed(stderr: "The machine the board came from is no longer saved here.")
+                }
+                switch edit {
+                case .order(let order):
+                    try await client.writeBoardOrder(BoardFiles.encode(order))
+                case .note(let id, let note):
+                    try await client.writeBoardNote(note.map { BoardFiles.encode(note: $0, for: id) },
+                                                    named: BoardFiles.noteName(for: id))
                 }
                 generation += 1
-                if edits.isEmpty { order = held }
             } catch {
                 // Back to what the machine has: a change that did not arrive must not show.
                 edits = []
