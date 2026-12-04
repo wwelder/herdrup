@@ -147,30 +147,41 @@ final class BoardStore: ObservableObject {
     }
 
     /// Makes the owner's changes on what the machine holds now, not on what this device last
-    /// read, so a note written on another device meanwhile is kept, and writes the result.
-    // ponytail: two devices changing the order within the same second or two can still
-    // lose one change (read, then write). A lock on the machine if that ever happens.
+    /// read, and writes the result in place of exactly that: when another device wrote in
+    /// between, the machine refuses and the changes are made again on what it left, so a
+    /// note written there meanwhile is kept.
     private func send() async {
         guard !sending else { return }
         sending = true
-        defer { sending = false }
         while !edits.isEmpty {
             let batch = edits
             edits = []
             do {
-                guard let client = FleetClients.shared.client(forMachine: machine),
-                      let files = try await client.boardFiles() else {
-                    throw TransportError.machineCommandFailed(stderr: "The machine the board came from no longer has one.")
+                var held = BoardOrder()
+                var refused = 0
+                while true {
+                    guard let client = FleetClients.shared.client(forMachine: machine),
+                          let files = try await client.boardFiles() else {
+                        throw TransportError.machineCommandFailed(stderr: "The machine the board came from no longer has one.")
+                    }
+                    guard let revision = BoardFiles.revision(in: files) else {
+                        throw TransportError.machineCommandFailed(stderr: "The board's order could not be read.")
+                    }
+                    held = BoardFiles.order(in: files)
+                    for edit in batch { edit(&held) }
+                    // A note outlives its task only until the next change. By the board as the
+                    // machine has it now: a task this device has yet to see keeps its note.
+                    if let tasks = (try? BoardFiles.parse(files))?.board.items {
+                        let onBoard = Set(tasks.map(\.id))
+                        held.notes = held.notes.filter { onBoard.contains($0.key) }
+                    }
+                    do {
+                        try await client.writeBoardOrder(BoardFiles.encode(held), replacing: revision)
+                        break
+                    } catch BoardFiles.Failure.changed where refused < 4 {
+                        refused += 1
+                    }
                 }
-                var held = BoardFiles.order(in: files)
-                for edit in batch { edit(&held) }
-                // A note outlives its task only until the next change. By the board as the
-                // machine has it now: a task this device has yet to see keeps its note.
-                if let tasks = (try? BoardFiles.parse(files))?.board.items {
-                    let onBoard = Set(tasks.map(\.id))
-                    held.notes = held.notes.filter { onBoard.contains($0.key) }
-                }
-                try await client.writeBoardOrder(BoardFiles.encode(held))
                 generation += 1
                 if edits.isEmpty { order = held }
             } catch {
@@ -179,6 +190,9 @@ final class BoardStore: ObservableObject {
                 failure = (error as? TransportError)?.description ?? error.localizedDescription
             }
         }
+        // Released before the read, with no suspension since the queue was found empty: a
+        // change made while it runs starts its own send.
+        sending = false
         await load()
     }
 }

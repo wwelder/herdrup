@@ -14,8 +14,10 @@ final class BoardTests: XCTestCase {
      {"id":"r2:later","rank":5,"state":"parked"}]}
     """
 
-    private func files(order: String? = nil) -> Data {
-        Data((published + "\n" + BoardFiles.separator + "\n" + (order ?? "")).utf8)
+    /// What `boardReadCommand` prints: the board, the order, the order's revision.
+    private func files(order: String? = nil, revision: String = "4294967295 0\n") -> Data {
+        let line = "\n" + BoardFiles.separator + "\n"
+        return Data((published + line + (order ?? "") + line + revision).utf8)
     }
 
     func testTheBoardIsItsOpenTasksByRankThenTheFinishedOnes() throws {
@@ -73,6 +75,18 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(try BoardFiles.parse(files(order: json)).order, order)
         // No move yet, only a note: no time of a move.
         XCTAssertEqual(String(decoding: BoardFiles.encode(BoardOrder()), as: UTF8.self), #"{"notes":{},"order":[]}"#)
+    }
+
+    func testTheOrdersRevisionIsWhatTheMachinePrintedAndNothingAShellCouldRead() throws {
+        XCTAssertEqual(BoardFiles.revision(in: files()), "4294967295 0")
+        XCTAssertEqual(BoardFiles.revision(in: files(order: #"{"order":["a"]}"#, revision: "1234 16\n")), "1234 16")
+        // The order still reads with the revision after it.
+        XCTAssertEqual(try BoardFiles.parse(files(order: #"{"order":["a"]}"#, revision: "1234 16\n")).order.order, ["a"])
+        for odd in ["", "\n", "12 $(id)", "12 3'; id; '", "abc", String(repeating: "1", count: 41)] {
+            XCTAssertNil(BoardFiles.revision(in: files(revision: odd)), odd)
+        }
+        // An older reply without one.
+        XCTAssertNil(BoardFiles.revision(in: Data((published + "\n" + BoardFiles.separator + "\n").utf8)))
     }
 
     func testAStretchOfTimeReadsInItsTwoLargestUnits() {

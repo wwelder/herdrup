@@ -657,20 +657,33 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     private static let boardFolder =
         #"PATH=/usr/bin:/bin:$PATH; d="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/board"; "#
 
-    /// Prints the machine's board (`fleet.json`) and, after a line of its own
-    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`) when there is one.
-    /// Exits 3 on a machine without a board. Like every command here it is fixed, and
-    /// `isShellLiteral`, so the account's shell hands it to `/bin/sh` unchanged.
+    /// Prints the machine's board (`fleet.json`), then, each after a line of its own
+    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`, nothing when there is
+    /// none) and that order's revision: the `cksum` of the very bytes printed, which a write
+    /// hands back (`boardWriteCommand`). Exits 3 on a machine without a board. Like every
+    /// command here it is fixed, and `isShellLiteral`, so the account's shell hands it to
+    /// `/bin/sh` unchanged.
     static let boardReadCommand = "/bin/sh -c '" + boardFolder
-        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); [ -f "$d/fleet.order.json" ] && cat "$d/fleet.order.json"; exit 0'"#
+        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); o=$(cat "$d/fleet.order.json" 2>/dev/null); printf %s "$o"; echo; echo \#(BoardFiles.separator); printf %s "$o" | cksum; exit 0'"#
 
-    /// Replaces the owner's order with `order`, whole and at once: written beside it under a
-    /// hidden name, readable by the owner alone, then renamed over it, so the script that
-    /// reads it never sees half of one. base64, so no byte of it needs quoting. Exits 3 on a
-    /// machine without a board folder: the app does not start a board where no script keeps one.
-    static func boardWriteCommand(_ order: Data) throws -> String {
+    /// Replaces the owner's order with `order`, provided it is still the one whose
+    /// `revision` a read printed: exits 5, changing nothing, when another device has written
+    /// since, and the caller makes its change again on what that left. The check and the
+    /// replacement happen under a lock (a folder: `mkdir` is atomic), so two devices cannot
+    /// both pass the check. A lock still there after 3 s was left by a connection that died
+    /// holding it, and is taken over; exit 6 if it cannot be had in 6 s.
+    /// The file is written beside the order under a hidden name, readable by the owner
+    /// alone, then renamed over it, so the script that reads it never sees half of one.
+    /// base64, so no byte of it needs quoting. Exits 3 on a machine without a board folder:
+    /// the app does not start a board where no script keeps one.
+    static func boardWriteCommand(_ order: Data, replacing revision: String) throws -> String {
         var command = "/bin/sh -c '" + boardFolder
-            + #"[ -d "$d" ] || exit 3; umask 077; IFS=; t="$d/.fleet.order.json.$$"; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$d/fleet.order.json" || { rm -f "$t"; exit 4; }' sh"#
+            + #"[ -d "$d" ] || exit 3; umask 077; r=$1; shift; IFS=; l="$d/.fleet.order.lock"; n=0; "#
+            + #"until mkdir "$l" 2>/dev/null; do n=$((n+1)); [ $n = 30 ] && rmdir "$l" 2>/dev/null; [ $n -gt 60 ] && exit 6; sleep 0.1; done; "#
+            + #"o=$(cat "$d/fleet.order.json" 2>/dev/null); s=5; "#
+            + #"if [ "$(printf %s "$o" | cksum)" = "$r" ]; then t="$d/.fleet.order.json.$$"; s=4; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$d/fleet.order.json" && s=0; rm -f "$t"; fi; "#
+            + #"rmdir "$l"; exit $s' sh"#
+        appendPayloadWords(revision, to: &command)
         appendPayloadWords(order.base64EncodedString(), to: &command)
         guard command.utf8.count <= maxCommandBytes else {
             throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
@@ -699,14 +712,20 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return stdout
     }
 
-    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
-    public func writeBoardOrder(_ order: Data) async throws {
-        let output = try await backend.execute(try Self.boardWriteCommand(order))
+    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board, in place of
+    /// the one a read gave `revision` for (`BoardFiles.revision`). Throws
+    /// `BoardFiles.Failure.changed` when that is no longer the one there.
+    public func writeBoardOrder(_ order: Data, replacing revision: String) async throws {
+        let output = try await backend.execute(try Self.boardWriteCommand(order, replacing: revision))
         do {
             for try await _ in output {}
         } catch let failure as RemoteExitError {
-            throw TransportError.machineCommandFailed(stderr: failure.remoteExitCode == 3
-                ? "This machine has no board." : "The board's order could not be written (exit \(failure.remoteExitCode))")
+            switch failure.remoteExitCode {
+            case 3: throw TransportError.machineCommandFailed(stderr: "This machine has no board.")
+            case 5: throw BoardFiles.Failure.changed
+            case 6: throw TransportError.machineCommandFailed(stderr: "Another device is writing the board's order. Try again.")
+            default: throw TransportError.machineCommandFailed(stderr: "The board's order could not be written (exit \(failure.remoteExitCode))")
+            }
         }
     }
 

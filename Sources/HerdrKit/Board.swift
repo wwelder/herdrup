@@ -139,7 +139,19 @@ public struct BoardOrder: Codable, Sendable, Equatable {
 }
 
 public enum BoardFiles {
-    public enum Failure: Error, Equatable { case notABoard }
+    public enum Failure: Error, Equatable, LocalizedError {
+        /// What the machine printed holds no board.
+        case notABoard
+        /// The order on the machine is no longer the one a write was made on.
+        case changed
+
+        public var errorDescription: String? {
+            switch self {
+            case .notABoard: return "The board could not be read."
+            case .changed: return "The board's order kept changing on the machine while this was sent. Try again."
+            }
+        }
+    }
 
     /// The line `boardReadCommand` prints between the two files. No JSON has such a line.
     static let separator = "__HERDRUP_BOARD_ORDER__"
@@ -160,6 +172,17 @@ public enum BoardFiles {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return (parts.count > 1 ? try? decoder.decode(BoardOrder.self, from: Data(parts[1].utf8)) : nil) ?? BoardOrder()
+    }
+
+    /// The revision of the owner's order in what `boardReadCommand` printed: what a write
+    /// hands back, so it replaces that order and no later one. nil when the machine printed
+    /// none this build can hand back (digits and spaces: it goes into a command).
+    public static func revision(in output: Data) -> String? {
+        let parts = parts(output)
+        guard parts.count > 2 else { return nil }
+        let text = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = text.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 }
+        return plain && !text.isEmpty && text.utf8.count <= 40 ? text : nil
     }
 
     private static func parts(_ output: Data) -> [String] {
