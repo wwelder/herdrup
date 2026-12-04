@@ -104,6 +104,45 @@ final class LoginShellCommandTests: XCTestCase {
         }
     }
 
+    /// The board's two commands, as every installed login shell runs them: the order the app
+    /// writes is the file's bytes, readable by the owner alone, and reads back after the board.
+    func testTheBoardIsReadAndItsOrderWrittenUnderEveryInstalledLoginShell() throws {
+        let folder = home.appendingPathComponent(".config/herdr/board")
+        let board = Data(#"{"generated_at":"2026-12-04T02:15:50Z","items":[]}"#.utf8)
+        // Larger than one payload word, with bytes a shell would mangle unquoted.
+        let order = Data((#"{"notes":{"a":"it's \"q\" \\ !x $(id) `id` € "#
+            + String(repeating: "né ", count: 3_000) + #""}}"#).utf8)
+        XCTAssertGreaterThan(order.base64EncodedString().utf8.count, CitadelTransport.payloadWordBytes)
+        let write = try CitadelTransport.boardWriteCommand(order)
+        XCTAssertTrue(CitadelTransport.isShellLiteral(String(write.dropFirst("/bin/sh -c '".count)
+            .replacingOccurrences(of: "'", with: ""))), "the write is not literal inside its quotes")
+
+        for shell in Self.installedShells() {
+            try? FileManager.default.removeItem(at: home.appendingPathComponent(".config"))
+            // No board on this machine: nothing is read, and nothing is started by a write.
+            XCTAssertEqual(try run(shell, CitadelTransport.boardReadCommand, path: emptyPath).status, 3, shell.name)
+            XCTAssertEqual(try run(shell, write, path: emptyPath).status, 3, shell.name)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), shell.name)
+
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try board.write(to: folder.appendingPathComponent("fleet.json"))
+            var read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
+            XCTAssertEqual(read.status, 0, "\(shell.name): \(read.stderr)")
+            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + "\n\(BoardFiles.separator)\n", shell.name)
+
+            let written = try run(shell, write, path: emptyPath)
+            XCTAssertEqual(written.status, 0, "\(shell.name): \(written.stderr)")
+            let file = folder.appendingPathComponent("fleet.order.json")
+            XCTAssertEqual(try Data(contentsOf: file), order, "\(shell.name): the order is not the bytes sent")
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600, shell.name)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(),
+                           ["fleet.json", "fleet.order.json"], "\(shell.name): the write left something behind")
+            read = try run(shell, CitadelTransport.boardReadCommand, path: emptyPath)
+            XCTAssertEqual(read.stdout, String(decoding: board, as: UTF8.self) + "\n\(BoardFiles.separator)\n"
+                           + String(decoding: order, as: UTF8.self), shell.name)
+        }
+    }
+
     // MARK: - helpers
 
     private struct Shell { let name: String; let path: String }

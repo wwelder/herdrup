@@ -311,9 +311,15 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         if let name = flagSession(session) { script += " --session " + name }
         for argument in arguments { script += " " + argument }
         guard let payload else { return "/bin/sh -c '" + script + "'" }
-        assert(isShellLiteral(payload), "a payload some login shell would not read literally")
-
         var command = "/bin/sh -c '" + script + #" "$*"' sh"#
+        appendPayloadWords(payload, to: &command)
+        return command
+    }
+
+    /// Appends `payload` to `command` as single-quoted words of at most `payloadWordBytes`
+    /// UTF-8 bytes each, for a script that rejoins them with `IFS=` and `"$*"`.
+    static func appendPayloadWords(_ payload: String, to command: inout String) {
+        assert(isShellLiteral(payload), "a payload some login shell would not read literally")
         var rest = payload[...]
         // Close each word before the next Character's UTF-8 would pass the budget.
         // A Character larger than the budget is emitted alone so this terminates.
@@ -331,7 +337,6 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             command += "'"
             rest = rest[end...]
         }
-        return command
     }
 
     /// Classify only a positively unsupported `api-bridge` command as an
@@ -643,6 +648,66 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             throw TransportError.machineCommandFailed(stderr: "herdr session list failed (exit \(failure.remoteExitCode))")
         }
         return try HerdrSession.decodeList(stdout)
+    }
+
+    // MARK: - Board
+
+    /// Where a machine's board lives, for `/bin/sh`: in herdr's config folder, beside the
+    /// feeds. `PATH` is set because an exec's own may hold next to nothing.
+    private static let boardFolder =
+        #"PATH=/usr/bin:/bin:$PATH; d="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/board"; "#
+
+    /// Prints the machine's board (`fleet.json`) and, after a line of its own
+    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`) when there is one.
+    /// Exits 3 on a machine without a board. Like every command here it is fixed, and
+    /// `isShellLiteral`, so the account's shell hands it to `/bin/sh` unchanged.
+    static let boardReadCommand = "/bin/sh -c '" + boardFolder
+        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); [ -f "$d/fleet.order.json" ] && cat "$d/fleet.order.json"; exit 0'"#
+
+    /// Replaces the owner's order with `order`, whole and at once: written beside it under a
+    /// hidden name, readable by the owner alone, then renamed over it, so the script that
+    /// reads it never sees half of one. base64, so no byte of it needs quoting. Exits 3 on a
+    /// machine without a board folder: the app does not start a board where no script keeps one.
+    static func boardWriteCommand(_ order: Data) throws -> String {
+        var command = "/bin/sh -c '" + boardFolder
+            + #"[ -d "$d" ] || exit 3; umask 077; IFS=; t="$d/.fleet.order.json.$$"; printf %s "$*" | base64 -d > "$t" && mv -f "$t" "$d/fleet.order.json" || { rm -f "$t"; exit 4; }' sh"#
+        appendPayloadWords(order.base64EncodedString(), to: &command)
+        guard command.utf8.count <= maxCommandBytes else {
+            throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
+        }
+        return command
+    }
+
+    /// What `boardReadCommand` prints here (`BoardFiles.parse`), or nil on a machine without
+    /// a board.
+    public func boardFiles() async throws -> Data? {
+        let output = try await backend.execute(Self.boardReadCommand)
+        var stdout = Data()
+        do {
+            for try await chunk in output {
+                if case .stdout(let bytes) = chunk {
+                    stdout.append(contentsOf: bytes.readableBytesView)
+                    guard stdout.count <= 1024 * 1024 else {
+                        throw TransportError.machineCommandFailed(stderr: "The board is too large to read")
+                    }
+                }
+            }
+        } catch let failure as RemoteExitError {
+            if failure.remoteExitCode == 3 { return nil }
+            throw TransportError.machineCommandFailed(stderr: "The board could not be read (exit \(failure.remoteExitCode))")
+        }
+        return stdout
+    }
+
+    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
+    public func writeBoardOrder(_ order: Data) async throws {
+        let output = try await backend.execute(try Self.boardWriteCommand(order))
+        do {
+            for try await _ in output {}
+        } catch let failure as RemoteExitError {
+            throw TransportError.machineCommandFailed(stderr: failure.remoteExitCode == 3
+                ? "This machine has no board." : "The board's order could not be written (exit \(failure.remoteExitCode))")
+        }
     }
 
     /// Run exactly one fixed machine command on the connected coordinator.
