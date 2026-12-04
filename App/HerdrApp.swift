@@ -2076,13 +2076,14 @@ struct TerminalHomeView: View {
     /// Agents shows the machine that is open. Gram and Feed belong to no machine: they are
     /// the same whichever one is open.
     private enum HomeTab: String, Hashable, CaseIterable {
-        case gram, agents, feed, settings
+        case gram, agents, feed, board, settings
 
         var label: String {
             switch self {
             case .gram: return "Gram"
             case .agents: return "Agents"
             case .feed: return "Feed"
+            case .board: return "Board"
             case .settings: return "Settings"
             }
         }
@@ -2094,6 +2095,7 @@ struct TerminalHomeView: View {
             case .gram: return "bubble.left.and.bubble.right"
             case .agents: return "square.grid.2x2"
             case .feed: return "newspaper"
+            case .board: return "list.number"
             case .settings: return "gearshape"
             }
         }
@@ -2481,6 +2483,15 @@ struct TerminalHomeView: View {
                             .padding(.horizontal, 8)
                             .padding(.top, 6)
                         Spacer(minLength: 0)
+                    case .board:
+                        SectionTopBar(title: "Board") { hideSidebarButton }
+                        Text("The tasks your orchestrator ranks for you: what each waits on and for how long. Drag them into the order you want.")
+                            .font(Typography.app(13))
+                            .foregroundStyle(Palette.textDim)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                        Spacer(minLength: 0)
                     }
                 }
                 // #360: the sections live in the iPhone tab bar's shape at the bottom of the
@@ -2670,6 +2681,8 @@ struct TerminalHomeView: View {
                     GramTab(isActive: true)
                 case .feed:
                     FeedView()
+                case .board:
+                    BoardView()
                 case .settings:
                     SettingsView(
                         client: client,
@@ -3032,7 +3045,7 @@ struct TerminalHomeView: View {
         switch tab {
         case .feed: return FeedStore.shared.pendingCount
         case .settings: return settingsBadge
-        case .agents, .gram: return 0
+        case .agents, .gram, .board: return 0
         }
     }
 
@@ -3105,6 +3118,10 @@ struct TerminalHomeView: View {
                     .tag(HomeTab.feed)
                     .tabItem { Label(HomeTab.feed.label, systemImage: HomeTab.feed.icon) }
                     .modifier(FeedPendingBadge())
+
+                BoardView()
+                    .tag(HomeTab.board)
+                    .tabItem { Label(HomeTab.board.label, systemImage: HomeTab.board.icon) }
 
                 SettingsView(
                     client: client,

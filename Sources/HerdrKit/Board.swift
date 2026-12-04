@@ -144,18 +144,26 @@ public enum BoardFiles {
     /// The line `boardReadCommand` prints between the two files. No JSON has such a line.
     static let separator = "__HERDRUP_BOARD_ORDER__"
 
-    /// What `boardReadCommand` printed: the board, and the owner's order (empty when there
-    /// is none yet). Throws for a board that is not one, which a file read while its script
-    /// was writing it is.
+    /// What `boardReadCommand` printed: the board, and the owner's order. Throws for a board
+    /// that is not one, which a file read while its script was writing it is.
     public static func parse(_ output: Data) throws -> (board: Board, order: BoardOrder) {
-        let parts = String(decoding: output, as: UTF8.self).components(separatedBy: "\n" + separator + "\n")
-        guard let board = try? JSONDecoder().decode(Board.self, from: Data(parts[0].utf8)) else {
+        guard let board = try? JSONDecoder().decode(Board.self, from: Data(parts(output)[0].utf8)) else {
             throw Failure.notABoard
         }
+        return (board, order(in: output))
+    }
+
+    /// The owner's order in what `boardReadCommand` printed, whatever state the board beside
+    /// it is in. Empty when there is none yet.
+    public static func order(in output: Data) -> BoardOrder {
+        let parts = parts(output)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let order = parts.count > 1 ? try? decoder.decode(BoardOrder.self, from: Data(parts[1].utf8)) : nil
-        return (board, order ?? BoardOrder())
+        return (parts.count > 1 ? try? decoder.decode(BoardOrder.self, from: Data(parts[1].utf8)) : nil) ?? BoardOrder()
+    }
+
+    private static func parts(_ output: Data) -> [String] {
+        String(decoding: output, as: UTF8.self).components(separatedBy: "\n" + separator + "\n")
     }
 
     /// `fleet.order.json`: times as ISO 8601, keys sorted so the same wishes are the same bytes.
