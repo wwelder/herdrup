@@ -52,12 +52,6 @@ final class FeedStore: ObservableObject {
             LiveActivityController.shared.setPendingCards(
                 pendingCount, newest: entries.first { $0.isPending() }?.id)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
-            // The app icon's badge (the Dock's on the Mac) is the same count. Only once a
-            // machine has answered in this launch: until then the cards are last launch's,
-            // and the number herdr pushed while the app was closed is the newer one.
-            if machines.values.contains(where: { $0.readAt > .distantPast }) {
-                UNUserNotificationCenter.current().setBadgeCount(pendingCount)
-            }
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -167,6 +161,16 @@ final class FeedStore: ObservableObject {
     /// The Feed tab's badge: every card waiting for the owner, whatever the filter.
     var pendingCount: Int { entries.filter { $0.isPending() }.count }
 
+    /// The app icon's badge (the Dock's on the Mac) is the same count. Set when the feed has
+    /// just said something new (a machine answered, an answer was sent, no machine is left),
+    /// not at every merge: the cards kept from last launch or from before a refresh that
+    /// failed are older than the number a push may have set since.
+    // ponytail: a reading that started before a push and lands after it puts the older count
+    // back until the next reading (a minute) or push.
+    private func badge() {
+        UNUserNotificationCenter.current().setBadgeCount(pendingCount)
+    }
+
     /// The same count for each machine that served its feed, by `SessionChoice.machineKey`:
     /// the widget's own refresh asks one machine, and replaces only that machine's part.
     private var pendingByMachine: [String: (count: Int, readAt: Date)] {
@@ -264,6 +268,7 @@ final class FeedStore: ObservableObject {
             }
         }
         merge()
+        if hosts.isEmpty { badge() }
         saveCache()
     }
 
@@ -277,6 +282,7 @@ final class FeedStore: ObservableObject {
             guard let files = try await FleetClients.shared.feedList(for: host) else {
                 machines[machine] = Served(problem: .unsupported)
                 merge()
+                badge()
                 return
             }
             guard generation == started else { return }
@@ -311,8 +317,11 @@ final class FeedStore: ObservableObject {
                 kept.unreadable = ["\(host.label): couldn't be reached (\(why))"]
             }
             machines[machine] = kept
+            merge()
+            return
         }
         merge()
+        badge()
     }
 
     /// Read marks made when the feed came from one machine name a card `source/id`. They
@@ -459,6 +468,7 @@ final class FeedStore: ObservableObject {
                 machines[machine]?.readAt = Date()
                 saveCache()
             }
+            badge()
             outputs[entry.id] = output
             setRead([entry], true)
             answered = Answered(id: entry.id, next: next)
