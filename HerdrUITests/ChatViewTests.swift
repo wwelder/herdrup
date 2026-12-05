@@ -352,6 +352,50 @@ final class ChatViewTests: XCTestCase {
         attach(app, "pip-setting-off")
     }
 
+    /// Off stays off once Picture in Picture has been up (the owner's report, 2026-12-05):
+    /// leaving the pane closed its window but left a controller that iOS started again the
+    /// next time the app was left, with the switch off and no pane in front. And on again
+    /// works with no relaunch. PiP does not run on an iPhone simulator: iPad simulators only.
+    func testPictureInPictureOffStaysOffOnceItHasBeenUp() throws {
+        let app = launch("chatview", ["HERDR_MOCK_CHAT_OPENS_IN": "terminal"])
+        let window = XCUIApplication(bundleIdentifier: "com.apple.springboard").windows["Picture in Picture"]
+        func leaveStartsIt() -> Bool {
+            XCUIDevice.shared.press(.home)
+            return window.waitForExistence(timeout: 5)
+        }
+        /// Back in the app, sets the switch and returns to Agents.
+        func setSwitch(_ on: Bool) {
+            app.activate()
+            let settings = app.buttons["Settings"].firstMatch
+            XCTAssertTrue(settings.waitForExistence(timeout: 10))
+            settings.tap()
+            let page = app.buttons["Text & typing"].firstMatch
+            if UIDevice.current.userInterfaceIdiom == .pad, page.waitForExistence(timeout: 6) { page.tap() }
+            let pip = app.switches["settings-pip"]
+            for _ in 0..<6 where !pip.isHittable { app.swipeUp() }
+            XCTAssertTrue(pip.waitForExistence(timeout: 6), "Settings should offer the PiP switch")
+            let want = on ? "1" : "0"
+            if pip.value as? String != want { pip.switches.firstMatch.tap() }
+            XCTAssertTrue(poll(3, every: 0.2) { pip.value as? String == want })
+            app.buttons["Agents"].firstMatch.tap()
+        }
+
+        openAgent("herdr-app", in: app)
+        XCTAssertTrue(app.terminalSurface.waitForExistence(timeout: 10))
+        sleep(2) // iOS starts PiP only once its controller has settled
+        guard leaveStartsIt() else { throw XCTSkip("Picture in Picture does not run on this simulator") }
+
+        setSwitch(false)
+        if !app.terminalSurface.exists { openAgent("herdr-app", in: app) }
+        XCTAssertFalse(leaveStartsIt(), "off: leaving the app should not start Picture in Picture")
+        attach(XCUIScreen.main.screenshot(), "pip-off-after-leaving")
+
+        setSwitch(true)
+        if !app.terminalSurface.exists { openAgent("herdr-app", in: app) }
+        sleep(2)
+        XCTAssertTrue(leaveStartsIt(), "on again: leaving with the agent open should start it, with no relaunch")
+    }
+
     /// Scrolling to the top loads older turns.
     func testScrollingUpLoadsOlderTurns() {
         let app = launch("chatview")

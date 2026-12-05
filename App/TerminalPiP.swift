@@ -8,6 +8,11 @@ import UIKit
 /// into frames for a sample-buffer layer that sits under it, twice a second while PiP is
 /// up. iOS starts PiP on its own when the app leaves with that layer in a window, and the
 /// app keeps running meanwhile, so the pane's stream keeps feeding the copy.
+///
+/// iOS starts it from any controller that allows it: once PiP had been up, it started again
+/// from the list or Settings, with the layer in no window (seen on iOS 27.2). So the
+/// controller allows it only while a pane is in front, and with Settings › Picture in
+/// Picture off there is no controller.
 @MainActor
 final class TerminalPiP: NSObject, ObservableObject {
     static let shared = TerminalPiP()
@@ -17,7 +22,8 @@ final class TerminalPiP: NSObject, ObservableObject {
 
     private let displayLayer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
-    /// The terminal's container, which holds `displayLayer`, and the terminal drawn from it.
+    /// The pane in front: the terminal's container, which holds `displayLayer`, and the
+    /// terminal drawn from it. Kept while the switch is off, so turning it on needs no reopening.
     private weak var host: UIView?
     private weak var content: UIView?
     private var timer: Timer?
@@ -28,12 +34,18 @@ final class TerminalPiP: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(willResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
+        // The switch takes effect when it is flipped, not at the next pane or launch.
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
+        ) { _ in MainActor.assumeIsolated { TerminalPiP.shared.switchChanged() } }
     }
 
     /// Settings › Picture in Picture. On unless the owner turned it off (the behaviour
     /// before the switch existed).
     nonisolated static let enabledKey = "pip.enabled"
     static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+    /// The switch as last applied: the defaults change far more often than it does.
+    private var wasEnabled = TerminalPiP.enabled
 
     private static var supported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported() && !ProcessInfo.processInfo.isOnMac
@@ -41,30 +53,49 @@ final class TerminalPiP: NSObject, ObservableObject {
 
     /// The pane in front: its terminal is what PiP shows if the app is backgrounded now.
     func attach(host: UIView, content: UIView) {
-        guard Self.supported, Self.enabled, self.host !== host else { return }
+        guard Self.supported, self.host !== host else { return }
         self.host = host
         self.content = content
-        host.layer.insertSublayer(displayLayer, at: 0)
-        if controller == nil {
-            let source = AVPictureInPictureController.ContentSource(
-                sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
-            let controller = AVPictureInPictureController(contentSource: source)
-            controller.canStartPictureInPictureAutomaticallyFromInline = true
-            controller.requiresLinearPlayback = true
-            controller.delegate = self
-            self.controller = controller
-        }
-        activateAudioSession()
-        renderFrame()
+        update()
     }
 
     /// The pane left the front or went away: nothing to show any more.
     func detach(host: UIView) {
         guard self.host === host else { return }
-        if isActive { controller?.stopPictureInPicture() }
         self.host = nil
         content = nil
-        displayLayer.removeFromSuperlayer()
+        update()
+    }
+
+    private func switchChanged() {
+        guard Self.enabled != wasEnabled else { return }
+        wasEnabled = Self.enabled
+        update()
+    }
+
+    /// PiP may start exactly while the switch is on and a pane is in front. Otherwise the
+    /// controller is told so, a window that is up closes, and with the switch off the
+    /// controller goes too.
+    private func update() {
+        guard Self.enabled, let host else {
+            controller?.canStartPictureInPictureAutomaticallyFromInline = false
+            // Not dropped while its window closes; the next update does that.
+            if isActive { controller?.stopPictureInPicture() } else if !Self.enabled { controller = nil }
+            displayLayer.removeFromSuperlayer()
+            return
+        }
+        host.layer.insertSublayer(displayLayer, at: 0)
+        if controller == nil {
+            let source = AVPictureInPictureController.ContentSource(
+                sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+            let controller = AVPictureInPictureController(contentSource: source)
+            controller.requiresLinearPlayback = true
+            controller.delegate = self
+            self.controller = controller
+        }
+        controller?.canStartPictureInPictureAutomaticallyFromInline = true
+        activateAudioSession()
+        renderFrame()
     }
 
     /// PiP needs a playback session to start; mixing leaves the owner's music alone.
@@ -76,11 +107,7 @@ final class TerminalPiP: NSObject, ObservableObject {
     }
 
     @objc private func willResignActive() {
-        guard host != nil else { return }
-        // Read on the way out, so turning the switch off stops the next automatic start
-        // even for a pane attached before it was turned off.
-        controller?.canStartPictureInPictureAutomaticallyFromInline = Self.enabled
-        guard Self.enabled else { return }
+        guard Self.enabled, host != nil else { return }
         activateAudioSession()
         // The frame PiP opens on: the screen as the owner left it.
         renderFrame()
