@@ -95,14 +95,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     // Show the banner + play the sound even while the app is foregrounded, and ALSO add it to
     // Notification Center (.list) so a user who dismisses or misses the banner still has a record of
-    // the agent transition to tap later.
+    // the agent transition to tap later. `.badge`: the count a push carries is at least as new as
+    // the Feed's last reading, so it sets the icon's badge here as it does with the app closed.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         // A shared agent's new Gram refreshes that share's Gram tab if it is open.
         if let route = GuestPushRoute(userInfo: notification.request.content.userInfo), route.kind == .gram {
             await MainActor.run { PushCenter.shared.guestGramArrived(hostID: route.hostID) }
         }
-        return [.banner, .list, .sound]
+        return [.banner, .list, .sound, .badge]
     }
 
     // A tap on the notification → deep-link. `PushTapTarget` decides: anything carrying

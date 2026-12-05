@@ -1,9 +1,9 @@
 import UserNotifications
 
-/// Gives an omp question push (#483) its answer buttons, and lets a critical gram fall back to
-/// time-sensitive while critical alerts are not allowed. iOS runs this for every push with
-/// `mutable-content`; only those two are changed, and every other push is delivered exactly
-/// as it arrived.
+/// Gives an omp question push (#483) its answer buttons, lets a critical gram fall back to
+/// time-sensitive while critical alerts are not allowed, and badges the app icon with the
+/// count a new-card push carries. iOS runs this for every push with `mutable-content`; only
+/// those three are changed, and every other push is delivered exactly as it arrived.
 ///
 /// Buttons need a registered category, and each question's buttons are its own options, so
 /// each question registers a category of its own before its notification is shown. The
@@ -22,11 +22,15 @@ final class NotificationService: UNNotificationServiceExtension {
         original = request.content
         let ask = AskPush(userInfo: request.content.userInfo)
         let critical = (request.content.userInfo["aps"] as? [String: Any])?["interruption-level"] as? String == "critical"
-        guard ask != nil || critical,
+        // A new card's push says how many cards wait for the owner (`pending_cards`). A herdr
+        // that sends `aps.badge` itself has set the badge already; an older one has not.
+        let cards = request.content.badge == nil ? request.content.userInfo["pending_cards"] as? Int : nil
+        guard ask != nil || critical || cards != nil,
               let content = request.content.mutableCopy() as? UNMutableNotificationContent else {
             contentHandler(request.content)
             return
         }
+        if let cards { content.badge = NSNumber(value: cards) }
         Task {
             if let ask {
                 let category = AskCategory(ask)

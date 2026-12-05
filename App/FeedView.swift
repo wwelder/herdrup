@@ -1,5 +1,6 @@
 import HerdrKit
 import SwiftUI
+import UserNotifications
 
 /// Which saved machine holds the feed. Agents on every machine push their cards to that one
 /// machine, and the Feed tab reads it whichever machine is open in Agents.
@@ -51,6 +52,12 @@ final class FeedStore: ObservableObject {
             LiveActivityController.shared.setPendingCards(
                 pendingCount, newest: entries.first { $0.isPending() }?.id)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
+            // The app icon's badge (the Dock's on the Mac) is the same count. Only once a
+            // machine has answered in this launch: until then the cards are last launch's,
+            // and the number herdr pushed while the app was closed is the newer one.
+            if machines.values.contains(where: { $0.readAt > .distantPast }) {
+                UNUserNotificationCenter.current().setBadgeCount(pendingCount)
+            }
         }
     }
     @Published private(set) var sources: [Source] = []
