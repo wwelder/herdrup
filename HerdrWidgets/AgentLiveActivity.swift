@@ -406,6 +406,8 @@ enum WidgetPalette {
     static let textFaint = Color(hex6: 0x666D91)
     static let waiting = Color(hex6: 0xE9A63C)
     static let died = Color(hex6: 0xE2584E)
+    /// A usage window at or near its cap: purple, not the error red (design/tokens.json status.limit).
+    static let limit = Color(hex6: 0xB48CF2)
     static let working = Color(hex6: 0x5B9BE8)
 
     static func color(_ status: AgentActivityAttributes.Status) -> Color {

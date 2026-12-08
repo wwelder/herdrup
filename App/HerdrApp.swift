@@ -8507,10 +8507,10 @@ struct SettingsView: View {
     @ViewBuilder private var manageAccountsTrailing: some View {
         if !exhaustedAccounts.isEmpty {
             Text("\(exhaustedAccounts.count) exhausted")
-                .font(Typography.app(11, .semibold)).foregroundStyle(Palette.died)
+                .font(Typography.app(11, .semibold)).foregroundStyle(Palette.limit)
                 .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(Palette.died.opacity(0.12)))
-                .overlay(Capsule().stroke(Palette.died.opacity(0.5), lineWidth: 1))
+                .background(Capsule().fill(Palette.limit.opacity(0.12)))
+                .overlay(Capsule().stroke(Palette.limit.opacity(0.5), lineWidth: 1))
         }
     }
 
@@ -9058,12 +9058,12 @@ struct SettingsView: View {
                     .accessibilityLabel(Text("active"))
             } else {
                 Text("exhausted")
-                    .font(Typography.app(11, .semibold)).foregroundStyle(Palette.died)
+                    .font(Typography.app(11, .semibold)).foregroundStyle(Palette.limit)
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(Palette.died.opacity(0.12)))
-                    .overlay(Capsule().stroke(Palette.died.opacity(0.5), lineWidth: 1))
+                    .background(Capsule().fill(Palette.limit.opacity(0.12)))
+                    .overlay(Capsule().stroke(Palette.limit.opacity(0.5), lineWidth: 1))
                     .accessibilityLabel(Text("exhausted"))
             }
         }
@@ -9148,13 +9148,13 @@ struct SettingsView: View {
         usageResetLabel(resetsAt: raw)
     }
 
-    /// Usage colour by headroom: comfortable green, amber as it tightens, red at the
-    /// cap. The same meaning-carrying palette as the agent status badges.
+    /// Usage colour by headroom: comfortable green, amber as it tightens, purple at the
+    /// cap. Not red: red is an error (a died agent), and a full window is not one (owner, 2026-12-08).
     private func usageColor(_ percent: Double) -> Color {
         switch percent {
         case ..<75:  return Palette.done
         case ..<95:  return Palette.waiting
-        default:     return Palette.died
+        default:     return Palette.limit
         }
     }
 

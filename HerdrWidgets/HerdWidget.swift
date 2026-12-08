@@ -197,7 +197,7 @@ private struct Cell: View {
     }
 
     private var tint: Color {
-        usage.usedPercent >= 85 ? WidgetPalette.died
+        usage.usedPercent >= 85 ? WidgetPalette.limit
             : usage.usedPercent >= 65 ? WidgetPalette.waiting : WidgetPalette.working
     }
 }
