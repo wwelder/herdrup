@@ -60,6 +60,7 @@ enum Palette {
     static let died = Color(hex: Status.died)                   // red — exited / crashed
     static let working = Color(hex: Status.working)             // blue — running
     static let done = Color(hex: Status.done)                   // green — finished
+    static let limit = Color(hex: Status.limit)                 // purple — a usage window at or near its cap (not an error)
 }
 
 /// Type roles. The contrast encodes WHO is speaking (brief §6). Both families are

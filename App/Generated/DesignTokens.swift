@@ -30,6 +30,7 @@ enum DesignTokens {
         static let died: UInt32 = 0xE2584E
         static let working: UInt32 = 0x5B9BE8
         static let done: UInt32 = 0x5FB37F
+        static let limit: UInt32 = 0xB48CF2
     }
     enum Group {
         static let needsYou: UInt32 = 0xE9A63C  // {status.waiting}
