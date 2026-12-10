@@ -180,6 +180,52 @@ public struct FeedAsker: Codable, Sendable, Hashable {
 }
 
 /// One card, as the timeline and the reader show it.
+/// One asking of a question on one machine, as its herdr names it. A source with receipts
+/// asks again under the same card id (another generation), and an answer gets a card id of
+/// its own (`<id>/<answer>`), so a card's id names neither. Whatever the owner does to a
+/// question goes by this: the page that shows it, a reply being written, an answer on its
+/// way, a star.
+///
+/// Its parts are kept apart and compared byte for byte. herdr takes any bytes in a source,
+/// an id and a generation, so no separator is safe to join them with, and it tells apart
+/// two that Swift's `String` calls equal (a composed and a decomposed é).
+public struct FeedAsking: Hashable, Sendable {
+    public let machine: [UInt8]?
+    public let source: [UInt8]
+    /// The question's id: the card's own, or for a kept answer the id it answered.
+    public let question: [UInt8]
+    /// Nil for a card without a `FeedQuestion`.
+    public let generation: [UInt8]?
+
+    public init(machine: String?, source: String, question: String, generation: String?) {
+        self.machine = machine.map { Array($0.utf8) }
+        self.source = Array(source.utf8)
+        self.question = Array(question.utf8)
+        self.generation = generation.map { Array($0.utf8) }
+    }
+}
+
+/// What a link that names a card without its machine (a notification, a Live Activity)
+/// may open (`FeedCards.match`).
+public enum FeedLinkMatch: Equatable, Sendable {
+    /// The one listed card the link means. Its page is that asking's, to answer like any.
+    case exact(FeedEntry)
+    /// Not known for certain: the card the owner may read meanwhile, if one stands out,
+    /// and why. Its page takes no answer.
+    case inexact(FeedEntry?, Doubt)
+
+    public enum Doubt: Equatable, Sendable {
+        /// Not every machine has listed its feed since the link was tapped.
+        case unread
+        /// Every machine has, and none lists the asking the link names.
+        case gone
+        /// More than one listed card fits.
+        case several
+        /// The link names no asking, and the card of that name is one of several askings.
+        case unnamed
+    }
+}
+
 public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// `source/id`, the file's own name, so read and starred marks survive a rewrite. A card
     /// read from one of several machines is `machine|source/id`: two machines can serve the
@@ -239,16 +285,12 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// Answered, and the asker has yet to report that it is done.
     public var isWaitingForAsker: Bool { state?.isWaitingForAsker ?? false }
 
-    /// One asking of a question, on one machine. A source with receipts asks again under the
-    /// same card id (another generation), and an answer gets a card id of its own
-    /// (`<id>/<answer>`), so the card's id names neither. This is the same for a question and
-    /// for the answer kept for it, and differs between two askings under one id. Whatever
-    /// the owner does to a question is kept by it: a reply being written, an answer on its
-    /// way and what it leaves behind, a star, the page that shows it. The card's own id for a
-    /// card without receipts.
-    public var askingID: String {
-        guard let question else { return id }
-        return [machine ?? "", source, question.id, question.generation].joined(separator: "|")
+    /// The asking this card is of (`FeedAsking`): the same for a question and for the answer
+    /// kept for it, another for the same id asked again. A card without a `question` is
+    /// its own.
+    public var asking: FeedAsking {
+        FeedAsking(machine: machine, source: source, question: question?.id ?? cardID,
+                   generation: question?.generation)
     }
 
     /// `source/id` of the question a kept answer answered: what the question's push and its
@@ -295,33 +337,60 @@ public enum FeedCards {
             receipt: file.receipt, wake: file.wake, problem: file.error)
     }
 
-    /// The cards a push, a Live Activity or an open page means by `name`: `source/id`, which
-    /// carries no machine, or a card's own id. More than one card back means more than one
-    /// machine has one by that name: nothing is opened by guess.
-    ///
-    /// `announced` is the asking a push spoke of (`feed_generation`). That asking is what
-    /// opens, as the question while it waits and as the answer kept for it afterwards, also
-    /// when the same id has been asked again since: a tap on an old notification never lands
-    /// on a later question. Without one (an older herdr, a Live Activity), or when that
-    /// asking is no longer listed, each machine gives the card of that name; where the
-    /// question has been answered and its herdr keeps the answer as a card of its own, the
-    /// latest answer to it.
-    public static func named(_ name: String, in entries: [FeedEntry], announced: String? = nil) -> [FeedEntry] {
+    /// The cards named `name`, compared byte for byte: `source/id`, which carries no
+    /// machine, or a card's own id. `live` are the cards of that name themselves, `kept`
+    /// the answers kept for a question of that name.
+    private static func named(_ name: String, in entries: [FeedEntry]) -> (live: [FeedEntry], kept: [FeedEntry]) {
+        let bytes = Array(name.utf8)
         func means(_ entry: FeedEntry, _ card: String) -> Bool {
-            card == name || entry.machine.map { $0 + "|" + card } == name
+            Array(card.utf8) == bytes || entry.machine.map { Array(($0 + "|" + card).utf8) } == bytes
         }
-        let live = entries.filter { means($0, $0.legacyID) }
-        let kept = answered(entries.filter { entry in entry.answeredQuestion.map { means(entry, $0) } ?? false })
-        if let announced {
-            let asked = (live + kept).filter { $0.question?.generation == announced }
-            if !asked.isEmpty { return asked }
+        return (entries.filter { means($0, $0.legacyID) },
+                entries.filter { entry in entry.answeredQuestion.map { means(entry, $0) } ?? false })
+    }
+
+    /// What a tapped link opens. `card` is the name it carries, `generation` the asking a
+    /// herdr with receipts announced with it (`feed_generation`), `complete` whether every
+    /// machine has listed its feed since the tap.
+    ///
+    /// A link with a generation means one asking, and the phone cannot know whose: the
+    /// link names no machine. It is `exact` only when every machine has been read since
+    /// the tap and exactly one listed card is that asking, as the question while it waits
+    /// or as the answer kept for it. A machine that did not answer, a second card of that
+    /// asking, or none (the id was asked again, or withdrawn) leave it `inexact`: a later
+    /// question under the same id is never taken for the one announced.
+    ///
+    /// A link without a generation is from before receipts (an older herdr, a card without
+    /// a generation, the app's own Live Activity). It opens the one card of that name:
+    /// an older herdr's card as it always did; a card of a herdr with states only when the
+    /// link names its machine too or every machine has been read, since another machine
+    /// may have meant its own card of that name; and never an asking with a generation,
+    /// which such a link cannot tell from the next.
+    public static func match(_ card: String, generation: String?, in entries: [FeedEntry], complete: Bool) -> FeedLinkMatch {
+        let (live, kept) = named(card, in: entries)
+        guard let generation else {
+            guard live.count <= 1 else { return .inexact(nil, .several) }
+            if let entry = live.first {
+                guard entry.question == nil else { return .inexact(entry, .unnamed) }
+                let byMachine = Array(entry.legacyID.utf8) != Array(card.utf8)
+                return entry.state == nil || byMachine || complete ? .exact(entry) : .inexact(entry, .unread)
+            }
+            let answers = answered(kept)
+            return answers.isEmpty ? .inexact(nil, .gone) : .inexact(answers.count == 1 ? answers[0] : nil, .unnamed)
         }
-        var machines = Set(live.map(\.machine))
-        return live + kept.filter { machines.insert($0.machine).inserted }
+        let announced = Array(generation.utf8)
+        let asked = (live + kept).filter { $0.question.map { Array($0.generation.utf8) == announced } ?? false }
+        switch asked.count {
+        case 1: return complete ? .exact(asked[0]) : .inexact(asked[0], .unread)
+        // Not listed: until every machine has been read there is no card to show for it;
+        // after, the one card of that name is what its id asks now, to read.
+        case 0: return complete ? .inexact(live.count == 1 ? live[0] : nil, .gone) : .inexact(nil, .unread)
+        default: return .inexact(nil, .several)
+        }
     }
 
     /// The owner's stars, as the machines serve those cards now. A star is on an asking
-    /// (`askingID`), not on a card id: a starred question that has been answered is served
+    /// (`FeedAsking`), not on a card id: a starred question that has been answered is served
     /// as the answer kept for it, under another id, and the star goes with it; the same id
     /// asked again is another question and does not take the star. A star keeps the whole
     /// card, so it outlives the feed dropping it; from a herdr with receipts that copy
@@ -329,9 +398,9 @@ public enum FeedCards {
     /// A star whose asking is not served (one made before askings were told apart, too)
     /// keeps the copy it has.
     public static func stars(_ stars: [FeedEntry], servedAs entries: [FeedEntry]) -> [FeedEntry] {
-        let served = Dictionary(entries.map { ($0.askingID, $0) }, uniquingKeysWith: { a, _ in a })
+        let served = Dictionary(entries.map { ($0.asking, $0) }, uniquingKeysWith: { a, _ in a })
         return stars.map { star in
-            guard let now = served[star.askingID], now.state != nil else { return star }
+            guard let now = served[star.asking], now.state != nil else { return star }
             return now
         }
     }

@@ -427,18 +427,19 @@ public actor HerdrClient {
         let output: String?
     }
 
-    /// Answers a card that has no `FeedQuestion` (a herdr or a source without receipts).
-    public func feedAct(source: String, id: String, action: String?, text: String?) async throws -> String? {
-        try await feedAct(source: source, id: id, generation: nil, action: action, text: text)
-    }
-
-    /// Answers a feed card (`feed.act`): one of its actions and/or text. `generation` is the
-    /// `FeedQuestion.generation` of the card as the owner saw it: herdr refuses the answer
-    /// (`feed_card_changed`) when the card has been asked again since. Returns what the
+    /// Answers a feed card (`feed.act`): one of its actions and/or text. Returns what the
     /// source's `on-reply` script printed. THROWS `APIError` when herdr refuses the answer
     /// (`feed_already_answered`, `feed_expired`, …) or the script failed.
-    public func feedAct(source: String, id: String, generation: String?, action: String?,
-                        text: String?) async throws -> String? {
+    public func feedAct(source: String, id: String, action: String?, text: String?) async throws -> String? {
+        try await feedAnswer(source: source, id: id, generation: nil, action: action, text: text)
+    }
+
+    /// `feedAct` for a card with a `FeedQuestion`, on a herdr with receipts. `generation` is
+    /// that question's, of the card as the owner saw it: herdr refuses the answer
+    /// (`feed_card_changed`) when the card has been asked again since. Nil sends what
+    /// `feedAct` sends. A name of its own, so `feedAct` stays the one function it was.
+    public func feedAnswer(source: String, id: String, generation: String?, action: String?,
+                           text: String?) async throws -> String? {
         try await call("feed.act",
                        FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
                        as: FeedActResult.self).output
