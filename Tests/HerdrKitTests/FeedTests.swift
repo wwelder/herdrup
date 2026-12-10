@@ -270,11 +270,81 @@ final class FeedTests: XCTestCase {
         let recorder = Recorder()
         let client = HerdrClient(transport: recorder)
         _ = try await client.feedAct(source: "seeding", id: "d-42", generation: "g-7", action: "approve", text: nil)
-        _ = try await client.feedAct(source: "kg", id: "mod", generation: nil, action: nil, text: "later")
+        _ = try await client.feedAct(source: "kg", id: "mod", action: nil, text: "later")
         XCTAssertEqual(recorder.params[0] as NSDictionary,
                        ["source": "seeding", "id": "d-42", "generation": "g-7", "action": "approve"])
         XCTAssertEqual(recorder.params[1] as NSDictionary, ["source": "kg", "id": "mod", "text": "later"],
                        "what a herdr from before generations has always been sent")
+    }
+
+    /// A card on machine `machine`: a question (`answered` nil), or the answer kept for the
+    /// asking `generation` of the question `question`.
+    private func asked(_ machine: String, _ id: String, question: String? = nil, generation: String = "g1",
+                       answered: String? = nil) throws -> FeedEntry {
+        try FeedCards.entry(
+            FeedCardFile(source: "s", id: id, card: #"{"title":"t","actions":[{"id":"a","label":"A"}]}"#,
+                         reply: answered.map { #"{"action":"a","at":"\#($0)"}"# }, read: answered != nil,
+                         state: answered == nil ? .unanswered : .answeredWaiting,
+                         question: FeedQuestion(id: question ?? id, generation: generation)),
+            machine: machine)
+    }
+
+    func testANameMeansTheCardThatWaitsOrTheAnswerKeptForIt() throws {
+        let first = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
+        let second = try asked("A", "q/2222-bb", question: "q", generation: "g2", answered: "2026-12-10T14:00:00Z")
+        // Answered and not asked again: the latest answer, by the name the question's push
+        // carries and by the id its open page holds.
+        XCTAssertEqual(FeedCards.named("s/q", in: [first, second]).map(\.cardID), ["q/2222-bb"])
+        XCTAssertEqual(FeedCards.named("A|s/q", in: [first, second]).map(\.cardID), ["q/2222-bb"])
+        // Asked again: the question that waits, not the answers to its earlier askings.
+        let live = try asked("A", "q", generation: "g3")
+        XCTAssertEqual(FeedCards.named("s/q", in: [first, second, live]).map(\.cardID), ["q"])
+        // An overdue push names the kept answer itself.
+        XCTAssertEqual(FeedCards.named("s/q/1111-aa", in: [first, second, live]).map(\.cardID), ["q/1111-aa"])
+        // Another machine has a card by that name: both come back, so none opens by guess.
+        let other = try asked("B", "q")
+        XCTAssertEqual(FeedCards.named("s/q", in: [first, other]).map(\.machine), ["B", "A"])
+        XCTAssertEqual(FeedCards.named("A|s/q", in: [first, other]).map(\.cardID), ["q/1111-aa"])
+        XCTAssertEqual(FeedCards.named("s/nothing", in: [first, other]), [])
+    }
+
+    func testAStarGoesWithItsQuestionToTheAnswerKeptForThatAsking() throws {
+        let question = try asked("A", "q", generation: "g2")
+        let earlier = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
+        let answer = try asked("A", "q/2222-bb", question: "q", generation: "g2", answered: "2026-12-10T14:00:00Z")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [earlier, answer]).map(\.cardID), ["q/2222-bb"])
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [earlier]).map(\.cardID), ["q"],
+                       "an answer to another asking of it is not this question's")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try asked("B", "q/2222-bb", question: "q", generation: "g2",
+                                                                          answered: "2026-12-10T14:00:00Z")]).map(\.cardID), ["q"])
+        // While served, the kept copy follows the card, so it ends on the last the machine said.
+        var done = answer
+        done.state = .done
+        XCTAssertEqual(FeedCards.stars([answer], servedAs: [done]), [done])
+        XCTAssertEqual(FeedCards.stars([done], servedAs: []), [done])
+        // A herdr without receipts: the star keeps the copy it was made with, as before.
+        let old = try FeedCards.entry(FeedCardFile(source: "s", id: "o", card: #"{"title":"then"}"#), machine: "A")
+        let now = try FeedCards.entry(FeedCardFile(source: "s", id: "o", card: #"{"title":"now"}"#), machine: "A")
+        XCTAssertEqual(FeedCards.stars([old], servedAs: [now]).map(\.title), ["then"])
+    }
+
+    func testAQuestionItsMachineCannotTakeAnAnswerForSaysWhyAndDoesNotWait() throws {
+        // herdr serves the card's own JSON with the reason, e.g. a question in a source with
+        // receipts that names no generation.
+        let why = "This card can't be answered: its source is in receipt mode and the card has no receipt_generation."
+        let card = try FeedCards.entry(
+            FeedCardFile(source: "s", id: "q", card: #"{"title":"t","actions":[{"id":"a","label":"A"}]}"#,
+                         error: why, read: false, state: .informational))
+        XCTAssertEqual(card.problem, why)
+        XCTAssertFalse(card.isPending())
+        XCTAssertNil(try asked("A", "q").problem)
+    }
+
+    func testWhatTheSourcesProgramPrintedIsTheAnswersOutputOnceItTookIt() {
+        XCTAssertEqual(FeedWake(status: "woken", detail: "queued as job 41").output, "queued as job 41")
+        XCTAssertNil(FeedWake(status: "woken", detail: "queued as job 41").note)
+        XCTAssertNil(FeedWake(status: "pending", detail: "on-reply exited 1").output)
+        XCTAssertEqual(FeedWake(status: "failed", detail: "on-reply exited 1").note, "on-reply exited 1")
     }
 
     func testReadMarksGoUpAThousandARequest() async throws {

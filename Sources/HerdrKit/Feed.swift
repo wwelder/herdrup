@@ -86,6 +86,9 @@ public struct FeedWake: Codable, Sendable, Hashable {
 
     /// What to say under the answer: only while the answer has not been taken.
     public var note: String? { status == "woken" ? nil : detail }
+
+    /// What the program printed as it took the answer.
+    public var output: String? { status == "woken" ? detail : nil }
 }
 
 /// One card file from `feed.list`: its JSON and the owner's answer, unparsed, or why the
@@ -206,6 +209,9 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public var question: FeedQuestion? = nil
     public var receipt: FeedReceipt? = nil
     public var wake: FeedWake? = nil
+    /// What the machine says is wrong with a card it still serves whole (`FeedCardFile.error`):
+    /// why a question can't be answered. Such a card never waits for the owner.
+    public var problem: String? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -219,7 +225,7 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// by its script, nor expired. An answer just sent from here, or an expiry passed since
     /// the listing, ends the wait before the machine says so.
     public func isPending(at now: Date = Date()) -> Bool {
-        guard reply == nil, !isExpired(at: now) else { return false }
+        guard reply == nil, problem == nil, !isExpired(at: now) else { return false }
         if let state { return state == .unanswered }
         return asks && outcome == nil
     }
@@ -268,7 +274,39 @@ public enum FeedCards {
             actions: card.actions ?? [], input: card.input, confirm: card.confirm,
             expires: card.expires.flatMap(parseDate), outcome: card.outcome, reply: reply, machine: machine,
             asker: card.asker?.value, read: file.read, state: file.state, question: file.question,
-            receipt: file.receipt, wake: file.wake)
+            receipt: file.receipt, wake: file.wake, problem: file.error)
+    }
+
+    /// The cards a push, a Live Activity or an open page means by `name`: `source/id`, which
+    /// carries no machine, or a card's own id. On each machine that is the card of that name.
+    /// Where the question has been answered and its herdr keeps the answer as a card of its
+    /// own, it is the latest answer to it: the question itself is no longer listed. A live
+    /// question comes before the answers to earlier askings of it, as herdr's contract has it
+    /// ("a push can be older than the card": open the card, answer with the generation then
+    /// listed). More than one card back means more than one machine has one by that name.
+    public static func named(_ name: String, in entries: [FeedEntry]) -> [FeedEntry] {
+        func means(_ entry: FeedEntry, _ card: String) -> Bool {
+            card == name || entry.machine.map { $0 + "|" + card } == name
+        }
+        let live = entries.filter { means($0, $0.legacyID) }
+        var machines = Set(live.map(\.machine))
+        let kept = answered(entries.filter { entry in entry.answeredQuestion.map { means(entry, $0) } ?? false })
+        return live + kept.filter { machines.insert($0.machine).inserted }
+    }
+
+    /// The owner's stars, as the machines serve those cards now. A star keeps the whole card,
+    /// so it outlives the feed dropping it; from a herdr with receipts the kept copy follows
+    /// the card while it is served, so it ends on the last the machine said of it. A starred
+    /// question that has been answered is served as the answer kept for that asking, under
+    /// another id, and the star goes with it.
+    public static func stars(_ stars: [FeedEntry], servedAs entries: [FeedEntry]) -> [FeedEntry] {
+        stars.map { star in
+            if let now = entries.first(where: { $0.id == star.id }) { return now.state == nil ? star : now }
+            guard let asked = star.question else { return star }
+            return entries.first {
+                $0.answeredQuestion != nil && $0.machine == star.machine && $0.source == star.source && $0.question == asked
+            } ?? star
+        }
     }
 
     /// The cards the owner answered, the latest answer first: what they can look back on.

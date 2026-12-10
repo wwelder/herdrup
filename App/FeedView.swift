@@ -93,6 +93,10 @@ final class FeedStore: ObservableObject {
         let message: String
     }
     @Published var failure: Failure?
+    /// The asking of a card (its generation, by the card's id) that herdr refused an answer to
+    /// because the card had been asked again: the owner has been told of that change, so the
+    /// card's open page does not say it a second time when the new question arrives.
+    private(set) var refused: [String: String] = [:]
 
     // ponytail: the newest 3000 read marks; older ones fall off and would show unread again.
     private static let readCap = 3000
@@ -246,23 +250,21 @@ final class FeedStore: ObservableObject {
     /// The card named `id`. A question push, and a mark from before cards had a machine, name
     /// it `source/id`: that finds the card of that name on whichever machine serves it.
     func entry(id: String) -> FeedEntry? {
-        if let entry = entries.first(where: { $0.id == id }) ?? starred.first(where: { $0.id == id }) { return entry }
+        if let entry = entries.first(where: { $0.id == id }) { return entry }
         let named = legacyMatches(id)
         if !named.isEmpty { return named.count == 1 ? named[0] : nil }
-        // The question is gone because it was answered, and its herdr keeps the answer as a
-        // card of its own: the latest answer to it, when one machine alone has any.
-        let answers = FeedCards.answered(entries.filter { answer in
-            answer.answeredQuestion.map { $0 == id || (answer.machine ?? "") + "|" + $0 == id } ?? false
-        })
-        return Set(answers.map(\.machine)).count == 1 ? answers[0] : nil
+        // Served nowhere now: the copy its star keeps.
+        return starred.first { $0.id == id }
     }
 
     /// The cards a push or Live Activity names by `source/id`, which carries no machine. Two
     /// machines can serve the same id (each its own approvals, its own daily), and opening the
     /// first would let the owner answer the wrong machine's card, so `entry(id:)` opens one
-    /// only when exactly one machine has it.
+    /// only when exactly one machine has it. A question that has been answered counts as the
+    /// answer its herdr keeps for it (`FeedCards.named`), so an open page and the question's
+    /// own push go on to that answer.
     func legacyMatches(_ id: String) -> [FeedEntry] {
-        entries.filter { $0.legacyID == id }
+        FeedCards.named(id, in: entries)
     }
 
     /// The saved machine's name, for a card's source line. Nil while one machine serves the
@@ -446,6 +448,11 @@ final class FeedStore: ObservableObject {
         }
         if !all.isEmpty { loaded = true }
         adoptLegacyStars()
+        let stars = FeedCards.stars(starred, servedAs: entries)
+        if stars != starred {
+            starred = stars
+            UserDefaults.standard.set(try? JSONEncoder().encode(starred), forKey: "feed.starred")
+        }
         if case .feed(let source) = filter, loaded, !sources.contains(where: { $0.id == source }) { filter = .all }
     }
 
@@ -492,15 +499,24 @@ final class FeedStore: ObservableObject {
                                                   generation: entry.question?.generation,
                                                   action: choice.action?.id, text: choice.text)
             generation += 1
+            // The answer went to the asking that was shown. While it was on its way (herdr
+            // runs the source's on-reply before it returns) a listing may have brought the
+            // same id asked again. That question still waits for the owner: nothing of this
+            // answer is written onto it, and its page stays open.
+            let asked: (FeedEntry) -> Bool = { $0.id == entry.id && $0.question?.generation == entry.question?.generation }
+            guard !entries.contains(where: { $0.id == entry.id && !asked($0) }) else {
+                await load()
+                return
+            }
             let next = FeedCards.next(after: entry.id, in: pending)?.id
             let reply = FeedReply(action: choice.action?.id, text: choice.text, at: Date())
-            if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+            if let index = entries.firstIndex(where: asked) {
                 entries[index].reply = reply
             }
             // Into what the machine served too, which `merge` rebuilds from and the cache
             // keeps: a refresh that fails or loses the race must not reopen the question.
             if let machine = entry.machine,
-               let index = machines[machine]?.entries.firstIndex(where: { $0.id == entry.id }) {
+               let index = machines[machine]?.entries.firstIndex(where: asked) {
                 machines[machine]?.entries[index].reply = reply
                 machines[machine]?.readAt = Date()
                 saveCache()
@@ -510,10 +526,14 @@ final class FeedStore: ObservableObject {
             setRead([entry], true)
             answered = Answered(id: entry.id, next: next)
         } catch let error as APIError {
+            // The machine refused, so what is listed here is behind it, and so is a listing
+            // already on its way: that one is dropped and read again (`load`).
+            generation += 1
             switch (error.code, entry.state) {
             case ("feed_card_changed", _):
                 // Nothing was saved; the listing below brings the question it asks now, to the
                 // timeline and to the card's page alike (the id is the same).
+                refused[entry.id] = entry.question?.generation
                 failure = Failure(title: "The question changed",
                                   message: "This card was asked again after it was shown here, so your answer was not sent. Answer the question it asks now.")
             case ("feed_already_answered", .some):
@@ -1060,9 +1080,15 @@ private struct FeedStatusLine: View {
         let answered = entry.reply?.at.map(feedAgo).map { " · answered " + $0 } ?? ""
         // The answer, what came of it, and when the owner gave it: also under a card whose
         // publisher has since written its outcome.
+        // What the machine says is wrong with the card: why it has no buttons.
+        if let problem = entry.problem {
+            line("exclamationmark.triangle.fill", problem, Palette.died)
+        }
         if let answer = entry.replySummary {
+            // What the source's program printed as it took the answer: from this answer's
+            // own request, or as the machine keeps it with the answer.
             line("arrowshape.turn.up.left.fill",
-                 [[answer, output].compactMap { $0 }.joined(separator: " — "),
+                 [[answer, output ?? entry.wake?.output].compactMap { $0 }.joined(separator: " — "),
                   unconfirmed ? nil : entry.reply?.at.map(feedTime)]
                     .compactMap { $0 }.joined(separator: " · "),
                  Palette.textDim)
@@ -1235,6 +1261,20 @@ struct FeedReaderView: View {
         // stack does not present while a card is pushed.
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
         .onAppear { if let entry { store.setRead([entry], true) } }
+        // The open question was asked again under the same id. What the owner read, and any
+        // reply they are writing, was for the earlier asking, and an answer from here now goes
+        // to the new one: say so first. The reply stays in the field.
+        .onChange(of: entry.map { [$0.id, $0.question?.generation] }) { old, new in
+            guard let old, let new, old[0] == new[0], let was = old[1], let now = new[1], was != now,
+                  let entry, entry.isPending() else { return }
+            // Already said, when herdr refused an answer to the earlier asking.
+            guard store.refused[entry.id] != was else { return }
+            store.failure = .init(
+                title: "The question changed",
+                message: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "This card was asked again while it was open. Read it again before you answer."
+                    : "This card was asked again while you were writing. Read it again: your reply is still in the field.")
+        }
         .onChange(of: store.answered) { _, answered in
             guard let answered, answered.id == entry?.id else { return }
             store.answered = nil
