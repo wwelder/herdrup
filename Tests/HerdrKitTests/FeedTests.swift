@@ -308,6 +308,36 @@ final class FeedTests: XCTestCase {
         XCTAssertEqual(FeedCards.named("s/nothing", in: [first, other]), [])
     }
 
+    func testANotificationOpensTheAskingItSpokeOf() throws {
+        let first = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
+        let second = try asked("A", "q/2222-bb", question: "q", generation: "g2", answered: "2026-12-10T14:00:00Z")
+        let waiting = try asked("A", "q", generation: "g3")
+        let all = [first, second, waiting]
+        // An old notification: the answer kept for what it asked, not the question that has
+        // the id now.
+        XCTAssertEqual(FeedCards.named("s/q", in: all, announced: "g1").map(\.cardID), ["q/1111-aa"])
+        XCTAssertEqual(FeedCards.named("s/q", in: all, announced: "g3").map(\.cardID), ["q"])
+        XCTAssertEqual(FeedCards.named("s/q/1111-aa", in: all, announced: "g1").map(\.cardID), ["q/1111-aa"],
+                       "an overdue notification names the kept answer")
+        // What it asked is no longer listed (asked again before any answer): the card of that name.
+        XCTAssertEqual(FeedCards.named("s/q", in: all, announced: "g0").map(\.cardID), ["q"])
+        // Two machines have that asking of that name: both, so none opens by guess.
+        XCTAssertEqual(FeedCards.named("s/q", in: [first, try asked("B", "q")], announced: "g1").count, 2)
+        XCTAssertEqual(PushTapTarget(userInfo: ["feed": "s/q", "feed_generation": "g1"]), .ownerFeed("s/q"))
+        XCTAssertEqual(PushTapTarget.feedGeneration(["feed": "s/q", "feed_generation": "g1"]), "g1")
+        XCTAssertNil(PushTapTarget.feedGeneration(["feed": "s/q"]), "a herdr without receipts")
+    }
+
+    func testAQuestionAndTheAnswerKeptForItAreOneAsking() throws {
+        let question = try asked("A", "q", generation: "g1")
+        let answer = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
+        XCTAssertEqual(question.askingID, answer.askingID)
+        XCTAssertNotEqual(question.askingID, try asked("A", "q", generation: "g2").askingID, "the same id, asked again")
+        XCTAssertNotEqual(question.askingID, try asked("B", "q", generation: "g1").askingID)
+        let plain = try FeedCards.entry(FeedCardFile(source: "s", id: "q", card: #"{"title":"t"}"#), machine: "A")
+        XCTAssertEqual(plain.askingID, plain.id, "a card without receipts is its own asking")
+    }
+
     func testAStarGoesWithItsQuestionToTheAnswerKeptForThatAsking() throws {
         let question = try asked("A", "q", generation: "g2")
         let earlier = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
@@ -317,6 +347,15 @@ final class FeedTests: XCTestCase {
                        "an answer to another asking of it is not this question's")
         XCTAssertEqual(FeedCards.stars([question], servedAs: [try asked("B", "q/2222-bb", question: "q", generation: "g2",
                                                                           answered: "2026-12-10T14:00:00Z")]).map(\.cardID), ["q"])
+        // The starred question was answered and the same id asked again: the star stays with
+        // the answer to what was starred.
+        let again = try asked("A", "q", generation: "g3")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [again, answer]).map(\.cardID), ["q/2222-bb"])
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [again]).map(\.question?.generation), ["g2"],
+                       "another asking under the starred id does not take the star")
+        // A star from before askings were told apart keeps its copy when its id is asked anew.
+        let before = try FeedCards.entry(FeedCardFile(source: "s", id: "q", card: #"{"title":"starred long ago"}"#), machine: "A")
+        XCTAssertEqual(FeedCards.stars([before], servedAs: [again, answer]), [before])
         // While served, the kept copy follows the card, so it ends on the last the machine said.
         var done = answer
         done.state = .done
@@ -345,6 +384,16 @@ final class FeedTests: XCTestCase {
         XCTAssertNil(FeedWake(status: "woken", detail: "queued as job 41").note)
         XCTAssertNil(FeedWake(status: "pending", detail: "on-reply exited 1").output)
         XCTAssertEqual(FeedWake(status: "failed", detail: "on-reply exited 1").note, "on-reply exited 1")
+    }
+
+    func testCallsFromBeforeGenerationsCompileAndSendWhatTheyDid() async throws {
+        let recorder = Recorder()
+        let client = HerdrClient(transport: recorder)
+        let act: (String, String, String?, String?) async throws -> String? = client.feedAct(source:id:action:text:)
+        _ = try await act("kg", "mod", "ok", nil)
+        XCTAssertEqual(recorder.params[0] as NSDictionary, ["source": "kg", "id": "mod", "action": "ok"])
+        let file: (String, String, String?, String?, String?, Bool?) -> FeedCardFile = FeedCardFile.init(source:id:card:reply:error:read:)
+        XCTAssertNil(file("s", "x", "{}", nil, nil, nil).state)
     }
 
     func testReadMarksGoUpAThousandARequest() async throws {

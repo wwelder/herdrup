@@ -60,11 +60,13 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   card; a machine that cannot be reached keeps its last cards and is named at the end of the
   timeline. Only Agents is per machine. Answering an open card moves on to the next card that
   waits for you, and back to the timeline after the last one; an answer that could not be sent
-  stays on its card. On a herdr that keeps receipts, an answered card does not leave: it stays
-  under "Waiting for the asker" until the agent that asked reports what it did with the answer
+  stays on its card. In a source its herdr keeps receipts for (a `.receipt-mode` file in the
+  source's folder, on a herdr that has them), an answered card does not leave: it stays under
+  "Waiting for the asker" until the agent that asked reports what it did with the answer
   (highlighted after 15 minutes without one, in red with the agent's words when it could not),
-  and the report then stays with the card in the timeline. An older herdr shows answered cards
-  as before.
+  and the report then stays with the card in the timeline, for 30 days from the report. Every
+  other card, a `herdr feed ask` question among them, and every card of an older herdr, is
+  answered as before and kept for 30 days from the answer.
 - **omp Chat view** — an omp agent's page opens as a conversation read from its session file:
   your prompts as bubbles, its replies in rendered markdown, its thinking and tool steps folded
   into one expandable line, notes, the current checklist and questions you answer with a tap

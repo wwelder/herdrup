@@ -427,12 +427,17 @@ public actor HerdrClient {
         let output: String?
     }
 
+    /// Answers a card that has no `FeedQuestion` (a herdr or a source without receipts).
+    public func feedAct(source: String, id: String, action: String?, text: String?) async throws -> String? {
+        try await feedAct(source: source, id: id, generation: nil, action: action, text: text)
+    }
+
     /// Answers a feed card (`feed.act`): one of its actions and/or text. `generation` is the
     /// `FeedQuestion.generation` of the card as the owner saw it: herdr refuses the answer
     /// (`feed_card_changed`) when the card has been asked again since. Returns what the
     /// source's `on-reply` script printed. THROWS `APIError` when herdr refuses the answer
     /// (`feed_already_answered`, `feed_expired`, …) or the script failed.
-    public func feedAct(source: String, id: String, generation: String? = nil, action: String?,
+    public func feedAct(source: String, id: String, generation: String?, action: String?,
                         text: String?) async throws -> String? {
         try await call("feed.act",
                        FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
