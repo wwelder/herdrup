@@ -147,6 +147,142 @@ final class FeedTests: XCTestCase {
         XCTAssertNil(old.read, "a herdr without read marks")
     }
 
+    // MARK: - Receipts: a herdr that keeps an answer until its asker confirms
+
+    /// A kept answer as `feed.list` serves it, in `state` and with `receipt` (JSON or "").
+    private func kept(_ state: String, receipt: String = "", wake: String = "") throws -> FeedEntry {
+        let json = """
+        {"source":"seeding","id":"d-42/1796910498-e566d17c571231fa","read":true,"state":"\(state)",
+         "question":{"source":"seeding","id":"d-42","generation":"g-7"},
+         "answer":"1796910498-e566d17c571231fa",
+         "card":"{\\"title\\":\\"reddit: draft approval\\",\\"actions\\":[{\\"id\\":\\"approve\\",\\"label\\":\\"Approve\\"}],\\"expires\\":\\"2026-12-10T14:00:00Z\\",\\"receipt_generation\\":\\"g-7\\"}",
+         "reply":"{\\"action\\":\\"approve\\",\\"answer\\":\\"1796910498-e566d17c571231fa\\",\\"at\\":\\"2026-12-10T13:48:18Z\\",\\"id\\":\\"d-42\\",\\"receipt_generation\\":\\"g-7\\",\\"receipt_required\\":true,\\"source\\":\\"seeding\\",\\"text\\":null}"
+         \(receipt.isEmpty ? "" : ",\"receipt\":" + receipt)\(wake.isEmpty ? "" : ",\"wake\":" + wake)}
+        """
+        return try FeedCards.entry(JSONDecoder().decode(FeedCardFile.self, from: Data(json.utf8)), machine: "r2")
+    }
+
+    func testAnAnswerStaysActiveUntilItsAskerSaysDone() throws {
+        let long = Date.distantFuture   // past the card's expiry, which no longer matters
+        let waiting = try kept("answered_waiting", wake: #"{"status":"pending","attempts":2,"next":"2026-12-10T13:50:00Z","detail":"on-reply exited 1"}"#)
+        XCTAssertEqual(waiting.id, "r2|seeding/d-42/1796910498-e566d17c571231fa")
+        XCTAssertEqual(waiting.legacyID, "seeding/d-42/1796910498-e566d17c571231fa", "what an overdue push names")
+        XCTAssertEqual(waiting.answeredQuestion, "seeding/d-42", "what the question's own push named")
+        XCTAssertEqual(waiting.question?.generation, "g-7")
+        XCTAssertTrue(waiting.isWaitingForAsker)
+        XCTAssertFalse(waiting.isPending(), "the badge counts unanswered cards only")
+        XCTAssertEqual(waiting.replySummary, "Approve")
+        XCTAssertEqual(waiting.reply?.at, Date(timeIntervalSince1970: 1_796_910_498))
+        XCTAssertEqual(waiting.read, true)
+        XCTAssertEqual(waiting.wake?.note, "on-reply exited 1")
+        XCTAssertNil(try kept("answered_waiting", wake: #"{"status":"woken","attempts":1,"detail":"ok"}"#).wake?.note)
+
+        let overdue = try kept("overdue")
+        XCTAssertEqual(overdue.state, .overdue)
+        XCTAssertTrue(overdue.isWaitingForAsker)
+        XCTAssertFalse(overdue.isPending(at: long))
+
+        let failed = try kept("failed", receipt: #"{"status":"failed","text":"Posting disabled: lane budget is zero","at":"2026-12-10T13:48:19Z","by":"league-judge"}"#)
+        XCTAssertTrue(failed.isWaitingForAsker, "the asker may still get it done")
+        XCTAssertEqual(failed.receipt?.text, "Posting disabled: lane budget is zero")
+        XCTAssertEqual(failed.receipt?.by, "league-judge")
+        XCTAssertEqual(failed.receipt?.date, Date(timeIntervalSince1970: 1_796_910_499))
+
+        let done = try kept("done", receipt: #"{"status":"done","text":"Posted","at":"2026-12-10T13:50:00Z","by":"league-judge"}"#)
+        XCTAssertEqual(done.state, .done)
+        XCTAssertFalse(done.isWaitingForAsker)
+        XCTAssertFalse(done.isPending())
+        // What the phone keeps between launches has all of it.
+        XCTAssertEqual(try JSONDecoder().decode(FeedEntry.self, from: JSONEncoder().encode(failed)), failed)
+
+        for settled in ["legacy_answered", "expired", "informational", "a_state_from_a_newer_herdr"] {
+            let card = try kept(settled)
+            XCTAssertFalse(card.isWaitingForAsker, settled)
+            XCTAssertFalse(card.isPending(), settled)
+        }
+        XCTAssertEqual(try kept("a_state_from_a_newer_herdr").state, .unknown)
+    }
+
+    func testWhatNeedsTheOwnersEyeLeadsTheAnswersThatWait() throws {
+        func answer(_ id: String, _ state: FeedState, at: String) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "s", id: id, card: #"{"title":"t"}"#,
+                                             reply: #"{"action":"a","at":"\#(at)"}"#, read: true, state: state))
+        }
+        let cards = try [answer("fresh", .answeredWaiting, at: "2026-12-10T13:50:00Z"),
+                         answer("done", .done, at: "2026-12-10T13:00:00Z"),
+                         answer("late", .overdue, at: "2026-12-10T13:10:00Z"),
+                         answer("older", .answeredWaiting, at: "2026-12-10T13:40:00Z"),
+                         answer("refused", .failed, at: "2026-12-10T13:45:00Z"),
+                         answer("later", .overdue, at: "2026-12-10T13:20:00Z")]
+        XCTAssertEqual(FeedCards.waitingForAsker(cards).map(\.cardID), ["refused", "late", "later", "older", "fresh"])
+    }
+
+    func testTheMachineSaysWhichCardsWaitForTheOwner() throws {
+        func live(_ state: String?, card: String, reply: String? = nil) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(
+                source: "seeding", id: "d-42", card: card, reply: reply, read: false,
+                state: state.map { try! JSONDecoder().decode(FeedState.self, from: Data("\"\($0)\"".utf8)) },
+                question: FeedQuestion(id: "d-42", generation: "g-8")))
+        }
+        let before = Date(timeIntervalSince1970: 1_793_908_800)
+        // herdr's word, not the card's shape: a card with neither buttons nor a text field.
+        let plain = try live("unanswered", card: #"{"title":"Anything to add?"}"#)
+        XCTAssertTrue(plain.isPending())
+        XCTAssertNil(plain.answeredQuestion, "a live question is itself, not an answer to one")
+        XCTAssertEqual(plain.question?.generation, "g-8")
+        // And a question herdr does not count is not one here, whatever its buttons.
+        XCTAssertFalse(try live("informational", card: question).isPending(at: before))
+        XCTAssertTrue(try live("unanswered", card: question).isPending(at: before))
+        XCTAssertFalse(try live("unanswered", card: question).isPending(at: .distantFuture),
+                       "expired since the listing")
+        var sent = try live("unanswered", card: question)
+        sent.reply = FeedReply(action: "add", text: nil, at: before)
+        XCTAssertFalse(sent.isPending(at: before), "answered here a moment ago, the listing not yet in")
+        XCTAssertFalse(sent.isWaitingForAsker, "until the machine says what became of the answer")
+
+        // An older herdr sends no state: the card and its reply decide, as before.
+        let old = try JSONDecoder().decode(FeedCardFile.self, from: Data(#"{"source":"kg","id":"a","card":"{}","read":false}"#.utf8))
+        XCTAssertNil(old.state)
+        XCTAssertNil(old.question)
+        XCTAssertTrue(try live(nil, card: question).isPending(at: before))
+        XCTAssertFalse(try live(nil, card: #"{"title":"Anything to add?"}"#).isPending(at: before))
+        XCTAssertFalse(try live(nil, card: question, reply: #"{"action":"add"}"#).isWaitingForAsker)
+    }
+
+    /// Records the request lines a client sends and answers each with an empty result.
+    private final class Recorder: HerdrTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent: [[String: Any]] = []
+        var params: [[String: Any]] { lock.withLock { sent } }
+
+        func roundTrip(_ requestLine: String) async throws -> String {
+            let request = try JSONSerialization.jsonObject(with: Data(requestLine.utf8)) as? [String: Any]
+            lock.withLock { sent.append(request?["params"] as? [String: Any] ?? [:]) }
+            return #"{"id":"1","result":{}}"#
+        }
+
+        func stream(_ requestLine: String) -> AsyncThrowingStream<String, Error> {
+            AsyncThrowingStream { $0.finish() }
+        }
+    }
+
+    func testAnAnswerCarriesTheGenerationItWasShownWithAndNothingNewOtherwise() async throws {
+        let recorder = Recorder()
+        let client = HerdrClient(transport: recorder)
+        _ = try await client.feedAct(source: "seeding", id: "d-42", generation: "g-7", action: "approve", text: nil)
+        _ = try await client.feedAct(source: "kg", id: "mod", generation: nil, action: nil, text: "later")
+        XCTAssertEqual(recorder.params[0] as NSDictionary,
+                       ["source": "seeding", "id": "d-42", "generation": "g-7", "action": "approve"])
+        XCTAssertEqual(recorder.params[1] as NSDictionary, ["source": "kg", "id": "mod", "text": "later"],
+                       "what a herdr from before generations has always been sent")
+    }
+
+    func testReadMarksGoUpAThousandARequest() async throws {
+        let recorder = Recorder()
+        try await HerdrClient(transport: recorder).feedMark((0..<2001).map { (source: "kg", id: "\($0)") }, read: true)
+        XCTAssertEqual(recorder.params.map { ($0["cards"] as? [Any])?.count }, [1000, 1000, 1])
+    }
+
     func testNewestFirstKeepsUndatedCardsLast() throws {
         let cards = try [#"{"title":"u"}"#, #"{"title":"old","date":"2026-11-03T07:00:00Z"}"#,
                          #"{"title":"new","date":"2026-11-04T07:00:00Z"}"#]

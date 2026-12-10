@@ -11,6 +11,82 @@ import Foundation
 // answered card is read, `feed.mark` records the rest, and `feed.list` serves both as `read`.
 // herdr also keeps an answered card for 30 days after the answer, whatever its script does
 // with the card: once the script has removed it, herdr serves its own copy as `<id>@<time>`.
+//
+// A herdr with receipts also says where each card stands (`state`). In a source it manages,
+// an answer is kept as a card of its own, `<id>/<answer>`, and stays active until the asker
+// reports what it did with it (`receipt`). The app shows that and never writes it. An older
+// herdr sends no `state`, and everything here then goes by the card and its reply, as before.
+
+/// Where a card stands, as a herdr with receipts serves it.
+public enum FeedState: String, Codable, Sendable {
+    case unanswered
+    /// Answered; the asker has not yet said what it did with the answer.
+    case answeredWaiting = "answered_waiting"
+    /// The same, 15 minutes or more after the answer.
+    case overdue
+    /// The asker could not do it. It may still report `done` later.
+    case failed
+    case done
+    case expired
+    /// Answered in a source without receipts.
+    case legacyAnswered = "legacy_answered"
+    case informational
+    /// A state from a newer herdr: shown in the timeline, never as something to answer.
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        self = FeedState(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+
+    /// Answered and not yet done: shown whatever the read mark and the card's expiry.
+    public var isWaitingForAsker: Bool { self == .answeredWaiting || self == .overdue || self == .failed }
+}
+
+/// The question a card asks, or the one a kept answer (`<id>/<answer>`) answered.
+public struct FeedQuestion: Codable, Sendable, Hashable {
+    /// The question's own id: a kept answer's card id without its `/<answer>`.
+    public let id: String
+    /// Which asking of that id it is. `feed.act` sends back the one the owner was shown.
+    public let generation: String
+
+    public init(id: String, generation: String) {
+        self.id = id
+        self.generation = generation
+    }
+}
+
+/// What the asker did with the owner's answer, in its own words.
+public struct FeedReceipt: Codable, Sendable, Hashable {
+    public let text: String
+    /// A label the asker gave itself, not a checked identity.
+    public let by: String
+    /// RFC 3339, as the machine sent it.
+    public let at: String
+
+    public init(text: String, by: String, at: String) {
+        self.text = text
+        self.by = by
+        self.at = at
+    }
+
+    public var date: Date? { FeedCards.parseDate(at) }
+}
+
+/// How waking the source's `on-reply` program with an answer went. Never a receipt.
+public struct FeedWake: Codable, Sendable, Hashable {
+    /// `pending`, `woken` or `failed`.
+    public let status: String
+    /// Why the last try failed, or what the program printed.
+    public let detail: String?
+
+    public init(status: String, detail: String?) {
+        self.status = status
+        self.detail = detail
+    }
+
+    /// What to say under the answer: only while the answer has not been taken.
+    public var note: String? { status == "woken" ? nil : detail }
+}
 
 /// One card file from `feed.list`: its JSON and the owner's answer, unparsed, or why the
 /// machine could not serve it.
@@ -23,15 +99,25 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     /// Whether the owner has dealt with the card on any device, as the machine keeps it. Nil
     /// from a herdr that keeps no read marks: there the marks stay on each device.
     public let read: Bool?
+    /// Nil from a herdr without receipts.
+    public let state: FeedState?
+    public let question: FeedQuestion?
+    public let receipt: FeedReceipt?
+    public let wake: FeedWake?
 
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
-                read: Bool? = nil) {
+                read: Bool? = nil, state: FeedState? = nil, question: FeedQuestion? = nil,
+                receipt: FeedReceipt? = nil, wake: FeedWake? = nil) {
         self.source = source
         self.id = id
         self.card = card
         self.reply = reply
         self.error = error
         self.read = read
+        self.state = state
+        self.question = question
+        self.receipt = receipt
+        self.wake = wake
     }
 }
 
@@ -115,6 +201,11 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public var asker: FeedAsker? = nil
     /// The machine's read mark (`FeedCardFile.read`). Nil when the machine keeps none.
     public var read: Bool? = nil
+    /// Where the card stands (`FeedCardFile.state`). Nil from a herdr without receipts.
+    public var state: FeedState? = nil
+    public var question: FeedQuestion? = nil
+    public var receipt: FeedReceipt? = nil
+    public var wake: FeedWake? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -123,10 +214,24 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// Whether the card asks the owner something.
     public var asks: Bool { !actions.isEmpty || input != nil }
 
-    /// Still waiting for the owner: it asks, and is neither answered, settled by its script,
-    /// nor expired.
+    /// Still waiting for the owner. A herdr with receipts says so itself (`unanswered`, the
+    /// cards its badge counts). For an older one: it asks, and is neither answered, settled
+    /// by its script, nor expired. An answer just sent from here, or an expiry passed since
+    /// the listing, ends the wait before the machine says so.
     public func isPending(at now: Date = Date()) -> Bool {
-        asks && reply == nil && outcome == nil && !isExpired(at: now)
+        guard reply == nil, !isExpired(at: now) else { return false }
+        if let state { return state == .unanswered }
+        return asks && outcome == nil
+    }
+
+    /// Answered, and the asker has yet to report that it is done.
+    public var isWaitingForAsker: Bool { state?.isWaitingForAsker ?? false }
+
+    /// `source/id` of the question a kept answer answered: what the question's push and its
+    /// card before the answer name it by.
+    public var answeredQuestion: String? {
+        guard let question, question.id != cardID else { return nil }
+        return source + "/" + question.id
     }
 
     public func isExpired(at now: Date = Date()) -> Bool { expires.map { $0 <= now } ?? false }
@@ -162,13 +267,24 @@ public enum FeedCards {
             date: card.date.flatMap(parseDate), link: card.link.flatMap { URL(string: $0) },
             actions: card.actions ?? [], input: card.input, confirm: card.confirm,
             expires: card.expires.flatMap(parseDate), outcome: card.outcome, reply: reply, machine: machine,
-            asker: card.asker?.value, read: file.read)
+            asker: card.asker?.value, read: file.read, state: file.state, question: file.question,
+            receipt: file.receipt, wake: file.wake)
     }
 
     /// The cards the owner answered, the latest answer first: what they can look back on.
     public static func answered(_ entries: [FeedEntry]) -> [FeedEntry] {
         entries.filter { $0.reply != nil }
             .sorted { ($0.reply?.at ?? .distantPast) > ($1.reply?.at ?? .distantPast) }
+    }
+
+    /// The answers whose asker has yet to report done, the ones that need the owner's eye on
+    /// top: those the asker could not carry out, then those overdue, then the rest; among
+    /// equals the longest wait first.
+    public static func waitingForAsker(_ entries: [FeedEntry]) -> [FeedEntry] {
+        func rank(_ entry: FeedEntry) -> Int { entry.state == .failed ? 0 : entry.state == .overdue ? 1 : 2 }
+        return entries.filter(\.isWaitingForAsker).sorted { a, b in
+            (rank(a), a.reply?.at ?? .distantPast) < (rank(b), b.reply?.at ?? .distantPast)
+        }
     }
 
     /// Where the owner goes once they have answered `id`, one of the `waiting` cards in the

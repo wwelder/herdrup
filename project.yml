@@ -256,7 +256,7 @@ targets:
         DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
         # The Mac App Store and TestFlight require the App Sandbox: App/HerdrMac.entitlements.
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": App/HerdrMac.entitlements
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: NO
@@ -420,7 +420,7 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         # The App Group the home-screen widgets read their snapshot from.
         CODE_SIGN_ENTITLEMENTS: HerdrWidgets/HerdrWidgets.entitlements
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: NO
@@ -471,7 +471,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: inc.simcast.herdrup.notificationservice
         CODE_SIGN_ENTITLEMENTS: HerdrNotificationService/HerdrNotificationService.entitlements
         # Bump with the app's and the widget's: an extension's version must match its app's.
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: NO
@@ -517,7 +517,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: inc.simcast.herdrup.share
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         GENERATE_INFOPLIST_FILE: NO
