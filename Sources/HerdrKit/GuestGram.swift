@@ -246,7 +246,8 @@ public enum PushTapTarget: Equatable, Sendable {
     case guest(GuestPushRoute)
     /// A guest push without a usable host: drop the tap.
     case droppedGuest
-    /// A feed card an agent asked about (`feed`: `<source>/<id>`): open it to answer.
+    /// A feed card an agent asked about (`feed`: `<source>/<id>`): open it to answer. Which
+    /// asking of that id the notification spoke of is `feedGeneration(_:)`.
     case ownerFeed(String)
     /// The owner's pane, and the herdr session that sent the push (herdr's `session`; nil from
     /// servers older than the field): pane ids repeat across sessions. A gram names the pane of
@@ -265,6 +266,15 @@ public enum PushTapTarget: Equatable, Sendable {
         } else {
             self = .none
         }
+    }
+}
+
+public extension PushTapTarget {
+    /// Which asking of its card a feed notification spoke of (`feed_generation`, from a herdr
+    /// with receipts, for a card in a source that has them). The card's id alone may by now
+    /// name a later question, or one that has been answered. Nil from an older herdr.
+    static func feedGeneration(_ userInfo: [AnyHashable: Any]) -> String? {
+        userInfo["feed_generation"] as? String
     }
 }
 

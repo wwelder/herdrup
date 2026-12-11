@@ -29,6 +29,9 @@ final class PushCenter: ObservableObject {
     /// A tapped agent question (`feed` in the payload, `<source>/<id>`): the home view opens
     /// the Feed tab and hands the card to `FeedStore.opening`. Held like `pendingPaneID`.
     @Published var pendingFeed: String?
+    /// The asking that notification spoke of (`feed_generation`, from a herdr with receipts),
+    /// set before `pendingFeed` and handed on with it. Nil for a Live Activity or widget tap.
+    var pendingFeedGeneration: String?
     /// A tapped push for an agent someone shared with this phone (`herdr_guest` in the payload).
     /// The root view opens that share and its home opens the Gram tab or the terminal, then
     /// clears it. Never routed to an owner screen.

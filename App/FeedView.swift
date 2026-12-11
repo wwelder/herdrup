@@ -49,8 +49,10 @@ final class FeedStore: ObservableObject {
         // The Live Activity's island shows this count; the lock screen calls it Unhandled.
         // The home-screen widget shows it too.
         didSet {
-            LiveActivityController.shared.setPendingCards(
-                pendingCount, newest: entries.first { $0.isPending() }?.id)
+            // A tap on the activity opens the Feed, where each card that waits is listed as
+            // its machine has it: a page opened by a link takes no answer (`FeedCards.match`).
+            // ponytail: `newest` stays in the activity's state, unused; drop it with the state's next change.
+            LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
         }
     }
@@ -73,22 +75,65 @@ final class FeedStore: ObservableObject {
     @Published private(set) var readIDs: Set<String>
     @Published private(set) var readSinceSettled: Set<String> = []
     @Published private(set) var starred: [FeedEntry]
-    /// Cards whose answer is on its way.
-    @Published private(set) var sending: Set<String> = []
-    /// What a card's `on-reply` script printed, until its own `outcome` says more.
-    @Published private(set) var outputs: [String: String] = [:]
+    // What the owner does to a question is kept by its asking (`FeedAsking`), not by the
+    // card's id: a source with receipts asks again under the same id, and an answer gets an
+    // id of its own. For a card without receipts the two name the same thing.
+    /// The askings that take no answer for now: one is on its way, or was sent or refused on
+    /// a herdr with states and its machine has not listed its feed since (`unsettled`).
+    @Published private(set) var sending: Set<FeedAsking> = []
+    /// What a card's `on-reply` script printed, by asking, until its herdr's own record of
+    /// the wake or the card's `outcome` says more.
+    @Published private(set) var outputs: [FeedAsking: String] = [:]
     @Published var confirming: Choice?
-    /// A card to open in the reader, from a tapped question push.
-    @Published var opening: String?
-    /// The card whose answer was just sent, and the next one that waits for the owner (nil
-    /// when none does): the reader showing the answered card moves on.
-    struct Answered: Equatable {
+    /// What a tapped notification opens: the card by the name its herdr gives it
+    /// (`source/id`; "" is the timeline itself, the Live Activity's tap) and, from a herdr
+    /// with receipts, the asking the notification spoke of.
+    struct Opening: Equatable {
+        let card: String
+        var generation: String? = nil
+    }
+    @Published var opening: Opening?
+    /// A tapped link, on its way to a page: what it carried, the readings of the feed begun
+    /// by the tap, and which tap it was (two taps are two pages, whatever they carried).
+    struct Link: Hashable {
+        let card: String
+        let generation: String?
+        let since: Int
+        let tap: Int
+    }
+    private var taps = 0
+    /// Readings of the feed begun so far, and the last of them to have ended.
+    private(set) var readingsBegun = 0
+    @Published private(set) var readingsEnded = 0
+    /// The reading each machine's listing is from. Not kept across launches, unlike the
+    /// listing: what the cache holds is from no reading of this run.
+    private var listedIn: [String: Int] = [:]
+    /// A reading was asked for while one was on its way: one more is begun after it.
+    private var again = false
+    /// An answer sent or refused on a herdr with states. What it left behind is whatever
+    /// the machine lists next: until then the asking takes no other answer (`sending`).
+    private struct Unsettled {
+        let asking: FeedAsking
+        /// The card's id as it was answered: still listed under it, with that asking, it was
+        /// answered the old way (a reply file) and takes a read mark like any card.
         let id: String
-        let next: String?
+        let since: Int
+        let answered: Bool
+    }
+    private var unsettled: [String: [Unsettled]] = [:]
+    /// The asking whose answer was just sent, and the next card that waits for the owner
+    /// (nil when none does): the reader showing that asking moves on.
+    struct Answered: Equatable {
+        let asking: FeedAsking
+        let next: FeedAsking?
     }
     @Published var answered: Answered?
-    @Published var failure: String?
-
+    /// Why an answer did not go out, under the alert's title.
+    struct Failure: Equatable {
+        var title = "Couldn't send"
+        let message: String
+    }
+    @Published var failure: Failure?
     // ponytail: the newest 3000 read marks; older ones fall off and would show unread again.
     private static let readCap = 3000
     private var readOrder: [String]
@@ -158,6 +203,14 @@ final class FeedStore: ObservableObject {
         filter.isTimeline ? picked.filter { $0.isPending() } : []
     }
 
+    /// The answers whose asker has yet to report that it is done (or reported that it could
+    /// not): "Waiting for the asker", between "Needs you" and the timeline. They show whatever
+    /// the read mark and the card's expiry, until the asker's receipt says done; the failed
+    /// and the overdue ones first.
+    var waiting: [FeedEntry] {
+        filter.isTimeline ? FeedCards.waitingForAsker(picked) : []
+    }
+
     /// The Feed tab's badge: every card waiting for the owner, whatever the filter.
     var pendingCount: Int { entries.filter { $0.isPending() }.count }
 
@@ -192,20 +245,25 @@ final class FeedStore: ObservableObject {
     var visible: [FeedEntry] {
         switch filter {
         case .all, .feed:
-            let settled = picked.filter { !$0.isPending() }
             return showRead ? settled : settled.filter { !isRead($0) || readSinceSettled.contains($0.id) }
         case .answered:
             return FeedCards.answered(entries)
         case .starred:
-            let served = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            return FeedCards.newestFirst(starred.map { served[$0.id] ?? $0 })
+            // A star is on an asking: the same id asked again is not the starred question.
+            let served = Dictionary(entries.map { ($0.asking, $0) }, uniquingKeysWith: { a, _ in a })
+            return FeedCards.newestFirst(starred.map { served[$0.asking] ?? $0 })
         }
     }
 
     /// How many read items the unread timeline leaves out.
     var hiddenReadCount: Int {
         guard !showRead, filter.isTimeline else { return 0 }
-        return picked.filter { !$0.isPending() }.count - visible.count
+        return settled.count - visible.count
+    }
+
+    /// The filter's cards that wait for nobody: neither the owner nor their asker.
+    private var settled: [FeedEntry] {
+        picked.filter { !$0.isPending() && !$0.isWaitingForAsker }
     }
 
     /// The served entries the filter picks.
@@ -226,21 +284,35 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    /// The card named `id`. A question push, and a mark from before cards had a machine, name
-    /// it `source/id`: that finds the card of that name on whichever machine serves it.
-    func entry(id: String) -> FeedEntry? {
-        if let entry = entries.first(where: { $0.id == id }) ?? starred.first(where: { $0.id == id }) { return entry }
-        let named = legacyMatches(id)
-        return named.count == 1 ? named[0] : nil
+    /// The card of one asking as its machine lists it now: the question while it waits, the
+    /// answer kept for it after. Nil when it is not listed.
+    func entry(_ asking: FeedAsking) -> FeedEntry? {
+        entries.first { $0.asking == asking }
     }
 
-    /// The cards a push or Live Activity names by `source/id`, which carries no machine. Two
-    /// machines can serve the same id (each its own approvals, its own daily), and opening the
-    /// first would let the owner answer the wrong machine's card, so `entry(id:)` opens one
-    /// only when exactly one machine has it.
-    func legacyMatches(_ id: String) -> [FeedEntry] {
-        entries.filter { $0.legacyID == id }
+    /// The machines whose feed is read: the one picked, or every saved one that this phone
+    /// holds the secret of.
+    private var scope: [SavedHost] {
+        let saved = SavedHostsStore.shared.hosts
+        let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey) ?? ""
+        return saved.contains { $0.id.uuidString == picked } ? saved.filter { $0.id.uuidString == picked } : saved
     }
+
+    /// A link was tapped: what its page goes by, and a reading of the feed begun from now on.
+    func link(_ opening: Opening) -> Link {
+        taps += 1
+        let link = Link(card: opening.card, generation: opening.generation, since: readingsBegun, tap: taps)
+        Task { await load(fresh: true) }
+        return link
+    }
+
+    /// What `link` opens to read, by what the machines list now (`FeedCards.match`).
+    func match(_ link: Link) -> FeedLinkMatch {
+        FeedCards.match(link.card, generation: link.generation, in: entries)
+    }
+
+    /// Whether a reading begun after `link` was tapped has ended.
+    func hasRead(since link: Link) -> Bool { readingsEnded > link.since }
 
     /// The saved machine's name, for a card's source line. Nil while one machine serves the
     /// whole feed, where the name would say nothing.
@@ -253,20 +325,43 @@ final class FeedStore: ObservableObject {
     /// machine's cards land as it answers, so a machine that is asleep delays only itself.
     // ponytail: with no machine picked, every saved machine is dialled on every load, a minute
     // apart, reachable or not (a dead one costs its 15 s connect budget).
-    func load() async {
+    ///
+    /// `fresh`: what is listed is known to be behind (an answer went out or was refused, a
+    /// notification was tapped), so a reading begun from now on is wanted, also when one is
+    /// on its way already.
+    func load(fresh: Bool = false) async {
+        if fresh { again = true }
         guard !loading else { return }
         loading = true
         defer { loading = false; loaded = true }
-        let saved = SavedHostsStore.shared.hosts
-        let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey) ?? ""
-        let hosts = saved.contains { $0.id.uuidString == picked } ? saved.filter { $0.id.uuidString == picked } : saved
+        let hosts = scope
         let known = Set(hosts.map(\.id.uuidString))
         machines = machines.filter { known.contains($0.key) }
-        await withTaskGroup(of: Void.self) { group in
-            for host in hosts {
-                group.addTask { await self.load(host) }
+        // A machine that is no longer read has listed nothing in this run, as far as an
+        // answer goes (`send`). What waits for its listing (`unsettled`) keeps waiting.
+        listedIn = listedIn.filter { known.contains($0.key) }
+        // A listing that an answer or a read mark overtook is dropped (`generation`), and a
+        // reading may have been asked for while this one was on its way (`again`). Read
+        // again then, so an answer the machine keeps as a card of its own ("Waiting for the
+        // asker") shows now and not at the next minute's reading.
+        // ponytail: three readings at most for a read mark, after that the next minute's.
+        // A machine that does not answer the reading after an answer is asked again at the
+        // next one; the askings that wait for it (`unsettled`) take no answer meanwhile.
+        var tries = 0
+        var listed: Int
+        repeat {
+            listed = generation
+            again = false
+            tries += 1
+            readingsBegun += 1
+            let mine = readingsBegun
+            await withTaskGroup(of: Void.self) { group in
+                for host in hosts {
+                    group.addTask { await self.load(host) }
+                }
             }
-        }
+            readingsEnded = mine
+        } while again || (listed != generation && tries < 3)
         merge()
         if hosts.isEmpty { badge() }
         saveCache()
@@ -277,10 +372,12 @@ final class FeedStore: ObservableObject {
         // A machine saved without its secret on this phone has no feed to read here.
         guard FleetClients.shared.client(for: host) != nil else { return }
         let started = generation
+        let reading = readingsBegun
         let asked = Date()
         do {
             guard let files = try await FleetClients.shared.feedList(for: host) else {
                 machines[machine] = Served(problem: .unsupported)
+                settle(machine, reading: reading, cards: [])
                 merge()
                 badge()
                 return
@@ -297,7 +394,8 @@ final class FeedStore: ObservableObject {
             }
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
                                        readAt: asked)
-            for card in cards where card.outcome != nil { outputs[card.id] = nil }
+            for card in cards where card.outcome != nil { outputs[card.asking] = nil }
+            settle(machine, reading: reading, cards: cards)
             // Before the machine's marks are settled, so what an old mark carries over is
             // sent up with the rest the first time.
             adoptLegacyReadMarks(machine, cards)
@@ -311,6 +409,8 @@ final class FeedStore: ObservableObject {
                 // served before are on screen, since those may be out of date.
                 kept.problem = nil
                 kept.unreadable = []
+                // It answered: it has no feed.
+                settle(machine, reading: reading, cards: [])
             } else {
                 let why = transport?.description ?? error.localizedDescription
                 kept.problem = .failed(why)
@@ -322,6 +422,28 @@ final class FeedStore: ObservableObject {
         }
         merge()
         badge()
+    }
+
+    /// `machine` listed its feed (`cards`) in `reading`. The answers sent to it before that
+    /// reading began are settled: each asking takes answers again if it is still listed as
+    /// waiting, and is whatever the listing says otherwise.
+    private func settle(_ machine: String, reading: Int, cards: [FeedEntry]) {
+        listedIn[machine] = reading
+        guard let waiting = unsettled[machine] else { return }
+        let left = waiting.filter { $0.since >= reading }
+        unsettled[machine] = left.isEmpty ? nil : left
+        for answer in waiting where answer.since < reading {
+            sending.remove(answer.asking)
+            // Answered the old way, the card is listed as before, under its id: read, like
+            // any card the owner answered. The machine gets the mark as well, as it does
+            // from `sendAsBefore`: its reply file counts as read only while it is there, and
+            // a handler may remove it. A kept answer is listed read by its herdr, and an id
+            // that is another asking by now is not this answer's to mark.
+            if answer.answered, var card = cards.first(where: { $0.asking == answer.asking }), card.id == answer.id {
+                card.reply = nil
+                setRead([card], true)
+            }
+        }
     }
 
     /// Read marks made when the feed came from one machine name a card `source/id`. They
@@ -411,7 +533,17 @@ final class FeedStore: ObservableObject {
             }.first
         }
         if !all.isEmpty { loaded = true }
+        // A confirmation is for the card as it read when it was asked, while it waits.
+        if let asked = confirming?.entry {
+            let now = entry(asked.asking)
+            if now?.shown != asked.shown || now?.isPending() != true { confirming = nil }
+        }
         adoptLegacyStars()
+        let stars = FeedCards.stars(starred, servedAs: entries)
+        if stars != starred {
+            starred = stars
+            UserDefaults.standard.set(try? JSONEncoder().encode(starred), forKey: "feed.starred")
+        }
         if case .feed(let source) = filter, loaded, !sources.contains(where: { $0.id == source }) { filter = .all }
     }
 
@@ -420,7 +552,9 @@ final class FeedStore: ObservableObject {
     private func adoptLegacyStars() {
         var restarred = false
         for (index, star) in starred.enumerated() where star.machine == nil {
-            if let now = entries.first(where: { $0.legacyID == star.id }) {
+            // Not a card with receipts: which asking of it was starred cannot be told, so
+            // that star keeps its copy (`FeedCards.stars`).
+            if let now = entries.first(where: { $0.legacyID == star.id && $0.question == nil }) {
                 starred[index] = now
                 restarred = true
             }
@@ -441,52 +575,125 @@ final class FeedStore: ObservableObject {
 
     /// Sends the answer to the machine that serves the card.
     func send(_ choice: Choice) async {
-        let entry = choice.entry
-        guard !sending.contains(entry.id) else { return }
-        // Whichever session serves the feed takes the answer, an agent's question included:
-        // herdr hands the answer to the asking pane's own session itself.
-        guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
-            failure = "The machine this card came from is no longer saved on this phone."
+        let shown = choice.entry
+        let asking = shown.asking
+        guard !sending.contains(asking) else { return }
+        // What the phone kept from an earlier run is not what the machine lists now, and may
+        // be from before its herdr had states or generations. Before the first answer to a
+        // machine in a run its feed is read (again when a read mark overtook the listing).
+        if let machine = shown.machine, listedIn[machine] == nil,
+           let host = scope.first(where: { $0.id.uuidString == machine }) {
+            sending.insert(asking)
+            for _ in 0..<3 where listedIn[machine] == nil { await load(host) }
+            sending.remove(asking)
+        }
+        // The answer goes to the card as it was shown and tapped, and only while its machine
+        // lists, in this run, that same asking under the same id, reading the same and
+        // waiting (`FeedCards.takesAnswer`). A copy that only a star or the cache keeps, and
+        // a card that changed or was settled while a confirmation was open or since the
+        // tap, get nothing.
+        guard let entry = self.entry(asking),
+              FeedCards.takesAnswer(shown, listed: entry, machineListed: shown.machine.map { listedIn[$0] != nil } ?? true) else {
+            failure = Failure(title: "Not sent",
+                              message: "This card is no longer in the feed as it was shown, so nothing was sent.")
             return
         }
-        sending.insert(entry.id)
-        defer { sending.remove(entry.id) }
+        // Whichever session serves the feed takes the answer, an agent's question included:
+        // herdr hands the answer to the asking pane's own session itself. Asked for after
+        // the reading above, which may have found the session that serves the feed.
+        guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
+            failure = Failure(message: "The machine this card came from is no longer saved on this phone.")
+            return
+        }
+        guard entry.state != nil, let machine = entry.machine else {
+            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text), to: client)
+            return
+        }
+        sending.insert(asking)
+        var answered = false
+        do {
+            // herdr checks the generation against the card it has now, and refuses the answer
+            // when the card has been asked again since.
+            outputs[asking] = try await client.feedAnswer(source: entry.source, id: entry.cardID,
+                                                         generation: entry.question?.generation,
+                                                         action: choice.action?.id, text: choice.text)
+            answered = true
+        } catch let error as APIError {
+            switch error.code {
+            case "feed_card_changed":
+                failure = Failure(title: "The question changed",
+                                  message: "This card was asked again after it was shown here, so your answer was not sent. Open it again from the Feed to answer the question it asks now.")
+            case "feed_already_answered":
+                failure = Failure(title: "Already answered",
+                                  message: "This card has an answer already, from another device or a moment ago. Yours was not sent.")
+            default:
+                failure = Failure(message: error.message)
+            }
+        } catch {
+            // No word from the machine: the answer may have been saved all the same.
+            failure = Failure(message: error.localizedDescription)
+        }
+        // Nothing is written onto the card here. What the answer left behind (a kept answer
+        // waiting for its asker, a reply file, another question under the id, nothing) is
+        // what the machine lists next, and until it has listed, the asking takes no other
+        // answer. A listing already on its way is from before, and is dropped.
+        generation += 1
+        unsettled[machine, default: []].append(Unsettled(asking: asking, id: entry.id, since: readingsBegun, answered: answered))
+        if answered {
+            let waiting = pending.filter { $0.asking == asking || !sending.contains($0.asking) }
+            self.answered = Answered(asking: asking, next: FeedCards.next(after: entry.id, in: waiting)?.asking)
+        }
+        await load(fresh: true)
+    }
+
+    /// The answer to a card of a herdr without states, as it has always been sent: the card
+    /// is written on at once as answered and read, and the feed is read again.
+    private func sendAsBefore(_ choice: Choice, to client: HerdrClient) async {
+        let entry = choice.entry
+        let asking = entry.asking
+        sending.insert(asking)
+        defer { sending.remove(asking) }
         do {
             let output = try await client.feedAct(source: entry.source, id: entry.cardID,
                                                   action: choice.action?.id, text: choice.text)
             generation += 1
-            let next = FeedCards.next(after: entry.id, in: pending)?.id
-            let reply = FeedReply(action: choice.action?.id, text: choice.text, at: Date())
-            if let index = entries.firstIndex(where: { $0.id == entry.id }) {
-                entries[index].reply = reply
+            // The card that was answered, byte for byte: still listed under its asking, by an
+            // older herdr, reading as it did. A card rewritten under its id meanwhile is not
+            // written on; the reading below says what it is.
+            let same: (FeedEntry) -> Bool = { $0.asking == asking && $0.state == nil && $0.shown == entry.shown }
+            guard let index = entries.firstIndex(where: same) else {
+                await load(fresh: true)
+                return
             }
+            let next = FeedCards.next(after: entry.id, in: pending)?.asking
+            let reply = FeedReply(action: choice.action?.id, text: choice.text, at: Date())
+            entries[index].reply = reply
             // Into what the machine served too, which `merge` rebuilds from and the cache
             // keeps: a refresh that fails or loses the race must not reopen the question.
-            if let machine = entry.machine,
-               let index = machines[machine]?.entries.firstIndex(where: { $0.id == entry.id }) {
+            if let machine = entry.machine, let index = machines[machine]?.entries.firstIndex(where: same) {
                 machines[machine]?.entries[index].reply = reply
                 machines[machine]?.readAt = Date()
                 saveCache()
             }
             badge()
-            outputs[entry.id] = output
+            outputs[asking] = output
             setRead([entry], true)
-            answered = Answered(id: entry.id, next: next)
+            answered = Answered(asking: asking, next: next)
         } catch let error as APIError {
             // The reader offers a written reply on every card. A herdr from before that
             // takes text only on a card that asked for it, and says so in these words.
-            failure = error.message == "the card takes no text"
+            failure = Failure(message: error.message == "the card takes no text"
                 ? "The herdr on the feed machine is too old to take a written reply to this card. Update herdr there, or clear the reply and pick one of the card's choices."
-                : error.message
+                : error.message)
         } catch {
-            failure = error.localizedDescription
+            failure = Failure(message: error.localizedDescription)
         }
         await load()
     }
 
     /// An answered card is read, on every device, whatever was marked.
     func isRead(_ entry: FeedEntry) -> Bool { entry.reply != nil || readIDs.contains(entry.id) }
-    func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.id == entry.id } }
+    func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.asking == entry.asking } }
 
     func setRead(_ entries: [FeedEntry], _ read: Bool) {
         for entry in entries {
@@ -508,7 +715,7 @@ final class FeedStore: ObservableObject {
 
     func toggleStar(_ entry: FeedEntry) {
         if isStarred(entry) {
-            starred.removeAll { $0.id == entry.id }
+            starred.removeAll { $0.asking == entry.asking }
         } else {
             starred.append(entry)
         }
@@ -522,7 +729,7 @@ final class FeedStore: ObservableObject {
 /// the timeline picker (all, starred, one source).
 struct FeedView: View {
     @ObservedObject private var store = FeedStore.shared
-    @State private var path: [String] = []
+    @State private var path: [FeedPage] = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -532,24 +739,29 @@ struct FeedView: View {
             }
             .background(Palette.ground)
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: String.self) { id in
-                // Keyed by the card: a push that opens a card while another is being read
-                // replaces the path's one element, and without the key the reader on screen
-                // keeps its state, and so the card it had.
-                // ponytail: keyed by the path's element, which the reader's own paging does
-                // not change. Opened on A and paged to B, a push for A leaves B on screen;
-                // move the paging into the path if that ever matters.
-                FeedReaderView(entryID: id).id(id)
+            .navigationDestination(for: FeedPage.self) { page in
+                // Keyed by the page: a notification tapped while another card is being read,
+                // or tapped again, replaces the path's one element with a page of its own,
+                // and without the key the reader on screen keeps its state, and so the card
+                // it had.
+                FeedReaderView(page: page).id(page)
             }
         }
-        .onChange(of: store.opening, initial: true) { _, card in
-            guard let card else { return }
+        .onChange(of: store.opening, initial: true) { _, opening in
+            guard let opening else { return }
             store.opening = nil
-            // A push names the card `source/id`; the timeline names it by its machine too.
-            // "" (a Live Activity tap that names no card) closes any open reader, so the
-            // unanswered cards on top of the timeline show rather than an old card.
-            path = card.isEmpty ? [] : [store.entry(id: card)?.id ?? card]
-            if card.isEmpty, !store.filter.isTimeline { store.filter = .all }
+            if opening.card.isEmpty {
+                // A Live Activity tap that names no card closes any open reader, so the
+                // unanswered cards on top of the timeline show rather than an old card.
+                path = []
+                if !store.filter.isTimeline { store.filter = .all }
+            } else {
+                // The page is opened by what the notification carries, not by whichever card
+                // the phone holds under that name now: it finds its card itself, by what the
+                // machines list from now on (`FeedReaderView`).
+                path = [FeedPage(link: store.link(opening))]
+                return
+            }
             Task { await store.load() }
         }
         .modifier(FeedAnswerPrompts(shown: path.isEmpty))
@@ -630,13 +842,14 @@ struct FeedView: View {
 
     private var timeline: some View {
         let pending = store.pending
+        let waiting = store.waiting
         let entries = store.visible
         return List {
             if !pending.isEmpty {
                 Section {
-                    ForEach(pending) { entry in
-                        FeedAskCard(entry: entry, sending: store.sending.contains(entry.id),
-                                    onOpen: { path.append(entry.id) },
+                    ForEach(pending, id: \.asking) { entry in
+                        FeedAskCard(entry: entry, sending: store.sending.contains(entry.asking),
+                                    onOpen: { path.append(FeedPage(asking: entry.asking)) },
                                     onChoose: { store.choose(entry, $0, text: nil) })
                             .listRowBackground(Palette.ground)
                             .listRowSeparator(.hidden)
@@ -646,18 +859,27 @@ struct FeedView: View {
                     sectionHeader("Needs you", tint: Palette.waiting)
                 }
             }
+            if !waiting.isEmpty {
+                Section {
+                    ForEach(waiting, id: \.asking) { entry in row(entry) }
+                } header: {
+                    sectionHeader("Waiting for the asker", tint: Palette.textDim)
+                        .accessibilityIdentifier("feed-waiting")
+                }
+            }
             // Answered cards are in the order of the answers, so under the day of the answer.
             ForEach(days(entries, by: store.filter == .answered ? { $0.reply?.at } : { $0.date }), id: \.day) { day in
                 Section {
-                    ForEach(day.entries) { entry in row(entry) }
+                    ForEach(day.entries, id: \.asking) { entry in row(entry) }
                 } header: {
                     sectionHeader(day.day, tint: Palette.textFaint)
                 }
             }
             if entries.isEmpty {
                 Text(store.filter == .starred ? "Star an item to keep it here."
-                     : store.filter == .answered ? "A card you answer stays here for 30 days."
-                     : store.hiddenReadCount > 0 || !pending.isEmpty ? "All caught up." : "Nothing here yet.")
+                     : store.filter == .answered ? "A card you answer stays here for 30 days from your answer. Where its herdr keeps receipts it stays until its asker reports done, and 30 days from then."
+                     : store.hiddenReadCount > 0 || !pending.isEmpty || !waiting.isEmpty ? "All caught up."
+                     : "Nothing here yet.")
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
                     .listRowBackground(Palette.ground)
@@ -712,8 +934,8 @@ struct FeedView: View {
     private func row(_ entry: FeedEntry) -> some View {
         let read = store.isRead(entry)
         let starred = store.isStarred(entry)
-        return Button { path.append(entry.id) } label: {
-            FeedRow(entry: entry, read: read, starred: starred, output: store.outputs[entry.id])
+        return Button { path.append(FeedPage(asking: entry.asking)) } label: {
+            FeedRow(entry: entry, read: read, starred: starred, output: store.outputs[entry.asking])
         }
         .buttonStyle(.plain)
         .listRowBackground(Palette.ground)
@@ -823,11 +1045,11 @@ private struct FeedAnswerPrompts: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) {}
             }
-            .alert("Couldn't send",
+            .alert(Text(verbatim: store.failure?.title ?? ""),
                    isPresented: Binding(get: { shown && store.failure != nil }, set: { if !$0 { store.failure = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text(verbatim: store.failure ?? "")
+                Text(verbatim: store.failure?.message ?? "")
             }
     }
 }
@@ -883,6 +1105,12 @@ private func feedTime(_ date: Date) -> String {
     Calendar.current.isDateInToday(date)
         ? date.formatted(date: .omitted, time: .shortened)
         : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+}
+
+/// How long ago, in a few letters: "12 min. ago".
+private func feedAgo(_ date: Date) -> String {
+    // A machine's clock a little ahead of the phone's must not read "in 5 sec.".
+    min(date, Date()).formatted(.relative(presentation: .named, unitsStyle: .abbreviated))
 }
 
 /// The preview line under a card's title: its summary, or its body as plain text.
@@ -982,29 +1210,67 @@ private struct FeedActionButtons: View {
 }
 
 /// Under a settled card's preview: the owner's answer and what came of it, or that it expired.
+/// For an answer its herdr keeps until the asker confirms: whether the asker has said what it
+/// did with it, and what it said.
 private struct FeedStatusLine: View {
     let entry: FeedEntry
     let output: String?
+    /// Nil on the card's own page, where the asker's words are shown whole.
+    var lines: Int? = 3
 
     var body: some View {
+        // Still with the asker: how long ago the answer went stands on the line below.
+        let unconfirmed = entry.state == .answeredWaiting || entry.state == .overdue
+        let answered = entry.reply?.at.map(feedAgo).map { " · answered " + $0 } ?? ""
         // The answer, what came of it, and when the owner gave it: also under a card whose
         // publisher has since written its outcome.
+        // What the machine says is wrong with the card: why it has no buttons.
+        if let problem = entry.problem {
+            line("exclamationmark.triangle.fill", problem, Palette.died)
+        }
         if let answer = entry.replySummary {
+            // What the source's program printed as it took the answer: from this answer's
+            // own request, or as the machine keeps it with the answer.
             line("arrowshape.turn.up.left.fill",
-                 [[answer, output].compactMap { $0 }.joined(separator: " — "), entry.reply?.at.map(feedTime)]
+                 [[answer, entry.wake == nil ? output : entry.wake?.output].compactMap { $0 }.joined(separator: " — "),
+                  unconfirmed ? nil : entry.reply?.at.map(feedTime)]
                     .compactMap { $0 }.joined(separator: " · "),
                  Palette.textDim)
         }
+        switch entry.state {
+        case .answeredWaiting:
+            line("hourglass", "Waiting for the asker" + answered, Palette.textDim)
+        case .overdue:
+            line("exclamationmark.circle.fill", "No confirmation for 15+ min" + answered, Palette.waiting)
+        case .failed:
+            line("xmark.octagon.fill", receipt("Not done"), Palette.died)
+        case .done:
+            line("checkmark.circle.fill", receipt("Done"), Palette.done)
+        default:
+            EmptyView()
+        }
+        // Waking the source's program with the answer has not worked so far. It is a note:
+        // the asker may still fetch the answer itself.
+        if entry.isWaitingForAsker, let note = entry.wake?.note {
+            line("bell.slash", note, Palette.textFaint)
+        }
         if let outcome = entry.outcome {
             line("checkmark.circle.fill", outcome, Palette.done)
-        } else if entry.replySummary == nil, entry.asks, entry.isExpired() {
+        } else if entry.state == .expired || (entry.replySummary == nil && entry.asks && entry.isExpired()) {
             line("clock", "Expired", Palette.textFaint)
         }
     }
 
+    /// "Not done (league-judge, 1:48 PM): <what the asker reported>".
+    private func receipt(_ lead: String) -> String {
+        guard let receipt = entry.receipt else { return lead }
+        let who = [receipt.by, receipt.date.map(feedTime)].compactMap { $0 }.filter { !$0.isEmpty }
+        return lead + (who.isEmpty ? "" : " (" + who.joined(separator: ", ") + ")") + ": " + receipt.text
+    }
+
     private func line(_ icon: String, _ text: String, _ tint: Color) -> some View {
         Label {
-            Text(verbatim: text).lineLimit(3)
+            Text(verbatim: text).lineLimit(lines)
         } icon: {
             Image(systemName: icon).font(.system(size: 12))
         }
@@ -1029,15 +1295,17 @@ private struct FeedRow: View {
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 4) {
                 FeedMeta(entry: entry, starred: starred)
+                // An answer still with its asker is read, and not yet behind the owner.
+                let dim = read && !entry.isWaitingForAsker
                 Text(verbatim: entry.title)
                     .font(Typography.app(17, .semibold))
-                    .foregroundStyle(read ? Palette.textDim : Palette.text)
+                    .foregroundStyle(dim ? Palette.textDim : Palette.text)
                     .lineLimit(3)
                 let preview = feedPreview(entry)
                 if !preview.isEmpty, preview != entry.title {
                     Text(verbatim: preview)
                         .font(Typography.app(15))
-                        .foregroundStyle(read ? Palette.textFaint : Palette.textDim)
+                        .foregroundStyle(dim ? Palette.textFaint : Palette.textDim)
                         .lineLimit(3)
                 }
                 FeedStatusLine(entry: entry, output: output)
@@ -1051,14 +1319,40 @@ private struct FeedRow: View {
     }
 }
 
+/// One page of the reader, as the Feed's navigation path holds it.
+struct FeedPage: Hashable {
+    /// From a row: the asking the row showed. The page is that asking's, not whichever card
+    /// has its id when the page appears.
+    var asking: FeedAsking?
+    /// From a notification: what it named. Such a page is to read (`FeedCards.match`).
+    var link: FeedStore.Link?
+}
+
 /// One card, full screen: its markdown body, and for a question the answer bar (text field
 /// and buttons) at the bottom. Star and up/down to the neighbouring cards are in the bottom
 /// bar. Opening it marks it read. Once its answer is sent it shows the next card that waits
 /// for the owner, or goes back to the timeline when none does.
+///
+/// A page is one asking's (`FeedAsking`) and never becomes another's by itself: it goes on
+/// to the answer kept for its asking, and when that asking leaves the feed (the card was
+/// asked again, or withdrawn) it keeps what it showed, takes no answer and points to the
+/// Feed. Only the owner moves it, with the bottom bar's arrows.
+///
+/// A page opened by a notification is no asking's and takes no answer, on any herdr: a
+/// notification names a card and no machine (`FeedCards.match`). It shows the card to read
+/// and points to the Feed. The answer bar is drawn for `pinned` alone, which only a row of
+/// the Feed sets.
 struct FeedReaderView: View {
     @ObservedObject private var store = FeedStore.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var entryID: String
+    /// The asking this page is of: the row's it was opened from, then whichever the owner
+    /// pages to. Nil on a notification's page, for good.
+    @State private var pinned: FeedAsking?
+    /// The notification that opened the page.
+    private let link: FeedStore.Link?
+    /// The card as its machine last listed it, for when it leaves the feed.
+    @State private var last: FeedEntry?
+    /// The reply being written to `pinned`. The answer bar shows for no other asking.
     @State private var text = ""
     @FocusState private var typing: Bool
     /// The reading size the owner set for Chat applies to a card too.
@@ -1066,15 +1360,67 @@ struct FeedReaderView: View {
     /// The agent whose page is open over the card, to ask about it.
     @State private var asking: FeedAskTarget?
 
-    init(entryID: String) {
-        _entryID = State(initialValue: entryID)
+    init(page: FeedPage) {
+        _pinned = State(initialValue: page.asking)
+        link = page.link
+    }
+
+    /// Why the page takes no answer, and whether it points to the Feed. Without a text the
+    /// page says nothing: there is nothing on it to answer.
+    private struct Doubt: Equatable {
+        var text = ""
+        var checking = false
+        var toFeed = true
+    }
+
+    /// What the page shows: the card, and when it must take no answer, why.
+    private var shown: (entry: FeedEntry?, doubt: Doubt?) {
+        if let pinned {
+            if let entry = store.entry(pinned) { return (entry, nil) }
+            // No longer listed: the copy a star keeps, or from a herdr with states the card
+            // as it was last listed (an older herdr's card is gone from the page, as ever).
+            return unlisted(store.starred.first { $0.asking == pinned } ?? last.flatMap { $0.state == nil ? nil : $0 })
+        }
+        guard let link else { return (nil, nil) }
+        // A notification's page: whatever card is found for it is to read.
+        let match = store.match(link)
+        if match.doubt == .gone, !store.hasRead(since: link) {
+            return (nil, Doubt(text: "Checking which card this notification is about…", checking: true))
+        }
+        // Nothing to answer on it: just the card.
+        if let entry = match.entry, !entry.isPending(), match.doubt != .gone { return (entry, Doubt()) }
+        switch match.doubt {
+        case .origin:
+            return (match.entry, Doubt(text: "A notification does not say which machine it is from, so this page takes no answer. Open the Feed to answer."))
+        case .gone:
+            return (match.entry, Doubt(text: "The question this notification was about is not in the feed now: it was asked again or withdrawn, or its machine could not be read. Open the Feed to see what waits."))
+        case .several:
+            return (nil, Doubt(text: "More than one card fits this notification. Open the Feed to answer the one you mean."))
+        }
+    }
+
+    /// A card no machine lists now: to read. A question among them takes no answer, since
+    /// what its id asks by now, if anything, is not what is shown.
+    private func unlisted(_ copy: FeedEntry?) -> (entry: FeedEntry?, doubt: Doubt?) {
+        guard let copy, copy.isPending() else { return (copy, nil) }
+        return (copy, Doubt(text: "This card is no longer in the feed as it is shown here: it was asked again, or withdrawn. Open the Feed to see what waits."))
+    }
+
+    /// Back to the timeline, where every card that waits is listed as its machine has it.
+    private var toFeed: some View {
+        Button("Open the Feed") { store.opening = .init(card: "") }
+            .font(Typography.app(15).weight(.semibold))
+            .foregroundStyle(Palette.brand)
     }
 
     var body: some View {
-        let entry = store.entry(id: entryID)
-        // A question pages through the other questions; anything else through the timeline.
-        let list = entry?.isPending() == true ? store.pending : store.visible
-        let index = list.firstIndex { $0.id == entry?.id }
+        let (entry, doubt) = shown
+        // A question pages through the other questions, an answer its asker has yet to confirm
+        // through the others like it; anything else through the timeline.
+        let list = [store.pending, store.waiting].first { $0.contains { $0.id == entry?.id } } ?? store.visible
+        // A notification's page is not a place in the Feed's lists: it does not page on to
+        // cards that take answers.
+        let index = pinned == nil ? nil : list.firstIndex { $0.id == entry?.id }
         Group {
             if let entry {
                 ScrollView {
@@ -1086,16 +1432,24 @@ struct FeedReaderView: View {
                 // (one width for all three), and its edges drag the same way.
                 .conversationColumnResizer(.feed)
                 .safeAreaInset(edge: .bottom) {
-                    if entry.isPending() { answerBar(entry) }
+                    if let doubt {
+                        if !doubt.text.isEmpty { doubtBar(doubt) }
+                    } else if entry.asking == pinned, entry.isPending() {
+                        answerBar(entry)
+                    }
                 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
-            } else if store.legacyMatches(entryID).count > 1 {
-                Text("More than one machine has a card by this name. Open it from the timeline.")
-                    .font(Typography.app(15))
-                    .foregroundStyle(Palette.textDim)
-                    .multilineTextAlignment(.center)
-                    .padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let doubt, !doubt.text.isEmpty {
+                VStack(spacing: 14) {
+                    if doubt.checking { ProgressView() }
+                    Text(doubt.text)
+                        .font(Typography.app(15))
+                        .foregroundStyle(Palette.textDim)
+                        .multilineTextAlignment(.center)
+                    if doubt.toFeed { toFeed }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.loading {
                 // A new card's push opens it before the phone has fetched it.
                 ProgressView()
@@ -1135,16 +1489,40 @@ struct FeedReaderView: View {
         // On the page, not on the Feed's stack: in the split layout what is attached to the
         // stack does not present while a card is pushed.
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
-        .onAppear { if let entry { store.setRead([entry], true) } }
+        .onAppear { if let entry, doubt == nil { store.setRead([entry], true) } }
+        .onChange(of: pinned.flatMap { store.entry($0) }, initial: true) { _, listed in
+            if let listed { last = listed }
+        }
+        // A reply is for the card as it read while it was written: a card that reads
+        // otherwise now (one without a generation, rewritten under its id) starts empty.
+        .onChange(of: entry?.shown) { _, _ in text = "" }
         .onChange(of: store.answered) { _, answered in
-            guard let answered, answered.id == entry?.id else { return }
+            guard let answered, answered.asking == pinned else { return }
             store.answered = nil
-            if let next = answered.next.flatMap({ store.entry(id: $0) }) {
+            if let next = answered.next.flatMap({ store.entry($0) }) {
                 show(next)
             } else {
                 dismiss()
             }
         }
+    }
+
+    /// In the answer bar's place on a page that takes no answer: why, and the way to the Feed.
+    private func doubtBar(_ doubt: Doubt) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                if doubt.checking { ProgressView().controlSize(.small) }
+                Text(doubt.text)
+                    .font(Typography.app(14))
+                    .foregroundStyle(Palette.textDim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if doubt.toFeed { toFeed }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Palette.ground)
     }
 
     private func article(_ entry: FeedEntry) -> some View {
@@ -1170,7 +1548,7 @@ struct FeedReaderView: View {
                 ChatMarkdownView(markdown: entry.body, tone: .article)
                     .padding(.top, 18)
             }
-            FeedStatusLine(entry: entry, output: store.outputs[entry.id])
+            FeedStatusLine(entry: entry, output: store.outputs[entry.asking], lines: nil)
                 .padding(.top, 18)
         }
         .textSelection(.enabled)
@@ -1199,7 +1577,7 @@ struct FeedReaderView: View {
     /// order to say something else. A button sends the text along with it.
     private func answerBar(_ entry: FeedEntry) -> some View {
         let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sending = store.sending.contains(entry.id)
+        let sending = store.sending.contains(entry.asking)
         let placeholder = entry.input.flatMap { $0.isEmpty ? nil : $0 } ?? "Reply"
         let ask: (() -> Void)? = FeedAskTarget(entry).map { target in
             return {
@@ -1256,7 +1634,8 @@ struct FeedReaderView: View {
     }
 
     private func show(_ next: FeedEntry) {
-        entryID = next.id
+        pinned = next.asking
+        last = nil
         text = ""
         store.setRead([next], true)
     }

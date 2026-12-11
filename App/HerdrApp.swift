@@ -40,8 +40,10 @@ struct HerdrApp: App {
                         GuestInviteRouter.shared.open(url.absoluteString)
                         return
                     }
-                    // A Live Activity tap: the Feed card it counts, or the Feed tab.
+                    // A Live Activity tap: the Feed tab. A feed link that names a card opens
+                    // it as a notification's tap does, to read.
                     if let card = AgentActivityDeepLink.feedCard(from: url) {
+                        PushCenter.shared.pendingFeedGeneration = AgentActivityDeepLink.feedGeneration(from: url)
                         PushCenter.shared.pendingFeed = card
                         return
                     }
@@ -2395,8 +2397,9 @@ struct TerminalHomeView: View {
         // so reopening it later is instant).
         frontID = nil
         // "" is the Feed timeline itself (a Live Activity tap without a card).
-        FeedStore.shared.opening = push.pendingFeed
+        FeedStore.shared.opening = push.pendingFeed.map { .init(card: $0, generation: push.pendingFeedGeneration) }
         push.pendingFeed = nil
+        push.pendingFeedGeneration = nil
         select(.feed)
     }
 

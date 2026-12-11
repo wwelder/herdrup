@@ -414,9 +414,11 @@ public actor HerdrClient {
         }
     }
 
+    /// A nil field is left out, so a herdr from before `generation` never sees it.
     private struct FeedActParams: Encodable {
         let source: String
         let id: String
+        let generation: String?
         let action: String?
         let text: String?
     }
@@ -429,7 +431,17 @@ public actor HerdrClient {
     /// source's `on-reply` script printed. THROWS `APIError` when herdr refuses the answer
     /// (`feed_already_answered`, `feed_expired`, …) or the script failed.
     public func feedAct(source: String, id: String, action: String?, text: String?) async throws -> String? {
-        try await call("feed.act", FeedActParams(source: source, id: id, action: action, text: text),
+        try await feedAnswer(source: source, id: id, generation: nil, action: action, text: text)
+    }
+
+    /// `feedAct` for a card with a `FeedQuestion`, on a herdr with receipts. `generation` is
+    /// that question's, of the card as the owner saw it: herdr refuses the answer
+    /// (`feed_card_changed`) when the card has been asked again since. Nil sends what
+    /// `feedAct` sends. A name of its own, so `feedAct` stays the one function it was.
+    public func feedAnswer(source: String, id: String, generation: String?, action: String?,
+                           text: String?) async throws -> String? {
+        try await call("feed.act",
+                       FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
                        as: FeedActResult.self).output
     }
 
@@ -447,9 +459,14 @@ public actor HerdrClient {
     /// Tells the machine the owner has read these cards, or has not (`feed.mark`), so every
     /// device that lists its feed shows the same. THROWS on a herdr that keeps no read marks.
     public func feedMark(_ cards: [(source: String, id: String)], read: Bool) async throws {
-        _ = try await call("feed.mark",
-                           FeedMarkParams(cards: cards.map { .init(source: $0.source, id: $0.id) }, read: read),
-                           as: FeedMarkResult.self)
+        // herdr takes 1000 cards a request. A mark is the same sent twice, so when a later
+        // request fails the caller sends them all again.
+        for start in stride(from: 0, to: cards.count, by: 1000) {
+            let batch = cards[start..<min(start + 1000, cards.count)]
+            _ = try await call("feed.mark",
+                               FeedMarkParams(cards: batch.map { .init(source: $0.source, id: $0.id) }, read: read),
+                               as: FeedMarkResult.self)
+        }
     }
 
     private struct FeedPendingResult: Decodable {

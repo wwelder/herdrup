@@ -212,6 +212,13 @@ enum AgentActivityDeepLink {
         return String(components.path.dropFirst())
     }
 
+    /// Which asking of that card a feed link means (`?generation=`), when it says: a card id
+    /// in a source with receipts can be asked again. A link stands in for a notification's
+    /// `feed_generation` here; the Live Activity's own link names no card.
+    static func feedGeneration(from url: URL) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "generation" }?.value
+    }
+
     /// `session` names the herdr session the pane lives in (pane ids repeat across
     /// sessions); nil is whichever session the app is on.
     static func url(agentID: String?, session: String? = nil) -> URL {

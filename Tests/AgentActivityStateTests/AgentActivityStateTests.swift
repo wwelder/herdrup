@@ -39,6 +39,10 @@ final class AgentActivityStateTests: XCTestCase {
         XCTAssertEqual(AgentActivityDeepLink.feedCard(from: AgentActivityDeepLink.feedURL(card: nil)), "",
                        "without a card the tap opens the Feed tab")
         XCTAssertNil(AgentActivityDeepLink.feedCard(from: AgentActivityDeepLink.url(agentID: "w1-2")))
+        let asked = URL(string: "herdrup://feed/fleet/q-mini2-batch?generation=g-7")!
+        XCTAssertEqual(AgentActivityDeepLink.feedCard(from: asked), "fleet/q-mini2-batch")
+        XCTAssertEqual(AgentActivityDeepLink.feedGeneration(from: asked), "g-7", "a link can name the asking it means")
+        XCTAssertNil(AgentActivityDeepLink.feedGeneration(from: AgentActivityDeepLink.feedURL(card: card)))
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"pendingCards":2}"#).pendingCards, 2,
                        "herdr's push carries the unanswered Feed cards")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"apm":4.6}"#).apm, 4.6,
