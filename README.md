@@ -66,7 +66,7 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   agent that asked reports what it did with the answer (highlighted after 15 minutes without a report; in red with the agent's words
   when it reports that it could not, and still waiting). The agent's "done" then stays with the
   card in the timeline, for 30 days from that report. Every other card (a `herdr feed ask`
-  question without `--wait`, a question posted before its source had that file), and every card
+  question without `--wait`, a card its source posted as one without receipts), and every card
   of an older herdr, is answered as before and kept for 30 days from the answer. An answer only goes to a card as its machine lists it
   now and as it read when you tapped. A page whose card was asked again turns read-only and
   points to the Feed. A tapped notification opens its card to read and points to the Feed as
