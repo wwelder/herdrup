@@ -128,6 +128,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case .guest(let route): PushCenter.shared.tappedGuest(route)
         case .ownerFeed(let card):
             PushCenter.shared.pendingFeedGeneration = PushTapTarget.feedGeneration(userInfo)
+            PushCenter.shared.pendingFeedByID = false
             PushCenter.shared.pendingFeed = card
         case .ownerPane(let paneID, let session): PushCenter.shared.tapped(paneID: paneID, session: session)
         case .droppedGuest, .none: break

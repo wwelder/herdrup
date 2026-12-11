@@ -67,10 +67,12 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   when it reports that it could not, and still waiting). The agent's "done" then stays with the
   card in the timeline, for 30 days from that report. Every other card, a `herdr feed ask`
   question without `--wait` among them, and every card of an older herdr, is answered as before
-  and kept for 30 days from the answer. An answer only goes to a card as its machine lists it:
-  a page whose card was asked again, and a notification that does not fit exactly one listed
-  card (a saved machine could not be read, or two machines list it), open to read and point
-  to the Feed.
+  and kept for 30 days from the answer. An answer only goes to a card as its machine lists it
+  now and as it read when you tapped. A page whose card was asked again turns read-only and
+  points to the Feed. On a herdr that reports card states, a tapped notification or Live
+  Activity opens the card to read and points to the Feed as well: a notification names no
+  machine, so its page takes no answer. With older herdr on every machine a tap opens the card
+  to answer, as before.
 - **omp Chat view** — an omp agent's page opens as a conversation read from its session file:
   your prompts as bubbles, its replies in rendered markdown, its thinking and tool steps folded
   into one expandable line, notes, the current checklist and questions you answer with a tap

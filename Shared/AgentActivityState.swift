@@ -196,13 +196,23 @@ struct AgentActivityState: Codable, Hashable {
 enum AgentActivityDeepLink {
     private static let fallback = URL(string: "herdrup://agents")!
 
-    /// `herdrup://feed/<card>`, or the Feed tab itself when `card` is nil.
+    /// `herdrup://feed/<card>?by=id`, or the Feed tab itself when `card` is nil. `card` is a
+    /// card's id as the app holds it, machine and all, and `by=id` says so: without it a
+    /// feed link names a card as a notification does, `source/id` and no machine.
     static func feedURL(card: String?) -> URL {
         var components = URLComponents()
         components.scheme = "herdrup"
         components.host = "feed"
-        if let card, !card.isEmpty { components.path = "/" + card }
+        if let card, !card.isEmpty {
+            components.path = "/" + card
+            components.queryItems = [URLQueryItem(name: "by", value: "id")]
+        }
         return components.url ?? URL(string: "herdrup://feed")!
+    }
+
+    /// Whether a feed link is the app's own, naming a card by its id (`feedURL`).
+    static func feedNamesID(from url: URL) -> Bool {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "by" && $0.value == "id" } ?? false
     }
 
     /// Nil when `url` is not a feed link; "" for the Feed tab; otherwise the card's id.

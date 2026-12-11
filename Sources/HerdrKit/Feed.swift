@@ -205,23 +205,23 @@ public struct FeedAsking: Hashable, Sendable {
     }
 }
 
-/// What a link that names a card without its machine (a notification, a Live Activity)
-/// may open (`FeedCards.match`).
+/// What a tapped link (a notification, the Live Activity) opens (`FeedCards.match`).
 public enum FeedLinkMatch: Equatable, Sendable {
-    /// The one listed card the link means. Its page is that asking's, to answer like any.
+    /// The one card the link means. Its page is that asking's, to answer like any.
     case exact(FeedEntry)
-    /// Not known for certain: the card the owner may read meanwhile, if one stands out,
-    /// and why. Its page takes no answer.
+    /// Not known to be the card the link means: the card the owner may read, if one
+    /// stands out, and why its page takes no answer.
     case inexact(FeedEntry?, Doubt)
 
     public enum Doubt: Equatable, Sendable {
-        /// Not every machine has listed its feed since the link was tapped.
-        case unread
-        /// Every machine has, and none lists the asking the link names.
+        /// One listed card is the announced asking, and the link cannot say that it is
+        /// that machine's.
+        case origin
+        /// No listed card is the asking the link names.
         case gone
         /// More than one listed card fits.
         case several
-        /// The link names no asking, and the card of that name is one of several askings.
+        /// The link names no asking, and the card cannot be told by its name alone.
         case unnamed
     }
 }
@@ -288,6 +288,14 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// The asking this card is of (`FeedAsking`): the same for a question and for the answer
     /// kept for it, another for the same id asked again. A card without a `question` is
     /// its own.
+    /// What the card asks, as the owner reads and answers it: title, body, the reply's
+    /// prompt, the confirmation and the choices, as bytes. An answer is for the card that
+    /// read like this; a card without a generation that is rewritten under its id reads
+    /// otherwise, and only this tells.
+    public var shown: [[UInt8]] {
+        ([title, body, input ?? "\u{0}", confirm ?? "\u{0}"] + actions.flatMap { [$0.id, $0.label] }).map { Array($0.utf8) }
+    }
+
     public var asking: FeedAsking {
         FeedAsking(machine: machine, source: source, question: question?.id ?? cardID,
                    generation: question?.generation)
@@ -337,43 +345,36 @@ public enum FeedCards {
             receipt: file.receipt, wake: file.wake, problem: file.error)
     }
 
-    /// The cards named `name`, compared byte for byte: `source/id`, which carries no
-    /// machine, or a card's own id. `live` are the cards of that name themselves, `kept`
-    /// the answers kept for a question of that name.
-    private static func named(_ name: String, in entries: [FeedEntry]) -> (live: [FeedEntry], kept: [FeedEntry]) {
-        let bytes = Array(name.utf8)
-        func means(_ entry: FeedEntry, _ card: String) -> Bool {
-            Array(card.utf8) == bytes || entry.machine.map { Array(($0 + "|" + card).utf8) } == bytes
+    /// What a tapped link opens. `card` is the name it carries: for a notification
+    /// `source/id` as its herdr wrote it, for the app's own link (`byID`, the Live Activity's)
+    /// a card's id, machine and all. `generation` is the asking a herdr with receipts
+    /// announced (`feed_generation`). Names and generations are compared byte for byte.
+    ///
+    /// The result is `exact`, a page that takes an answer, only where no herdr reports
+    /// states, as it always was there: the app's own link opens the card of that id, a
+    /// notification the one card of that name. That is an older herdr's behaviour kept as
+    /// it is, with the doubt it always had (a notification names no machine).
+    ///
+    /// Anything a herdr with states is part of is `inexact`, a page to read: a notification
+    /// names an asking and no machine, so a listed card of that asking may be another
+    /// machine's (two machines asked it and one withdrew, or the sender is no longer
+    /// saved); the announced asking may be gone (asked again, withdrawn); a link without a
+    /// generation cannot tell a card from the next under its name. The owner answers from
+    /// the Feed, where each card is the one its machine lists.
+    public static func match(_ card: String, generation: String?, byID: Bool = false, in entries: [FeedEntry]) -> FeedLinkMatch {
+        let name = Array(card.utf8)
+        if byID {
+            guard let entry = entries.first(where: { Array($0.id.utf8) == name }) else { return .inexact(nil, .gone) }
+            return entry.state == nil ? .exact(entry) : .inexact(entry, .unnamed)
         }
-        return (entries.filter { means($0, $0.legacyID) },
-                entries.filter { entry in entry.answeredQuestion.map { means(entry, $0) } ?? false })
-    }
-
-    /// What a tapped link opens. `card` is the name it carries, `generation` the asking a
-    /// herdr with receipts announced with it (`feed_generation`), `complete` whether every
-    /// machine has listed its feed since the tap.
-    ///
-    /// A link with a generation means one asking, and the phone cannot know whose: the
-    /// link names no machine. It is `exact` only when every machine has been read since
-    /// the tap and exactly one listed card is that asking, as the question while it waits
-    /// or as the answer kept for it. A machine that did not answer, a second card of that
-    /// asking, or none (the id was asked again, or withdrawn) leave it `inexact`: a later
-    /// question under the same id is never taken for the one announced.
-    ///
-    /// A link without a generation is from before receipts (an older herdr, a card without
-    /// a generation, the app's own Live Activity). It opens the one card of that name:
-    /// an older herdr's card as it always did; a card of a herdr with states only when the
-    /// link names its machine too or every machine has been read, since another machine
-    /// may have meant its own card of that name; and never an asking with a generation,
-    /// which such a link cannot tell from the next.
-    public static func match(_ card: String, generation: String?, in entries: [FeedEntry], complete: Bool) -> FeedLinkMatch {
-        let (live, kept) = named(card, in: entries)
+        // A card's own name, a kept answer's included (`source/id/answer`), and the answers
+        // kept for a question of that name.
+        let live = entries.filter { Array($0.legacyID.utf8) == name }
+        let kept = entries.filter { $0.answeredQuestion.map { Array($0.utf8) == name } ?? false }
         guard let generation else {
             guard live.count <= 1 else { return .inexact(nil, .several) }
             if let entry = live.first {
-                guard entry.question == nil else { return .inexact(entry, .unnamed) }
-                let byMachine = Array(entry.legacyID.utf8) != Array(card.utf8)
-                return entry.state == nil || byMachine || complete ? .exact(entry) : .inexact(entry, .unread)
+                return entries.contains { $0.state != nil } ? .inexact(entry, .unnamed) : .exact(entry)
             }
             let answers = answered(kept)
             return answers.isEmpty ? .inexact(nil, .gone) : .inexact(answers.count == 1 ? answers[0] : nil, .unnamed)
@@ -381,10 +382,9 @@ public enum FeedCards {
         let announced = Array(generation.utf8)
         let asked = (live + kept).filter { $0.question.map { Array($0.generation.utf8) == announced } ?? false }
         switch asked.count {
-        case 1: return complete ? .exact(asked[0]) : .inexact(asked[0], .unread)
-        // Not listed: until every machine has been read there is no card to show for it;
-        // after, the one card of that name is what its id asks now, to read.
-        case 0: return complete ? .inexact(live.count == 1 ? live[0] : nil, .gone) : .inexact(nil, .unread)
+        case 1: return .inexact(asked[0], .origin)
+        // Not listed: the one card of that name is what its id asks now.
+        case 0: return .inexact(live.count == 1 ? live[0] : nil, .gone)
         default: return .inexact(nil, .several)
         }
     }
