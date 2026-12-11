@@ -289,65 +289,113 @@ final class FeedTests: XCTestCase {
             machine: machine)
     }
 
-    // A notification from a herdr with receipts names an asking and no machine. Its page is
-    // never one that takes an answer: a listed card of that asking may be another machine's.
-    func testANotificationOfAHerdrWithStatesOpensToReadOnly() throws {
+    // A notification names a card and no machine, whatever herdr sent it. What it opens is a
+    // card to read: `FeedLinkMatch` has no result that takes an answer. From a herdr with
+    // receipts it names an asking too.
+    func testANotificationOpensACardToReadNeverToAnswer() throws {
+        func read(_ entry: FeedEntry?, _ doubt: FeedLinkMatch.Doubt) -> FeedLinkMatch { FeedLinkMatch(entry: entry, doubt: doubt) }
         let first = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
         let second = try asked("A", "q/2222-bb", question: "q", generation: "g2", answered: "2026-12-10T14:00:00Z")
         let waiting = try asked("A", "q", generation: "g3")
         let all = [first, second, waiting]
         // The card to read is the announced asking's: the question while it waits, the answer
         // kept for it afterwards, never the question that has the id now.
-        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: all), .inexact(waiting, .origin))
-        XCTAssertEqual(FeedCards.match("s/q", generation: "g1", in: all), .inexact(first, .origin))
-        XCTAssertEqual(FeedCards.match("s/q/1111-aa", generation: "g1", in: all), .inexact(first, .origin),
+        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: all), read(waiting, .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: "g1", in: all), read(first, .origin))
+        XCTAssertEqual(FeedCards.match("s/q/1111-aa", generation: "g1", in: all), read(first, .origin),
                        "an overdue notification names the kept answer")
         // Asked again before any answer, or withdrawn: what the id asks now, if one card does.
-        XCTAssertEqual(FeedCards.match("s/q", generation: "g0", in: all), .inexact(waiting, .gone))
-        XCTAssertEqual(FeedCards.match("s/gone", generation: "g1", in: all), .inexact(nil, .gone))
+        XCTAssertEqual(FeedCards.match("s/q", generation: "g0", in: all), read(waiting, .gone))
+        XCTAssertEqual(FeedCards.match("s/gone", generation: "g1", in: all), read(nil, .gone))
         // Two machines list that asking under that name: neither.
         let other = try asked("B", "q", generation: "g3")
-        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: all + [other]), .inexact(nil, .several))
-        // Two machines asked it and A, which sent the notification, withdrew: B's card is the
-        // only one listed, and still not known to be the one meant.
-        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: [other]), .inexact(other, .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: all + [other]), read(nil, .several))
+        // Two machines asked it and A, which sent the notification, withdrew (or is asleep,
+        // or no longer saved): B's card is the only one listed, and not known to be the one meant.
+        XCTAssertEqual(FeedCards.match("s/q", generation: "g3", in: [other]), read(other, .origin))
         // A notification never names a machine: `B|s/q` is a source `B|s`, not machine B's card.
-        XCTAssertEqual(FeedCards.match("B|s/q", generation: "g3", in: [other]), .inexact(nil, .gone))
+        XCTAssertEqual(FeedCards.match("B|s/q", generation: "g3", in: [other]), read(nil, .gone))
         XCTAssertEqual(PushTapTarget(userInfo: ["feed": "s/q", "feed_generation": "g1"]), .ownerFeed("s/q"))
         XCTAssertEqual(PushTapTarget.feedGeneration(["feed": "s/q", "feed_generation": "g1"]), "g1")
         XCTAssertNil(PushTapTarget.feedGeneration(["feed": "s/q"]), "a herdr without receipts")
     }
 
-    // A link without a generation opens a page that takes an answer only where no herdr
-    // reports states: there it opens the card as it always did.
-    func testALinkWithoutAnAskingIsExactOnlyWhereNoHerdrHasStates() throws {
+    // Without a generation (an older herdr's notification, or a card that has none) the same
+    // holds, on an older herdr as on one with states: the one card of that name, to read.
+    func testANotificationWithoutAnAskingOpensACardToReadOnAnyHerdr() throws {
+        func read(_ entry: FeedEntry?, _ doubt: FeedLinkMatch.Doubt) -> FeedLinkMatch { FeedLinkMatch(entry: entry, doubt: doubt) }
         func plain(_ machine: String?, _ source: String, _ id: String, state: FeedState? = nil) throws -> FeedEntry {
             try FeedCards.entry(FeedCardFile(source: source, id: id, card: #"{"title":"t","actions":[{"id":"ok","label":"OK"}]}"#,
                                              state: state), machine: machine)
         }
+        // Older herdr on every machine.
         let card = try plain("A", "s", "q")
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card]), .exact(card), "a notification of an older herdr")
-        XCTAssertEqual(FeedCards.match("A|s/q", generation: nil, byID: true, in: [card]), .exact(card), "the Live Activity's link")
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card, try plain("B", "s", "q")]), .inexact(nil, .several))
-        XCTAssertEqual(FeedCards.match("s/nothing", generation: nil, in: [card]), .inexact(nil, .gone))
-        // The two kinds of name are not taken for each other: machine A's source `B|s` and
-        // machine B's source `s` both have a card `q`.
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card]), read(card, .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card, try plain("B", "s", "q")]), read(nil, .several))
+        XCTAssertEqual(FeedCards.match("s/nothing", generation: nil, in: [card]), read(nil, .gone))
+        XCTAssertEqual(FeedCards.match("A|s/q", generation: nil, in: [card]), read(nil, .gone),
+                       "a card's id, machine and all, is not a name a notification carries")
+        // Machine A's source `B|s` and machine B's source `s` both have a card `q`: the name
+        // `B|s/q` is the first one's, byte for byte.
         let piped = try plain("A", "B|s", "q"), bs = try plain("B", "s", "q")
         XCTAssertEqual(piped.legacyID, bs.id)
-        XCTAssertEqual(FeedCards.match("B|s/q", generation: nil, in: [piped, bs]), .exact(piped), "a notification names source/id")
-        XCTAssertEqual(FeedCards.match("B|s/q", generation: nil, byID: true, in: [piped, bs]), .exact(bs), "the app's link names an id")
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, byID: true, in: [bs]), .inexact(nil, .gone))
-        // A herdr with states: to read, whether the card has a generation or not, also for
-        // an older herdr's card beside it (the notification may be the other machine's).
+        XCTAssertEqual(FeedCards.match("B|s/q", generation: nil, in: [piped, bs]), read(piped, .origin))
+        // A herdr with states, a card with or without a generation, an older herdr's card
+        // beside another machine's with states.
         let stated = try plain("A", "s", "q", state: .unanswered)
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [stated]), .inexact(stated, .unnamed))
-        XCTAssertEqual(FeedCards.match("A|s/q", generation: nil, byID: true, in: [stated]), .inexact(stated, .unnamed))
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card, try plain("B", "s", "x", state: .unanswered)]),
-                       .inexact(card, .unnamed))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [stated]), read(stated, .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [card, try plain("B", "s", "x", state: .unanswered)]), read(card, .origin))
         let managed = try asked("A", "q", generation: "g3")
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [managed]), .inexact(managed, .unnamed))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [managed]), read(managed, .origin))
+        // Answered since: the answer kept for it, when there is one.
         let answer = try asked("A", "q/1111-aa", question: "q", generation: "g1", answered: "2026-12-10T13:00:00Z")
-        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [answer]), .inexact(answer, .unnamed))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [answer]), read(answer, .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: nil, in: [answer, try asked("A", "q/2222-bb", question: "q", generation: "g2",
+                                                                                    answered: "2026-12-10T14:00:00Z")]), read(nil, .several))
+    }
+
+    // An answer tapped on a card goes out only when the card's machine lists that very card
+    // now: the same asking and id, reading the same, waiting, listed in this run of the app.
+    func testAnAnswerGoesOnlyToTheCardItsMachineListsAsItWasShown() throws {
+        func plain(_ machine: String, _ json: String = #"{"title":"Pay invoice 41?","actions":[{"id":"ok","label":"Pay"}]}"#,
+                   reply: String? = nil, state: FeedState? = nil, generation: String? = nil) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "s", id: "q", card: json, reply: reply, state: state,
+                                             question: generation.map { FeedQuestion(id: "q", generation: $0) }), machine: machine)
+        }
+        // An older herdr: the card as it is listed, as ever.
+        let shown = try plain("A")
+        XCTAssertTrue(FeedCards.takesAnswer(shown, listed: try plain("A"), machineListed: true))
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A"), machineListed: false),
+                       "what the phone kept from an earlier run: its machine is asleep, or timed out")
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: nil, machineListed: true), "withdrawn, or only a star's copy")
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("B"), machineListed: true), "another machine's card of that name")
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A", #"{"title":"Pay invoice 42?","actions":[{"id":"ok","label":"Pay"}]}"#),
+                                             machineListed: true), "rewritten under its id")
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A", #"{"title":"Pay invoice 41?","actions":[{"id":"ok","label":"Pay","role":"destructive"}]}"#),
+                                             machineListed: true))
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A", reply: #"{"action":"ok","at":"2026-12-10T13:00:00Z"}"#),
+                                             machineListed: true), "answered from another device")
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A", #"{"title":"Pay invoice 41?","outcome":"paid","actions":[{"id":"ok","label":"Pay"}]}"#),
+                                             machineListed: true), "settled by its handler")
+        // The phone's copy is from before the machine's herdr had states. The card it lists
+        // now is another asking once it has a generation; without one it is the same card,
+        // and the answer goes the way the listed card's herdr takes it (`FeedStore.send`).
+        XCTAssertFalse(FeedCards.takesAnswer(shown, listed: try plain("A", state: .unanswered, generation: "g1"), machineListed: true))
+        XCTAssertTrue(FeedCards.takesAnswer(shown, listed: try plain("A", state: .unanswered), machineListed: true))
+        XCTAssertFalse(FeedCards.takesAnswer(try plain("A", state: .unanswered), listed: try plain("A"), machineListed: true),
+                       "shown by a herdr with states, listed without: not answered the old way")
+        // A herdr with states: the asking that was shown, while it waits.
+        let asked = try plain("A", state: .unanswered, generation: "g1")
+        XCTAssertTrue(FeedCards.takesAnswer(asked, listed: try plain("A", state: .unanswered, generation: "g1"), machineListed: true))
+        XCTAssertFalse(FeedCards.takesAnswer(asked, listed: try plain("A", state: .unanswered, generation: "g2"), machineListed: true),
+                       "asked again")
+        XCTAssertFalse(FeedCards.takesAnswer(asked, listed: try plain("B", state: .unanswered, generation: "g1"), machineListed: true),
+                       "two machines with the same asking")
+        XCTAssertFalse(FeedCards.takesAnswer(asked, listed: try plain("A", state: .answeredWaiting, generation: "g1"), machineListed: true))
+        XCTAssertFalse(FeedCards.takesAnswer(asked, listed: try self.asked("A", "q/1111-aa", question: "q", generation: "g1",
+                                                                           answered: "2026-12-10T13:00:00Z"), machineListed: true),
+                       "the answer kept for it is the same asking under another id")
+        XCTAssertFalse(FeedCards.takesAnswer(asked, listed: try plain("A", state: .unanswered, generation: "g1"), machineListed: false))
     }
 
     // An answer is for the card as it read. A card without a generation that is rewritten
@@ -360,7 +408,13 @@ final class FeedTests: XCTestCase {
         let other = try card(#"{"title":"Pay invoice 42?","actions":[{"id":"ok","label":"Pay"}]}"#)
         XCTAssertEqual(one.asking, other.asking)
         XCTAssertNotEqual(one.shown, other.shown)
-        XCTAssertEqual(one.shown, try card(#"{"title":"Pay invoice 41?","date":"2026-12-10T13:00:00Z","actions":[{"id":"ok","label":"Pay"}]}"#).shown)
+        XCTAssertEqual(one.shown, try card(#"{"title":"Pay invoice 41?","outcome":"paid","actions":[{"id":"ok","label":"Pay"}]}"#).shown,
+                       "what happened to it since is not what it asks")
+        for changed in [#""date":"2026-12-10T13:00:00Z""#, #""summary":"again""#, #""link":"https://example.com/42""#,
+                        #""expires":"2026-12-11T13:00:00Z""#, #""confirm":"Sure?""#, #""input":"Why?""#] {
+            XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?",\#(changed),"actions":[{"id":"ok","label":"Pay"}]}"#).shown, changed)
+        }
+        XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","actions":[{"id":"ok","label":"Pay","role":"destructive"}]}"#).shown)
         XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","actions":[{"id":"ok","label":"Pay all"}]}"#).shown)
         XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","body":"Twice.","actions":[{"id":"ok","label":"Pay"}]}"#).shown)
         XCTAssertNotEqual(try card(#"{"title":"caf\u00e9"}"#).shown, try card(#"{"title":"cafe\u0301"}"#).shown)
@@ -389,8 +443,9 @@ final class FeedTests: XCTestCase {
         XCTAssertEqual(composed, decomposed)
         XCTAssertNotEqual(try asked("A", "q", generation: composed).asking, try asked("A", "q", generation: decomposed).asking)
         let one = try asked("A", "q", generation: composed)
-        XCTAssertEqual(FeedCards.match("s/q", generation: composed, in: [one]), .inexact(one, .origin))
-        XCTAssertEqual(FeedCards.match("s/q", generation: decomposed, in: [one]), .inexact(one, .gone))
+        XCTAssertEqual(FeedCards.match("s/q", generation: composed, in: [one]), FeedLinkMatch(entry: one, doubt: .origin))
+        XCTAssertEqual(FeedCards.match("s/q", generation: decomposed, in: [one]), FeedLinkMatch(entry: one, doubt: .gone))
+        XCTAssertFalse(FeedCards.takesAnswer(one, listed: try asked("A", "q", generation: decomposed), machineListed: true))
         XCTAssertNotEqual(FeedAsking(machine: nil, source: "s", question: "q", generation: nil),
                           FeedAsking(machine: nil, source: "s", question: "q", generation: ""))
     }
@@ -422,6 +477,40 @@ final class FeedTests: XCTestCase {
         let old = try FeedCards.entry(FeedCardFile(source: "s", id: "o", card: #"{"title":"then"}"#), machine: "A")
         let now = try FeedCards.entry(FeedCardFile(source: "s", id: "o", card: #"{"title":"now"}"#), machine: "A")
         XCTAssertEqual(FeedCards.stars([old], servedAs: [now]).map(\.title), ["then"])
+    }
+
+    // A herdr with states lists two cards under another asking than the star's. The star
+    // goes to the one card of its machine, source and question id that reads the same.
+    func testAStarFindsItsCardWhereAHerdrWithStatesListsItUnderAnotherAsking() throws {
+        let json = #"{"title":"Renew the cert?","actions":[{"id":"a","label":"A"}]}"#
+        func card(_ machine: String, _ id: String, json: String = json, state: FeedState?, generation: String? = nil,
+                  answered: Bool = false) throws -> FeedEntry {
+            try FeedCards.entry(FeedCardFile(source: "s", id: id, card: json,
+                                             reply: answered ? #"{"action":"a","at":"2026-12-10T13:00:00Z"}"# : nil, read: answered,
+                                             state: state, question: generation.map { FeedQuestion(id: id, generation: $0) }),
+                                machine: machine)
+        }
+        // An answer without receipts whose card its handler removed is kept as `<id>/<answer>`
+        // with no `question`.
+        let question = try card("A", "q", state: .unanswered, generation: "g1")
+        let kept = try card("A", "q/1111-aa", state: .legacyAnswered, answered: true)
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [kept]), [kept])
+        XCTAssertEqual(FeedCards.stars([try card("A", "q", state: .unanswered)], servedAs: [kept]), [kept], "a question without a generation")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [kept, try card("A", "q/2222-bb", state: .legacyAnswered, answered: true)]),
+                       [question], "two answers read the same: neither")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try card("A", "q/1111-aa", json: #"{"title":"Renew the other cert?"}"#,
+                                                                       state: .legacyAnswered, answered: true)]), [question])
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try card("B", "q/1111-aa", state: .legacyAnswered, answered: true)]), [question])
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try card("A", "qq/1111-aa", state: .legacyAnswered, answered: true)]), [question])
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try card("A", "q/1111-aa", state: nil, answered: true)]), [question],
+                       "an older herdr: as before")
+        // A question starred before its herdr had states has a generation now.
+        let before = try card("A", "q", state: nil)
+        XCTAssertEqual(FeedCards.stars([before], servedAs: [question]), [question])
+        XCTAssertEqual(FeedCards.stars([before], servedAs: [try card("A", "q", json: #"{"title":"Renew which cert?"}"#, state: .unanswered,
+                                                                     generation: "g1")]), [before], "what the id asks now reads otherwise")
+        XCTAssertEqual(FeedCards.stars([question], servedAs: [try card("A", "q", state: .unanswered, generation: "g2")]), [question],
+                       "the same id asked again does not take a star made on an asking")
     }
 
     func testAQuestionItsMachineCannotTakeAnAnswerForSaysWhyAndDoesNotWait() throws {

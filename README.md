@@ -60,19 +60,18 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   card; a machine that cannot be reached keeps its last cards and is named at the end of the
   timeline. Only Agents is per machine. Answering an open card moves on to the next card that
   waits for you, and back to the timeline after the last one; an answer that could not be sent
-  stays on its card. On a herdr that keeps receipts, an answered card of a source with a
-  `.receipt-mode` file in its folder, and an answered `herdr feed ask --wait` question, do not
-  leave: they stay under "Waiting for the asker" until the agent that asked reports what it did
-  with the answer (highlighted after 15 minutes without a report; in red with the agent's words
+  stays on its card. On a herdr that keeps receipts, an answered question that was asked with
+  receipts (in a source with a `.receipt-mode` file in its folder, or with
+  `herdr feed ask --wait`) does not leave: it stays under "Waiting for the asker" until the
+  agent that asked reports what it did with the answer (highlighted after 15 minutes without a report; in red with the agent's words
   when it reports that it could not, and still waiting). The agent's "done" then stays with the
-  card in the timeline, for 30 days from that report. Every other card, a `herdr feed ask`
-  question without `--wait` among them, and every card of an older herdr, is answered as before
-  and kept for 30 days from the answer. An answer only goes to a card as its machine lists it
+  card in the timeline, for 30 days from that report. Every other card (a `herdr feed ask`
+  question without `--wait`, a question posted before its source had that file), and every card
+  of an older herdr, is answered as before and kept for 30 days from the answer. An answer only goes to a card as its machine lists it
   now and as it read when you tapped. A page whose card was asked again turns read-only and
-  points to the Feed. On a herdr that reports card states, a tapped notification or Live
-  Activity opens the card to read and points to the Feed as well: a notification names no
-  machine, so its page takes no answer. With older herdr on every machine a tap opens the card
-  to answer, as before.
+  points to the Feed. A tapped notification opens its card to read and points to the Feed as
+  well: a notification names no machine, so its page takes no answer, on any herdr. The Live
+  Activity's tap opens the Feed.
 - **omp Chat view** — an omp agent's page opens as a conversation read from its session file:
   your prompts as bubbles, its replies in rendered markdown, its thinking and tool steps folded
   into one expandable line, notes, the current checklist and questions you answer with a tap

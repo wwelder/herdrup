@@ -43,9 +43,6 @@ final class AgentActivityStateTests: XCTestCase {
         XCTAssertEqual(AgentActivityDeepLink.feedCard(from: asked), "fleet/q-mini2-batch")
         XCTAssertEqual(AgentActivityDeepLink.feedGeneration(from: asked), "g-7", "a link can name the asking it means")
         XCTAssertNil(AgentActivityDeepLink.feedGeneration(from: AgentActivityDeepLink.feedURL(card: card)))
-        XCTAssertTrue(AgentActivityDeepLink.feedNamesID(from: AgentActivityDeepLink.feedURL(card: card)),
-                      "the app's own link says that it names a card by its id, machine and all")
-        XCTAssertFalse(AgentActivityDeepLink.feedNamesID(from: asked), "any other link names a card as a notification does")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"pendingCards":2}"#).pendingCards, 2,
                        "herdr's push carries the unanswered Feed cards")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"apm":4.6}"#).apm, 4.6,
