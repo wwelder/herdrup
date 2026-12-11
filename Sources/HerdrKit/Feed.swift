@@ -284,13 +284,13 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// The card as its source wrote it and the owner reads and answers it, as bytes:
     /// everything but what happened to it since (reply, outcome, marks, state, receipt). An
     /// answer is for the card that read like this; a card without a generation that is
-    /// rewritten under its id reads otherwise, and only this tells.
-    public var shown: [[UInt8]] {
-        let none = "\u{0}"
-        func stamp(_ date: Date?) -> String { date.map { String($0.timeIntervalSince1970) } ?? none }
-        let parts = [title, body, summary ?? none, link?.absoluteString ?? none, stamp(date), stamp(expires),
-                     input ?? none, confirm ?? none, asker.map { [$0.session, $0.paneID, $0.agent].joined(separator: none) } ?? none]
-        return (parts + actions.flatMap { [$0.id, $0.label, $0.role ?? none] }).map { Array($0.utf8) }
+    /// rewritten under its id reads otherwise, and only this tells. Each field has its own
+    /// place, and one that is absent is nil, not some value a card could also write.
+    public var shown: [[UInt8]?] {
+        func stamp(_ date: Date?) -> String? { date.map { String($0.timeIntervalSince1970) } }
+        let parts: [String?] = [title, body, summary, link?.absoluteString, stamp(date), stamp(expires), input, confirm,
+                                asker?.session, asker?.paneID, asker?.agent]
+        return (parts + actions.flatMap { [$0.id, $0.label, $0.role] }).map { $0.map { Array($0.utf8) } }
     }
 
     /// The asking this card is of (`FeedAsking`): the same for a question and for the answer

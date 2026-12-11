@@ -418,6 +418,11 @@ final class FeedTests: XCTestCase {
         XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","actions":[{"id":"ok","label":"Pay all"}]}"#).shown)
         XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","body":"Twice.","actions":[{"id":"ok","label":"Pay"}]}"#).shown)
         XCTAssertNotEqual(try card(#"{"title":"caf\u00e9"}"#).shown, try card(#"{"title":"cafe\u0301"}"#).shown)
+        // An absent field is not a value a card could write: no confirmation is not the
+        // confirmation "\u{0}", and the asker's fields do not run into each other.
+        XCTAssertNotEqual(one.shown, try card(#"{"title":"Pay invoice 41?","confirm":"\u0000","actions":[{"id":"ok","label":"Pay"}]}"#).shown)
+        XCTAssertNotEqual(try card(#"{"title":"t","asker":{"session":"a","pane_id":"b\u0000c","agent":"d"}}"#).shown,
+                          try card(#"{"title":"t","asker":{"session":"a\u0000b","pane_id":"c","agent":"d"}}"#).shown)
     }
 
     func testAQuestionAndTheAnswerKeptForItAreOneAsking() throws {

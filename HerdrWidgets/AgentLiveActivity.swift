@@ -429,8 +429,10 @@ private extension AgentActivityState {
 
 
     var deepLinkURL: URL { AgentActivityDeepLink.url(agentID: agentID, session: session) }
-    /// A tap on the activity: the waiting card it counts (the "Open" button keeps the agent).
-    var tapURL: URL { AgentActivityDeepLink.feedURL(card: feedCard) }
+    /// A tap on the activity: the Feed, where the cards it counts wait (the "Open" button
+    /// keeps the agent). Never a card: a page opened by a link takes no answer, and an
+    /// activity started by an earlier version of the app may still carry a card's id.
+    var tapURL: URL { AgentActivityDeepLink.feedURL(card: nil) }
 }
 
 private extension Int {

@@ -92,7 +92,9 @@ final class FeedStore: ObservableObject {
         let card: String
         var generation: String? = nil
     }
-    @Published var opening: Opening?
+    // A confirmation is for the card it was asked over: a tap that changes the page under
+    // it (a notification, the Live Activity) closes it, so it is never answered over another card.
+    @Published var opening: Opening? { didSet { if opening != nil { confirming = nil } } }
     /// A tapped link, on its way to a page: what it carried, the readings of the feed begun
     /// by the tap, and which tap it was (two taps are two pages, whatever they carried).
     struct Link: Hashable {
@@ -105,9 +107,20 @@ final class FeedStore: ObservableObject {
     /// Readings of the feed begun so far, and the last of them to have ended.
     private(set) var readingsBegun = 0
     @Published private(set) var readingsEnded = 0
-    /// The reading each machine's listing is from. Not kept across launches, unlike the
-    /// listing: what the cache holds is from no reading of this run.
+    /// The reading each machine's listing is from, and the address and account it was read
+    /// at. Not kept across launches, unlike the listing: what the cache holds is from no
+    /// reading of this run.
     private var listedIn: [String: Int] = [:]
+    private var listedAt: [String: [String]] = [:]
+
+    /// Whether `machine` has listed its feed in this run, at the address and account it is
+    /// saved with now. A saved machine edited to point elsewhere has not: the cards held
+    /// under it are the other machine's until it lists.
+    private func hasListed(_ machine: String) -> Bool {
+        guard listedIn[machine] != nil,
+              let host = SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == machine }) else { return false }
+        return listedAt[machine] == [host.host, host.username]
+    }
     /// A reading was asked for while one was on its way: one more is begun after it.
     private var again = false
     /// An answer sent or refused on a herdr with states. What it left behind is whatever
@@ -377,7 +390,7 @@ final class FeedStore: ObservableObject {
         do {
             guard let files = try await FleetClients.shared.feedList(for: host) else {
                 machines[machine] = Served(problem: .unsupported)
-                settle(machine, reading: reading, cards: [])
+                settle(host, reading: reading, cards: [])
                 merge()
                 badge()
                 return
@@ -395,7 +408,7 @@ final class FeedStore: ObservableObject {
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
                                        readAt: asked)
             for card in cards where card.outcome != nil { outputs[card.asking] = nil }
-            settle(machine, reading: reading, cards: cards)
+            settle(host, reading: reading, cards: cards)
             // Before the machine's marks are settled, so what an old mark carries over is
             // sent up with the rest the first time.
             adoptLegacyReadMarks(machine, cards)
@@ -410,7 +423,7 @@ final class FeedStore: ObservableObject {
                 kept.problem = nil
                 kept.unreadable = []
                 // It answered: it has no feed.
-                settle(machine, reading: reading, cards: [])
+                settle(host, reading: reading, cards: [])
             } else {
                 let why = transport?.description ?? error.localizedDescription
                 kept.problem = .failed(why)
@@ -424,11 +437,13 @@ final class FeedStore: ObservableObject {
         badge()
     }
 
-    /// `machine` listed its feed (`cards`) in `reading`. The answers sent to it before that
-    /// reading began are settled: each asking takes answers again if it is still listed as
-    /// waiting, and is whatever the listing says otherwise.
-    private func settle(_ machine: String, reading: Int, cards: [FeedEntry]) {
+    /// The machine saved as `host` listed its feed (`cards`) in `reading`. The answers sent
+    /// to it before that reading began are settled: each asking takes answers again if it
+    /// is still listed as waiting, and is whatever the listing says otherwise.
+    private func settle(_ host: SavedHost, reading: Int, cards: [FeedEntry]) {
+        let machine = host.id.uuidString
         listedIn[machine] = reading
+        listedAt[machine] = [host.host, host.username]
         guard let waiting = unsettled[machine] else { return }
         let left = waiting.filter { $0.since >= reading }
         unsettled[machine] = left.isEmpty ? nil : left
@@ -436,12 +451,13 @@ final class FeedStore: ObservableObject {
             sending.remove(answer.asking)
             // Answered the old way, the card is listed as before, under its id: read, like
             // any card the owner answered. The machine gets the mark as well, as it does
-            // from `sendAsBefore`: its reply file counts as read only while it is there, and
-            // a handler may remove it. A kept answer is listed read by its herdr, and an id
-            // that is another asking by now is not this answer's to mark.
-            if answer.answered, var card = cards.first(where: { $0.asking == answer.asking }), card.id == answer.id {
-                card.reply = nil
+            // from `sendAsBefore`, whatever this device held already: its reply file counts
+            // as read only while it is there, and a handler may remove it. (`settleMarks`,
+            // next, keeps the mark queued and sends it.) A kept answer is listed read by its
+            // herdr, and an id that is another asking by now is not this answer's to mark.
+            if answer.answered, let card = cards.first(where: { $0.asking == answer.asking }), card.id == answer.id {
                 setRead([card], true)
+                if card.read != nil { unsent[card.id] = true }
             }
         }
     }
@@ -581,10 +597,10 @@ final class FeedStore: ObservableObject {
         // What the phone kept from an earlier run is not what the machine lists now, and may
         // be from before its herdr had states or generations. Before the first answer to a
         // machine in a run its feed is read (again when a read mark overtook the listing).
-        if let machine = shown.machine, listedIn[machine] == nil,
+        if let machine = shown.machine, !hasListed(machine),
            let host = scope.first(where: { $0.id.uuidString == machine }) {
             sending.insert(asking)
-            for _ in 0..<3 where listedIn[machine] == nil { await load(host) }
+            for _ in 0..<3 where !hasListed(machine) { await load(host) }
             sending.remove(asking)
         }
         // The answer goes to the card as it was shown and tapped, and only while its machine
@@ -593,7 +609,7 @@ final class FeedStore: ObservableObject {
         // a card that changed or was settled while a confirmation was open or since the
         // tap, get nothing.
         guard let entry = self.entry(asking),
-              FeedCards.takesAnswer(shown, listed: entry, machineListed: shown.machine.map { listedIn[$0] != nil } ?? true) else {
+              FeedCards.takesAnswer(shown, listed: entry, machineListed: shown.machine.map(hasListed) ?? true) else {
             failure = Failure(title: "Not sent",
                               message: "This card is no longer in the feed as it was shown, so nothing was sent.")
             return
@@ -639,7 +655,9 @@ final class FeedStore: ObservableObject {
         // answer. A listing already on its way is from before, and is dropped.
         generation += 1
         unsettled[machine, default: []].append(Unsettled(asking: asking, id: entry.id, since: readingsBegun, answered: answered))
-        if answered {
+        // The reader moves on from the card that was answered, not from one written under
+        // its id since (a card without a generation, republished by its handler).
+        if answered, self.entry(asking).map({ $0.shown == entry.shown }) ?? true {
             let waiting = pending.filter { $0.asking == asking || !sending.contains($0.asking) }
             self.answered = Answered(asking: asking, next: FeedCards.next(after: entry.id, in: waiting)?.asking)
         }
@@ -754,7 +772,8 @@ struct FeedView: View {
                 // A Live Activity tap that names no card closes any open reader, so the
                 // unanswered cards on top of the timeline show rather than an old card.
                 path = []
-                if !store.filter.isTimeline { store.filter = .all }
+                // All of it: a source's own timeline would hide the cards of the others.
+                if store.filter != .all { store.filter = .all }
             } else {
                 // The page is opened by what the notification carries, not by whichever card
                 // the phone holds under that name now: it finds its card itself, by what the
