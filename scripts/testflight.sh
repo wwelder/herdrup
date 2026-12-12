@@ -5,16 +5,8 @@
 # where the app is authored, so this script IS the archive lane, kept in-repo and
 # reviewable rather than hidden in Xcode UI. See docs/testflight-lane.md.
 #
-# SIGNING AND UPLOAD both go through the Mac's signed-in Xcode account (Apple ID).
-# `-allowProvisioningUpdates` creates/renews the Apple Distribution certificate +
-# App Store provisioning profile from that account session, and `destination:
-# upload` distributes through the same account. NO App Store Connect API key is used
-# or needed here — deliberately: passing an API key to `-exportArchive` makes it
-# perform distribution *signing*, not upload only, which would require the key to
-# hold cloud-managed-distribution/provisioning access an individual or non-Admin key
-# may lack. (For a fully-headless CI without an interactive account, see the
-# alternative in docs/testflight-lane.md: a manually-installed distribution cert +
-# profile plus an upload-only Transporter step with the API key.)
+# mac-release checks the console and keychains and supplies Team API key
+# authentication for automatic signing. No unattended fallback.
 #
 # Usage:
 #   scripts/testflight.sh                         # archive + export a signed .ipa (no upload)
@@ -42,6 +34,10 @@ case "$PLATFORM" in
   *) echo "error: PLATFORM must be ios or mac, not '$PLATFORM'" >&2; exit 1 ;;
 esac
 UPLOAD="${TESTFLIGHT_UPLOAD:-0}"
+RELEASE="${MAC_RELEASE_TOOL:-${BASECO_ROOT:-}/knowledge-graph/skills/mac-app-release/scripts/mac-release}"
+[ -x "$RELEASE" ] || { echo "Set MAC_RELEASE_TOOL to the mac-release executable (docs/testflight-lane.md)." >&2; exit 1; }
+TEAM=$(/usr/libexec/PlistBuddy -c 'Print :teamID' ci/ExportOptions.plist)
+"$RELEASE" "$TEAM" check
 
 # Each TestFlight build needs a unique, monotonic build number. Default to a
 # second-precision timestamp; for rapid successive uploads or reproducibility pass
@@ -59,40 +55,38 @@ done
 
 if [ "$PLATFORM" = "mac" ] && [ "${REGISTER_DEVICE:-0}" = "1" ]; then
   echo "==> register this Mac (a signed Debug build for it)"
-  xcodebuild build \
+  "$RELEASE" "$TEAM" build \
     -project Herdr.xcodeproj \
     -scheme "$SCHEME" \
     -configuration Debug \
     -destination "platform=macOS,arch=$(uname -m),variant=Mac Catalyst" \
     -derivedDataPath "$BUILD_DIR/register-mac" \
-    -allowProvisioningUpdates -allowProvisioningDeviceRegistration
+    -allowProvisioningDeviceRegistration
 fi
 
 echo "==> archive ($PLATFORM, $CONFIG, build $BUILD_NUMBER)"
-xcodebuild archive \
+"$RELEASE" "$TEAM" archive \
   -project Herdr.xcodeproj \
   -scheme "$SCHEME" \
   -configuration "$CONFIG" \
   -destination "$DESTINATION" \
   -archivePath "$ARCHIVE" \
-  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-  -allowProvisioningUpdates
+  CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
+OPTIONS=ci/ExportOptions.plist
 if [ "$UPLOAD" = "1" ]; then
-  echo "==> export + upload via the signed-in Xcode account"
-  xcodebuild -exportArchive \
-    -archivePath "$ARCHIVE" \
-    -exportOptionsPlist ci/ExportOptions-upload.plist \
-    -exportPath "$EXPORT_DIR" \
-    -allowProvisioningUpdates
-  echo "==> uploaded (build $BUILD_NUMBER). It appears in TestFlight after Apple finishes processing."
+  OPTIONS=ci/ExportOptions-upload.plist
+  echo "==> export + upload"
 else
   echo "==> export the signed package (no upload)"
-  xcodebuild -exportArchive \
-    -archivePath "$ARCHIVE" \
-    -exportOptionsPlist ci/ExportOptions.plist \
-    -exportPath "$EXPORT_DIR" \
-    -allowProvisioningUpdates
+fi
+"$RELEASE" "$TEAM" -exportArchive \
+  -archivePath "$ARCHIVE" \
+  -exportOptionsPlist "$OPTIONS" \
+  -exportPath "$EXPORT_DIR"
+if [ "$UPLOAD" = "1" ]; then
+  echo "==> uploaded (build $BUILD_NUMBER). It appears in TestFlight after Apple finishes processing."
+else
   IPA="$(find "$EXPORT_DIR" -maxdepth 1 \( -name '*.ipa' -o -name '*.pkg' \) 2>/dev/null | head -1 || true)"
   [ -n "$IPA" ] || { echo "error: no .ipa or .pkg produced in $EXPORT_DIR" >&2; exit 1; }
   echo "==> archived + exported: $IPA (build $BUILD_NUMBER)"
