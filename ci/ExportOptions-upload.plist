@@ -3,8 +3,7 @@
 <!--
   Upload variant of the export options. `destination: upload` makes
   `xcodebuild -exportArchive` distribution-sign AND upload to App Store Connect in
-  one step, authenticated by the Mac's SIGNED-IN XCODE ACCOUNT (no API key, no
-  deprecated `xcrun altool`). Used by scripts/testflight.sh only when
+  one step. mac-release supplies the Team API key. Used by scripts/testflight.sh only when
   TESTFLIGHT_UPLOAD=1. See docs/testflight-lane.md.
 -->
 <plist version="1.0">
