@@ -32,8 +32,9 @@ public struct OrchestratorTab: Codable, Equatable, Hashable, Sendable, Identifia
 }
 
 /// What an agy pane's input box holds (`agent.read`, visible screen, ansi). agy draws the box
-/// as a rule, `>` and the draft (which may wrap onto more lines), and a rule; an empty box
-/// shows a grey hint. The fleet's `fleet-prompt` refuses a prompt over typed text the same way,
+/// as a full-width rule, `>` and the draft, and a rule, all from the first column; the draft's
+/// further lines are indented, so nothing typed can pass for a rule or the chevron. An empty
+/// box shows a grey hint. The fleet's `fleet-prompt` refuses a prompt over typed text the same way,
 /// because a prompt submits whatever is in the box with it.
 public enum AgyInputBox {
     /// The typed text in the last box on screen, "" for an empty box (a grey hint counts as
@@ -41,11 +42,11 @@ public enum AgyInputBox {
     public static func typedText(inScreen ansi: String) -> String? {
         let lines = ansi.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { visible(String($0)) }
         func isRule(_ line: (all: String, typed: String)) -> Bool {
-            let trimmed = line.all.trimmingCharacters(in: .whitespaces)
-            return trimmed.count >= 3 && trimmed.allSatisfy { $0 == "─" }
+            let rule = line.all.replacingOccurrences(of: " +$", with: "", options: .regularExpression)
+            return rule.count >= minimumRule && rule.allSatisfy { $0 == "─" }
         }
         guard let top = lines.indices.dropLast().last(where: { index in
-            isRule(lines[index]) && lines[index + 1].all.trimmingCharacters(in: .whitespaces).hasPrefix(">")
+            isRule(lines[index]) && lines[index + 1].all.hasPrefix(">")
         }) else { return nil }
         var draft: [String] = []
         var closed = false
@@ -60,6 +61,9 @@ public enum AgyInputBox {
         guard closed else { return nil }
         return draft.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// The shortest line taken for the box's rule: agy draws it across the pane.
+    static let minimumRule = 20
 
     /// The line's characters, and those not drawn grey or faint (a hint, not typing).
     private static func visible(_ line: String) -> (all: String, typed: String) {
@@ -98,12 +102,15 @@ public enum AgyInputBox {
             case 0, 22, 39: grey = false
             case 2, 90: grey = true
             case 30...37, 91...97: grey = false
-            case 38:
+            case 38, 48, 58:
+                // Foreground, background or underline colour, by palette index or RGB; only a
+                // grey foreground is a hint.
+                let foreground = codes[index] == 38
                 if index + 2 < codes.count, codes[index + 1] == 5 {
-                    grey = codes[index + 2] == 8
+                    if foreground { grey = codes[index + 2] == 8 }
                     index += 2
                 } else if index + 4 < codes.count, codes[index + 1] == 2 {
-                    grey = false
+                    if foreground { grey = false }
                     index += 4
                 }
             default: break
@@ -112,6 +119,11 @@ public enum AgyInputBox {
         }
         return grey
     }
+}
+
+extension APIError {
+    /// The refusal for an agy box that is not on screen whole, or a screen that cannot be read.
+    public static let inputBoxUnread = APIError(code: "input_box_unread", message: "the agent's input box could not be checked")
 }
 
 extension HerdrClient {
@@ -126,10 +138,10 @@ extension HerdrClient {
         do {
             screen = try await read(pane: pane, source: .visible, format: .ansi)
         } catch {
-            throw APIError(code: "input_box_unread", message: "could not read the agent's input box: \(error)")
+            throw APIError.inputBoxUnread
         }
         guard let typed = AgyInputBox.typedText(inScreen: screen.text) else {
-            throw APIError(code: "input_box_unread", message: "the agent's input box is not on its screen")
+            throw APIError.inputBoxUnread
         }
         if !typed.isEmpty {
             throw APIError(code: "input_box_has_text", message: "the agent's input box holds typed text")

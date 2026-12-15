@@ -95,6 +95,12 @@ final class FleetClients {
     }
 }
 
+extension SavedHost {
+    /// What a connection to the machine is made from. A machine edited in place keeps its id,
+    /// not this, so what Gram found over the old connection is not kept for the new one.
+    var connectionKey: String { [id.uuidString, host, username, auth.rawValue, account].joined(separator: "|") }
+}
+
 /// Where Gram finds the orchestrator: a saved machine and the agent's herdr name there.
 enum OrchestratorPreference {
     /// `SavedHost.id.uuidString`; "" until the owner picks a machine.
@@ -115,13 +121,15 @@ final class OrchestratorTabsStore: ObservableObject {
     private static let cacheKey = "gram.orchestratorTabs.v2"
 
     private struct Read: Codable, Equatable {
-        /// `SavedHost.id.uuidString` of the Gram machine the list came from.
+        /// `SavedHost.connectionKey` of the Gram machine the list came from.
         var machine: String
         var tabs: [OrchestratorTab]
         var problem: String?
     }
 
     @Published private var read: Read?
+    /// Only the latest read lands: an earlier one that answers later is dropped.
+    private var reads = 0
 
     init() {
         read = UserDefaults.standard.data(forKey: Self.cacheKey).flatMap { try? JSONDecoder().decode(Read.self, from: $0) }
@@ -134,15 +142,21 @@ final class OrchestratorTabsStore: ObservableObject {
     func problem(for machine: String) -> String? { read?.machine == machine ? read?.problem : nil }
 
     /// Reads the list again from the Gram machine. A machine without the file empties it. A
-    /// read that comes back after Gram moved to another machine is dropped.
-    func refresh(_ machine: String, from client: HerdrClient) async {
+    /// read that comes back after Gram moved, or after a later read started, is dropped.
+    func refresh(_ host: SavedHost, from client: HerdrClient) async {
+        reads += 1
+        let mine = reads
+        let machine = host.connectionKey
         var next = Read(machine: machine, tabs: tabs(for: machine))
         do {
             next.tabs = try await client.gramTabs() ?? []
         } catch {
             next.problem = "gram-tabs.json: \(error.localizedDescription)"
         }
-        guard UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey) == machine, next != read else { return }
+        let gram = UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey)
+        guard mine == reads,
+              SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == gram })?.connectionKey == machine,
+              next != read else { return }
         read = next
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
@@ -179,7 +193,7 @@ struct GramTab: View {
     @State private var opened: [String] = []
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
-    private var tabs: [OrchestratorTab] { store.tabs(for: machineID) }
+    private var tabs: [OrchestratorTab] { store.tabs(for: machine?.connectionKey ?? "") }
     private var selected: OrchestratorTab? { tabs.first { $0.name == selectedName } ?? tabs.first }
 
     /// Where a page talks to: what its identity, and so its connection and draft, hang on.
@@ -187,7 +201,7 @@ struct GramTab: View {
         let host: SavedHost
         let agent: String
         let picksMachine: Bool
-        var key: String { host.id.uuidString + "/" + agent }
+        var key: String { host.connectionKey + "/" + agent }
     }
 
     /// The page on show, or why there is none.
@@ -218,10 +232,11 @@ struct GramTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if machine != nil, tabs.count > 1 {
+            // Even one: its pill names the orchestrator the file put in place of Settings' one.
+            if machine != nil, !tabs.isEmpty {
                 pills.padding(.vertical, 8)
             }
-            if let problem = store.problem(for: machineID) {
+            if let problem = store.problem(for: machine?.connectionKey ?? "") {
                 Text(verbatim: problem)
                     .font(Typography.app(12))
                     .foregroundStyle(Palette.textFaint)
@@ -247,13 +262,13 @@ struct GramTab: View {
             }
         }
         .background(Palette.groundMachine.ignoresSafeArea())
-        .onChange(of: machineID, initial: true) { _, _ in opened = [] }
+        .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
         .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
             if let key, !opened.contains(key) { opened.append(key) }
         }
-        .task(id: "\(machineID)/\(isActive)") {
+        .task(id: "\(machine?.connectionKey ?? "")/\(isActive)") {
             guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
-            await store.refresh(machine.id.uuidString, from: client)
+            await store.refresh(machine, from: client)
         }
     }
 
@@ -318,12 +333,12 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true)
-                    .id(machine.id.uuidString + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
+                    .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
             } else {
                 looking
             }
         }
-        .task(id: "\(machine.id)/\(agentName)/\(isActive)") { await follow() }
+        .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
     }
 
     /// Finds the orchestrator's pane by its agent name, and keeps finding it: an orchestrator
@@ -462,7 +477,7 @@ struct GramMachinePicker: View {
             .background(Palette.surface)
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .overlay(RoundedRectangle(cornerRadius: 18).stroke(Palette.hairlineQuiet, lineWidth: 1))
-            Text(verbatim: "Gram talks to the agent named “\(agentName)” there. If the machine is not listed, add it in Settings → Machines.")
+            Text(verbatim: "Gram talks to the agent named “\(agentName)” there, or, when ~/.config/herdr/gram-tabs.json there lists orchestrators, to each of them in a tab of its own. If the machine is not listed, add it in Settings → Machines.")
                 .font(Typography.app(12))
                 .foregroundStyle(Palette.textFaint)
                 .fixedSize(horizontal: false, vertical: true)

@@ -816,6 +816,18 @@ struct GuestPaneView: View {
                 if reply.isEmpty { reply = clearedReply }
                 return
             }
+            // Before any file posts: a refused prompt must not leave its files delivered.
+            if AgentChatSupport.isAgy(agent?.agent) {
+                do {
+                    try await client.requireEmptyAgyInputBox(pane: access.agentTarget)
+                } catch {
+                    let refusal = error as? APIError ?? APIError.inputBoxUnread
+                    note = failureNote(refusal)
+                    chatModel.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
+                    if reply.isEmpty { reply = clearedReply }
+                    return
+                }
+            }
             do {
                 var prompt = text
                 if !batch.isEmpty {

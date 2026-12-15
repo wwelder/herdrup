@@ -7452,6 +7452,17 @@ struct TerminalPaneContent: View {
             defer { sending = false; replySendingAttachmentID = nil }
             if let outgoingModel, let outgoingID,
                !(await outgoingModel.prepareOutgoing(outgoingID, client: client)) { return }
+            // Before any file posts: a refused prompt must not leave its files delivered.
+            if AgentChatSupport.isAgy(agent?.agent) {
+                do {
+                    try await client.requireEmptyAgyInputBox(pane: paneID)
+                } catch {
+                    let refusal = error as? APIError ?? APIError.inputBoxUnread
+                    outgoingModel?.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
+                    actionNote = Self.promptRejectionNote(for: refusal)
+                    return
+                }
+            }
             let result = await sender.send(
                 attachments,
                 sending: { replySendingAttachmentID = $0.id }
@@ -7657,6 +7668,8 @@ struct TerminalPaneContent: View {
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
             do {
+                // Someone may have typed into the new agent's box while it started.
+                if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: paneID) }
                 try await client.prompt(pane: paneID, text: reply)
                 reply = ""
                 pendingPrefill = false
@@ -9467,7 +9480,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 18).padding(.vertical, 8)
                 .frame(minHeight: 52)
                 rowDivider
-                Text("Gram is one conversation with your orchestrator, the agent that tracks the work on all your machines. It stays the same whichever machine is open in Agents.")
+                Text("Gram is a conversation with your orchestrator, the agent that tracks the work on all your machines. It stays the same whichever machine is open in Agents. When ~/.config/herdr/gram-tabs.json on this machine lists orchestrators, Gram shows one tab for each instead of the agent named here.")
                     .font(Typography.app(12)).foregroundStyle(Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 18).padding(.vertical, 12)

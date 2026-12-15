@@ -45,6 +45,17 @@ final class GramTabsTests: XCTestCase {
                        "half typed")
     }
 
+    func testTypedLinesThatLookLikeTheBoxAreStillADraft() {
+        // A draft holding a divider and a quoted line: agy indents the draft's lines.
+        XCTAssertEqual(AgyInputBox.typedText(inScreen: herdrScreen([
+            "\u{1B}[0m\u{1B}[38;5;12m>\u{1B}[0m\r", "   \(rule)\r", "   > quoted\r"])), "\(rule)\n   > quoted")
+        // Typing on a coloured background is typing, not a grey hint.
+        XCTAssertEqual(AgyInputBox.typedText(inScreen: herdrScreen([
+            "\u{1B}[0m\u{1B}[38;5;12m>\u{1B}[0m \u{1B}[48;2;1;1;1mtyped\u{1B}[0m\r"])), "typed")
+        XCTAssertEqual(AgyInputBox.typedText(inScreen: herdrScreen([
+            "\u{1B}[0m\u{1B}[38;5;12m>\u{1B}[0m \u{1B}[48;5;8mtyped\u{1B}[0m\r"])), "typed")
+    }
+
     func testNoBoxOnScreenIsUnknown() {
         XCTAssertNil(AgyInputBox.typedText(inScreen: "  ↑/↓ Navigate · enter Confirm\n> Yes, I trust this folder\n  No, exit"))
         XCTAssertNil(AgyInputBox.typedText(inScreen: ""))
