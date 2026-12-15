@@ -48,5 +48,7 @@ final class GramTabsTests: XCTestCase {
     func testNoBoxOnScreenIsUnknown() {
         XCTAssertNil(AgyInputBox.typedText(inScreen: "  ↑/↓ Navigate · enter Confirm\n> Yes, I trust this folder\n  No, exit"))
         XCTAssertNil(AgyInputBox.typedText(inScreen: ""))
+        // The top of a box whose bottom is not on screen is not a box that can be read.
+        XCTAssertNil(AgyInputBox.typedText(inScreen: "\(rule)\n> \n   still typing"))
     }
 }

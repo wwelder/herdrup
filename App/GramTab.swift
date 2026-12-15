@@ -106,43 +106,58 @@ enum OrchestratorPreference {
 }
 
 /// The orchestrators Gram shows as tabs, as the Gram machine lists them
-/// (`~/.config/herdr/gram-tabs.json`, `OrchestratorTab`). The last list read is kept, so the
-/// tabs show at launch before the machine answers. Empty: Gram is the one orchestrator
-/// Settings names.
+/// (`~/.config/herdr/gram-tabs.json`, `OrchestratorTab`). The last list read is kept with the
+/// machine it came from, so the tabs show at launch before the machine answers, and never
+/// for another machine. Empty: Gram is the one orchestrator Settings names.
 @MainActor
 final class OrchestratorTabsStore: ObservableObject {
     static let shared = OrchestratorTabsStore()
-    private static let cacheKey = "gram.orchestratorTabs"
+    private static let cacheKey = "gram.orchestratorTabs.v2"
 
-    @Published private(set) var tabs: [OrchestratorTab]
-    /// Why the list could not be read, while it could not.
-    @Published private(set) var problem: String?
+    private struct Read: Codable, Equatable {
+        /// `SavedHost.id.uuidString` of the Gram machine the list came from.
+        var machine: String
+        var tabs: [OrchestratorTab]
+        var problem: String?
+    }
+
+    @Published private var read: Read?
 
     init() {
-        tabs = UserDefaults.standard.data(forKey: Self.cacheKey)
-            .flatMap { try? JSONDecoder().decode([OrchestratorTab].self, from: $0) } ?? []
+        read = UserDefaults.standard.data(forKey: Self.cacheKey).flatMap { try? JSONDecoder().decode(Read.self, from: $0) }
     }
 
-    /// Reads the list again from the Gram machine. A machine without the file empties it.
-    func refresh(from client: HerdrClient) async {
+    /// The tabs `machine` listed last; none for a machine that has not answered here.
+    func tabs(for machine: String) -> [OrchestratorTab] { read?.machine == machine ? read!.tabs : [] }
+
+    /// Why `machine`'s list could not be read, while it could not.
+    func problem(for machine: String) -> String? { read?.machine == machine ? read?.problem : nil }
+
+    /// Reads the list again from the Gram machine. A machine without the file empties it. A
+    /// read that comes back after Gram moved to another machine is dropped.
+    func refresh(_ machine: String, from client: HerdrClient) async {
+        var next = Read(machine: machine, tabs: tabs(for: machine))
         do {
-            let read = try await client.gramTabs() ?? []
-            problem = nil
-            guard read != tabs else { return }
-            tabs = read
-            UserDefaults.standard.set(try? JSONEncoder().encode(read), forKey: Self.cacheKey)
+            next.tabs = try await client.gramTabs() ?? []
         } catch {
-            problem = "gram-tabs.json: \(error.localizedDescription)"
+            next.problem = "gram-tabs.json: \(error.localizedDescription)"
         }
+        guard UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey) == machine, next != read else { return }
+        read = next
+        UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
 
-    /// The saved machine a tab names, by label or host; the Gram machine when it names none.
-    static func machine(for tab: OrchestratorTab, gramMachine: SavedHost?, in hosts: [SavedHost]) -> SavedHost? {
+    /// The saved machine a tab names: the one whose label, host or host without its port is
+    /// that name, when exactly one is; the Gram machine when it names none.
+    static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
         guard let name = tab.machine?.trimmingCharacters(in: .whitespaces).lowercased(), !name.isEmpty else {
             return gramMachine
         }
-        return hosts.first { $0.label.lowercased() == name }
-            ?? hosts.first { (HostEndpoint.parse($0.host)?.host ?? $0.host).lowercased() == name }
+        let named = hosts.filter { host in
+            [host.label, host.host, HostEndpoint.parse(host.host)?.host ?? host.host]
+                .contains { $0.lowercased() == name }
+        }
+        return named.count == 1 ? named[0] : nil
     }
 }
 
@@ -150,7 +165,8 @@ final class OrchestratorTabsStore: ObservableObject {
 /// every machine. Each is the agent's own chat page (the transcript, the composer that sends
 /// straight into its session, the terminal behind the switch), reached over a connection of
 /// its own, so it is the same whichever machine is open in Agents. With more than one listed
-/// (`OrchestratorTabsStore`), pills on top pick which.
+/// (`OrchestratorTabsStore`), pills on top pick which. A page once opened stays mounted
+/// behind the others, so a draft or a staged file waits there.
 struct GramTab: View {
     /// Whether the tab is on screen: the page holds the keyboard and the pane's width only then.
     let isActive: Bool
@@ -159,16 +175,53 @@ struct GramTab: View {
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(OrchestratorPreference.agentKey) private var agentName = OrchestratorPreference.defaultAgent
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
+    /// The pages opened since Gram's machine was picked, by destination.
+    @State private var opened: [String] = []
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
-    private var selected: OrchestratorTab? { store.tabs.first { $0.name == selectedName } ?? store.tabs.first }
+    private var tabs: [OrchestratorTab] { store.tabs(for: machineID) }
+    private var selected: OrchestratorTab? { tabs.first { $0.name == selectedName } ?? tabs.first }
+
+    /// Where a page talks to: what its identity, and so its connection and draft, hang on.
+    private struct Destination: Hashable {
+        let host: SavedHost
+        let agent: String
+        let picksMachine: Bool
+        var key: String { host.id.uuidString + "/" + agent }
+    }
+
+    /// The page on show, or why there is none.
+    private var current: Result<Destination, Problem>? {
+        guard let machine else { return nil }
+        guard let tab = selected else {
+            return .success(Destination(host: machine, agent: agentName, picksMachine: true))
+        }
+        guard let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) else {
+            return .failure(Problem(text: "No single saved machine is named “\(tab.machine ?? "")” on this device. Name it once in Settings → Machines, or use its host in gram-tabs.json."))
+        }
+        return .success(Destination(host: host, agent: tab.agentName, picksMachine: false))
+    }
+
+    private struct Problem: Error { let text: String }
+
+    /// Every page to keep mounted: the current one and those opened before it, once each.
+    private var mounted: [Destination] {
+        guard let machine else { return [] }
+        let all = tabs.compactMap { tab in
+            OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts)
+                .map { Destination(host: $0, agent: tab.agentName, picksMachine: false) }
+        } + (tabs.isEmpty ? [Destination(host: machine, agent: agentName, picksMachine: true)] : [])
+        let shown = (try? current?.get())?.key
+        var seen = Set<String>()
+        return all.filter { ($0.key == shown || opened.contains($0.key)) && seen.insert($0.key).inserted }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if machine != nil, store.tabs.count > 1 {
+            if machine != nil, tabs.count > 1 {
                 pills.padding(.vertical, 8)
             }
-            if machine != nil, let problem = store.problem {
+            if let problem = store.problem(for: machineID) {
                 Text(verbatim: problem)
                     .font(Typography.app(12))
                     .foregroundStyle(Palette.textFaint)
@@ -177,33 +230,37 @@ struct GramTab: View {
             }
             ZStack {
                 Palette.groundMachine.ignoresSafeArea()
-                if let machine {
-                    if let tab = selected {
-                        if let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) {
-                            OrchestratorPage(machine: host, agentName: tab.agentName, isActive: isActive, picksMachine: false)
-                                .id(tab.name)
-                        } else {
-                            note("No saved machine is named “\(tab.machine ?? "")” on this device. Add it in Settings → Machines.")
-                        }
-                    } else {
-                        OrchestratorPage(machine: machine, agentName: agentName, isActive: isActive, picksMachine: true)
-                    }
-                } else {
+                if machine == nil {
                     ScrollView { GramMachinePicker().padding(20) }
+                } else {
+                    let shown = try? current?.get()
+                    ForEach(mounted, id: \.key) { page in
+                        let on = page.key == shown?.key
+                        OrchestratorPage(machine: page.host, agentName: page.agent, isActive: isActive && on,
+                                         picksMachine: page.picksMachine)
+                            .opacity(on ? 1 : 0)
+                            .allowsHitTesting(on)
+                            .accessibilityHidden(!on)
+                    }
+                    if case .failure(let problem) = current { note(problem.text) }
                 }
             }
         }
         .background(Palette.groundMachine.ignoresSafeArea())
+        .onChange(of: machineID, initial: true) { _, _ in opened = [] }
+        .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
+            if let key, !opened.contains(key) { opened.append(key) }
+        }
         .task(id: "\(machineID)/\(isActive)") {
             guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
-            await store.refresh(from: client)
+            await store.refresh(machine.id.uuidString, from: client)
         }
     }
 
     private var pills: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(store.tabs) { tab in
+                ForEach(tabs) { tab in
                     let on = tab == selected
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -236,6 +293,7 @@ struct GramTab: View {
             .multilineTextAlignment(.center)
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.groundMachine)
     }
 }
 
@@ -290,8 +348,10 @@ private struct OrchestratorPage: View {
         }
     }
 
-    /// The session it was found in last first, then the default one, then every other
-    /// running one. Agent names are the machine's, so the first match is the agent.
+    /// The session it was found in last first, then every other running one (the default
+    /// first). Agent names are the machine's, so the first live match is the agent. A session
+    /// that could not be asked makes the search fail rather than say the agent is gone, so
+    /// the page in use stays.
     // ponytail: a miss costs a session listing and one agent list per running session.
     private func locate(on client: HerdrClient) async throws -> (client: HerdrClient, agent: AgentInfo)? {
         // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
@@ -299,27 +359,35 @@ private struct OrchestratorPage: View {
         // that can repeat across machines, so the page does not offer them.
         func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
             guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
-            return try await sessionClient.agentList().first { $0.name == agentName }
+            return try await sessionClient.agentList()
+                .first { $0.name == agentName && $0.archived == nil && !$0.paneID.isEmpty }
                 .map { (sessionClient, $0.inSession(session)) }
         }
         let last = found?.agent.session ?? "default"
-        var firstError: Error?
+        var failure: Error?
         do {
             if let hit = try await look(last) { return hit }
         } catch {
-            firstError = error
+            failure = error
         }
         let sessions: [HerdrSession]
         do {
             sessions = try await client.listSessions()
-        } catch {
+        } catch TransportError.machineCommandFailed where last == "default" {
             // A herdr from before sessions: the default one is all there is.
-            if let firstError { throw firstError }
-            return last == "default" ? nil : try await look("default")
+            if let failure { throw failure }
+            return nil
         }
-        for session in sessions where session.running && session.name != last {
-            if let hit = try? await look(session.default ? "default" : session.name) { return hit }
+        for session in sessions where session.running {
+            let name = session.default ? "default" : session.name
+            guard name != last else { continue }
+            do {
+                if let hit = try await look(name) { return hit }
+            } catch {
+                failure = failure ?? error
+            }
         }
+        if let failure { throw failure }
         return nil
     }
 

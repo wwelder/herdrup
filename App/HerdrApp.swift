@@ -7548,7 +7548,7 @@ struct TerminalPaneContent: View {
         outgoingModel?.updateOutgoing(outgoingID, state: .sending, wireText: text)
         // A prompt submits what is already in the box with it; agy's box is not one herdr
         // tracks, so look at it first (the fleet's `fleet-prompt` does the same).
-        if agent?.agent == "agy" { try await client.requireEmptyAgyInputBox(pane: pane) }
+        if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: pane) }
         let result = try await client.prompt(
             pane: pane, text: text,
             waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
@@ -7597,7 +7597,7 @@ struct TerminalPaneContent: View {
         case "input_box_has_text":
             return "not sent: someone's text is in the agent's input box — open the terminal to see it"
         case "input_box_unread":
-            return "not sent: couldn't check the agent's input box, try again"
+            return "not sent: couldn't find the agent's input box on its screen — open the terminal"
         default:
             return "send failed: \(error)"
         }

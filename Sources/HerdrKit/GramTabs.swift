@@ -37,7 +37,7 @@ public struct OrchestratorTab: Codable, Equatable, Hashable, Sendable, Identifia
 /// because a prompt submits whatever is in the box with it.
 public enum AgyInputBox {
     /// The typed text in the last box on screen, "" for an empty box (a grey hint counts as
-    /// empty), nil when no box is on screen.
+    /// empty), nil when no whole box (both rules) is on screen.
     public static func typedText(inScreen ansi: String) -> String? {
         let lines = ansi.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { visible(String($0)) }
         func isRule(_ line: (all: String, typed: String)) -> Bool {
@@ -48,14 +48,16 @@ public enum AgyInputBox {
             isRule(lines[index]) && lines[index + 1].all.trimmingCharacters(in: .whitespaces).hasPrefix(">")
         }) else { return nil }
         var draft: [String] = []
+        var closed = false
         for index in (top + 1)..<lines.count {
-            if isRule(lines[index]) { break }
+            if isRule(lines[index]) { closed = true; break }
             var typed = lines[index].typed
             if index == top + 1, let chevron = typed.firstIndex(of: ">") {
                 typed.removeSubrange(typed.startIndex...chevron)
             }
             draft.append(typed)
         }
+        guard closed else { return nil }
         return draft.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -114,16 +116,22 @@ public enum AgyInputBox {
 
 extension HerdrClient {
     /// Throws `input_box_has_text` when the agy pane's input box holds typed text, and
-    /// `input_box_unread` when its screen cannot be read: a prompt would submit that text
-    /// with it. Both are refusals before any write, so the caller's text is handed back.
+    /// `input_box_unread` unless its screen shows a whole box that is empty: a prompt would
+    /// submit that text with it. Both are refusals before any write, so the caller's text is
+    /// handed back.
+    // ponytail: someone can still type between this read and the prompt; closing that needs
+    // the check inside herdr's agent.prompt.
     public func requireEmptyAgyInputBox(pane: String) async throws {
         let screen: PaneRead
         do {
-            screen = try await read(pane: pane, source: .visible, format: .ansi, lines: 40)
+            screen = try await read(pane: pane, source: .visible, format: .ansi)
         } catch {
             throw APIError(code: "input_box_unread", message: "could not read the agent's input box: \(error)")
         }
-        if let typed = AgyInputBox.typedText(inScreen: screen.text), !typed.isEmpty {
+        guard let typed = AgyInputBox.typedText(inScreen: screen.text) else {
+            throw APIError(code: "input_box_unread", message: "the agent's input box is not on its screen")
+        }
+        if !typed.isEmpty {
             throw APIError(code: "input_box_has_text", message: "the agent's input box holds typed text")
         }
     }

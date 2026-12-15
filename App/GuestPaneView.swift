@@ -824,6 +824,8 @@ struct GuestPaneView: View {
                 }
                 chatModel.updateOutgoing(outgoingID, state: .sending, wireText: prompt)
                 promptAttempted = true
+                // As the owner's composer does: a prompt would submit the box's text with it.
+                if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: access.agentTarget) }
                 let receipt = try await client.prompt(
                     pane: access.agentTarget, text: prompt,
                     waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
@@ -899,6 +901,9 @@ struct GuestPaneView: View {
             case .forbidden: return "\(access.ownerName)'s machine doesn't allow that."
             default: return guest.description
             }
+        }
+        if let api = error as? APIError, api.code == "input_box_has_text" || api.code == "input_box_unread" {
+            return "Not sent: \(access.agentName)'s input box has someone's text in it, or couldn't be checked."
         }
         if let api = error as? APIError, api.code == "invalid_params" {
             return "\(access.ownerName)'s machine refused the message: \(api.message)"
