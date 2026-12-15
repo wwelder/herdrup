@@ -101,57 +101,187 @@ enum OrchestratorPreference {
     static let machineKey = "gram.orchestratorMachine"
     static let agentKey = "gram.orchestratorAgent"
     static let defaultAgent = "orchestrator"
+    /// The orchestrator tab last open (`OrchestratorTab.name`).
+    static let selectedTabKey = "gram.selectedOrchestratorTab"
 }
 
-/// Gram: one conversation with the orchestrator, the long-lived agent that tracks the work on
-/// every machine. It is the agent's own chat page (the transcript, the composer that sends
+/// The orchestrators Gram shows as tabs, as the Gram machine lists them
+/// (`~/.config/herdr/gram-tabs.json`, `OrchestratorTab`). The last list read is kept, so the
+/// tabs show at launch before the machine answers. Empty: Gram is the one orchestrator
+/// Settings names.
+@MainActor
+final class OrchestratorTabsStore: ObservableObject {
+    static let shared = OrchestratorTabsStore()
+    private static let cacheKey = "gram.orchestratorTabs"
+
+    @Published private(set) var tabs: [OrchestratorTab]
+    /// Why the list could not be read, while it could not.
+    @Published private(set) var problem: String?
+
+    init() {
+        tabs = UserDefaults.standard.data(forKey: Self.cacheKey)
+            .flatMap { try? JSONDecoder().decode([OrchestratorTab].self, from: $0) } ?? []
+    }
+
+    /// Reads the list again from the Gram machine. A machine without the file empties it.
+    func refresh(from client: HerdrClient) async {
+        do {
+            let read = try await client.gramTabs() ?? []
+            problem = nil
+            guard read != tabs else { return }
+            tabs = read
+            UserDefaults.standard.set(try? JSONEncoder().encode(read), forKey: Self.cacheKey)
+        } catch {
+            problem = "gram-tabs.json: \(error.localizedDescription)"
+        }
+    }
+
+    /// The saved machine a tab names, by label or host; the Gram machine when it names none.
+    static func machine(for tab: OrchestratorTab, gramMachine: SavedHost?, in hosts: [SavedHost]) -> SavedHost? {
+        guard let name = tab.machine?.trimmingCharacters(in: .whitespaces).lowercased(), !name.isEmpty else {
+            return gramMachine
+        }
+        return hosts.first { $0.label.lowercased() == name }
+            ?? hosts.first { (HostEndpoint.parse($0.host)?.host ?? $0.host).lowercased() == name }
+    }
+}
+
+/// Gram: a conversation with each orchestrator, the long-lived agents that track the work on
+/// every machine. Each is the agent's own chat page (the transcript, the composer that sends
 /// straight into its session, the terminal behind the switch), reached over a connection of
-/// its own, so it is the same whichever machine is open in Agents.
+/// its own, so it is the same whichever machine is open in Agents. With more than one listed
+/// (`OrchestratorTabsStore`), pills on top pick which.
 struct GramTab: View {
     /// Whether the tab is on screen: the page holds the keyboard and the pane's width only then.
     let isActive: Bool
     @ObservedObject private var saved = SavedHostsStore.shared
+    @ObservedObject private var store = OrchestratorTabsStore.shared
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(OrchestratorPreference.agentKey) private var agentName = OrchestratorPreference.defaultAgent
-    @State private var found: AgentInfo?
-    @State private var problem: String?
+    @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
+    private var selected: OrchestratorTab? { store.tabs.first { $0.name == selectedName } ?? store.tabs.first }
 
     var body: some View {
-        ZStack {
-            Palette.groundMachine.ignoresSafeArea()
-            if let machine, let client = FleetClients.shared.client(for: machine) {
-                if let found {
-                    TerminalPaneContent(client: client, paneID: found.paneID, title: found.name ?? agentName,
-                                        agent: found, isForeground: isActive,
-                                        // The pane went away: look for the orchestrator again.
-                                        onClose: { self.found = nil }, embedded: true)
-                        .id(machineID + "/" + found.paneID)
+        VStack(spacing: 0) {
+            if machine != nil, store.tabs.count > 1 {
+                pills.padding(.vertical, 8)
+            }
+            if machine != nil, let problem = store.problem {
+                Text(verbatim: problem)
+                    .font(Typography.app(12))
+                    .foregroundStyle(Palette.textFaint)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
+            ZStack {
+                Palette.groundMachine.ignoresSafeArea()
+                if let machine {
+                    if let tab = selected {
+                        if let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) {
+                            OrchestratorPage(machine: host, agentName: tab.agentName, isActive: isActive, picksMachine: false)
+                                .id(tab.name)
+                        } else {
+                            note("No saved machine is named “\(tab.machine ?? "")” on this device. Add it in Settings → Machines.")
+                        }
+                    } else {
+                        OrchestratorPage(machine: machine, agentName: agentName, isActive: isActive, picksMachine: true)
+                    }
                 } else {
-                    looking(machine)
+                    ScrollView { GramMachinePicker().padding(20) }
                 }
-            } else {
-                ScrollView { GramMachinePicker().padding(20) }
             }
         }
-        .onChange(of: machineID) { _, _ in found = nil; problem = nil }
-        .onChange(of: agentName) { _, _ in found = nil; problem = nil }
-        .task(id: "\(machineID)/\(agentName)/\(isActive)") { await follow() }
+        .background(Palette.groundMachine.ignoresSafeArea())
+        .task(id: "\(machineID)/\(isActive)") {
+            guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
+            await store.refresh(from: client)
+        }
+    }
+
+    private var pills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.tabs) { tab in
+                    let on = tab == selected
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        selectedName = tab.name
+                    } label: {
+                        Text(verbatim: tab.name)
+                            .font(Typography.app(15, .medium))
+                            .foregroundStyle(on ? Palette.ground : Palette.text)
+                            .lineLimit(1)
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 34)
+                            .background(Capsule().fill(on ? Palette.text : Palette.surface))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.highlight)
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .accessibilityIdentifier("gram-tab-\(tab.name)")
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(Typography.app(15))
+            .foregroundStyle(Palette.textDim)
+            .multilineTextAlignment(.center)
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// One orchestrator's page: its agent found by name in any running herdr session of its
+/// machine, and found again when it comes back in another pane or session.
+private struct OrchestratorPage: View {
+    let machine: SavedHost
+    let agentName: String
+    let isActive: Bool
+    /// Offers to pick another Gram machine while the agent is missing: only when the page is
+    /// Settings' one orchestrator, not a listed tab's.
+    let picksMachine: Bool
+    @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
+    @State private var found: (client: HerdrClient, agent: AgentInfo)?
+    @State private var problem: String?
+
+    var body: some View {
+        Group {
+            if let found {
+                TerminalPaneContent(client: found.client, paneID: found.agent.paneID,
+                                    title: found.agent.name ?? agentName,
+                                    agent: found.agent, isForeground: isActive,
+                                    // The pane went away: look for the orchestrator again.
+                                    onClose: { self.found = nil }, embedded: true)
+                    .id(machine.id.uuidString + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
+            } else {
+                looking
+            }
+        }
+        .task(id: "\(machine.id)/\(agentName)/\(isActive)") { await follow() }
     }
 
     /// Finds the orchestrator's pane by its agent name, and keeps finding it: an orchestrator
-    /// that was restarted comes back in another pane.
-    // ponytail: looks in the machine's default herdr session only.
+    /// that was restarted comes back in another pane, maybe in another session.
     private func follow() async {
-        guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
+        guard isActive else { return }
+        guard let client = FleetClients.shared.client(for: machine) else {
+            problem = "This device holds no key or password for \(machine.label)."
+            return
+        }
         while !Task.isCancelled {
             do {
-                // Marked as another session's, as FeedAgentPage does: the avatar and the push
-                // mute belong to the machine open in Agents, which may not be this one, under
-                // pane ids that can repeat across machines, so the page does not offer them.
-                let match = try await client.agentList().first { $0.name == agentName }?.inSession("default")
-                if match?.paneID != found?.paneID { found = match }
+                let match = try await locate(on: client)
+                if match?.agent.paneID != found?.agent.paneID || match?.agent.session != found?.agent.session {
+                    found = match
+                }
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
             } catch {
                 if found == nil { problem = error.localizedDescription }
@@ -160,14 +290,48 @@ struct GramTab: View {
         }
     }
 
-    private func looking(_ machine: SavedHost) -> some View {
+    /// The session it was found in last first, then the default one, then every other
+    /// running one. Agent names are the machine's, so the first match is the agent.
+    // ponytail: a miss costs a session listing and one agent list per running session.
+    private func locate(on client: HerdrClient) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+        // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
+        // belong to the machine open in Agents, which may not be this one, under pane ids
+        // that can repeat across machines, so the page does not offer them.
+        func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+            guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
+            return try await sessionClient.agentList().first { $0.name == agentName }
+                .map { (sessionClient, $0.inSession(session)) }
+        }
+        let last = found?.agent.session ?? "default"
+        var firstError: Error?
+        do {
+            if let hit = try await look(last) { return hit }
+        } catch {
+            firstError = error
+        }
+        let sessions: [HerdrSession]
+        do {
+            sessions = try await client.listSessions()
+        } catch {
+            // A herdr from before sessions: the default one is all there is.
+            if let firstError { throw firstError }
+            return last == "default" ? nil : try await look("default")
+        }
+        for session in sessions where session.running && session.name != last {
+            if let hit = try? await look(session.default ? "default" : session.name) { return hit }
+        }
+        return nil
+    }
+
+    private var looking: some View {
         VStack(spacing: 12) {
             if let problem {
                 Text(verbatim: problem)
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
                     .multilineTextAlignment(.center)
-                Text("Gram keeps looking. Start the agent there, or pick another machine.")
+                Text(picksMachine ? "Gram keeps looking. Start the agent there, or pick another machine."
+                                  : "Gram keeps looking. Start the agent there.")
                     .font(Typography.app(13))
                     .foregroundStyle(Palette.textFaint)
                     .multilineTextAlignment(.center)
@@ -177,10 +341,12 @@ struct GramTab: View {
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
             }
-            Button("Pick another machine") { machineID = "" }
-                .font(Typography.app(15, .semibold))
-                .padding(.top, 6)
-                .accessibilityIdentifier("gram-change-machine")
+            if picksMachine {
+                Button("Pick another machine") { machineID = "" }
+                    .font(Typography.app(15, .semibold))
+                    .padding(.top, 6)
+                    .accessibilityIdentifier("gram-change-machine")
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

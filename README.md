@@ -52,6 +52,12 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   all your machines. It is that agent's own chat page (transcript, composer, terminal behind the
   switch) on a connection of its own, so it is the same whichever machine is open in Agents.
   Settings → Gram picks the machine it runs on and its agent name (default `orchestrator`).
+  With several orchestrators, list them in `~/.config/herdr/gram-tabs.json` on that machine,
+  e.g. `[{"name":"fleet","agent":"orchestrator"},{"name":"safety","machine":"r2"}]`
+  (`machine`: a saved machine's label or host, default the Gram machine; `agent`: its herdr
+  name, default `name`). Gram then shows one pill per orchestrator; each finds its agent by
+  name in any running session of its machine, so a restarted pane keeps its tab. A message to
+  an agy agent is not sent while someone's text sits in its input box.
 - **Feed** — cards scripts and agents write on your machines (`~/.config/herdr/feeds/<source>/<id>.json`):
   something to read, or a question with buttons. The feed lives on one machine: agents on every
   machine push their cards there, and Settings → Feed picks it. The Feed tab then reads only that

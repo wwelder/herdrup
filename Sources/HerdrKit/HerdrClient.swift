@@ -489,6 +489,13 @@ public actor HerdrClient {
         try await (transport as? CitadelTransport)?.boardFiles()
     }
 
+    /// The orchestrator tabs the machine lists for Gram (`OrchestratorTab.parse`); nil on a
+    /// machine without the file, or one not reached over SSH.
+    public func gramTabs() async throws -> [OrchestratorTab]? {
+        guard let data = try await (transport as? CitadelTransport)?.gramTabsFile() else { return nil }
+        return try OrchestratorTab.parse(data)
+    }
+
     /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
     public func writeBoardOrder(_ order: Data) async throws {
         guard let machine = transport as? CitadelTransport else {

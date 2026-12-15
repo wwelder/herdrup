@@ -703,6 +703,33 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return stdout
     }
 
+    /// Prints the Gram machine's list of orchestrator tabs (`gram-tabs.json` in herdr's config
+    /// folder, `OrchestratorTab.parse`). Exits 3 on a machine without one, 4 when it cannot
+    /// be read. Fixed and `isShellLiteral`, like the board's read.
+    static let gramTabsReadCommand = "/bin/sh -c '"
+        + #"PATH=/usr/bin:/bin:$PATH; f="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/gram-tabs.json"; "#
+        + #"[ -f "$f" ] || exit 3; cat "$f" || exit 4'"#
+
+    /// What `gramTabsReadCommand` prints, or nil on a machine without the file.
+    public func gramTabsFile() async throws -> Data? {
+        let output = try await backend.execute(Self.gramTabsReadCommand)
+        var stdout = Data()
+        do {
+            for try await chunk in output {
+                if case .stdout(let bytes) = chunk {
+                    stdout.append(contentsOf: bytes.readableBytesView)
+                    guard stdout.count <= 256 * 1024 else {
+                        throw TransportError.machineCommandFailed(stderr: "gram-tabs.json is too large to read")
+                    }
+                }
+            }
+        } catch let failure as RemoteExitError {
+            if failure.remoteExitCode == 3 { return nil }
+            throw TransportError.machineCommandFailed(stderr: "gram-tabs.json could not be read (exit \(failure.remoteExitCode))")
+        }
+        return stdout
+    }
+
     /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
     public func writeBoardOrder(_ order: Data) async throws {
         let output = try await backend.execute(try Self.boardOrderCommand(order))
