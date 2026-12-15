@@ -7668,8 +7668,6 @@ struct TerminalPaneContent: View {
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
             do {
-                // Someone may have typed into the new agent's box while it started.
-                if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: paneID) }
                 try await client.prompt(pane: paneID, text: reply)
                 reply = ""
                 pendingPrefill = false
