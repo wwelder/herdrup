@@ -6114,7 +6114,10 @@ struct TerminalPaneContent: View {
                 // byte firehose (#40), full-bleed as the machine ground. A terminal
                 // tap enables direct PTY input; the reply bar remains the deliberate
                 // prompt path for agent messages.
-                Group {
+                // A ZStack, not a Group: a Group hands its modifiers to each branch, so
+                // the Chat overlay below would belong to the branch and remount (and refetch,
+                // and jump to the tail under a tap) when Chat's first page mounts the terminal.
+                ZStack {
                     if mountsTerminal {
                         LiveTerminalView(client: client, paneID: paneID,
                                          geometryKey: agent?.session.map { "\($0)/\(paneID)" },
