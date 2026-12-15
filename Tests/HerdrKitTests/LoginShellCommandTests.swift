@@ -165,6 +165,23 @@ final class LoginShellCommandTests: XCTestCase {
         }
     }
 
+    func testGramTabsAreReadUnderEveryInstalledLoginShell() throws {
+        let files = FileManager.default
+        let folder = home.appendingPathComponent(".config/herdr")
+        let tabs = Data(#"[{"name":"fleet","agent":"orchestrator"},{"name":"it's \"q\" $(id)","machine":"r2"}]"#.utf8)
+        XCTAssertTrue(CitadelTransport.isShellLiteral(String(CitadelTransport.gramTabsReadCommand
+            .dropFirst("/bin/sh -c '".count).replacingOccurrences(of: "'", with: ""))))
+        for shell in Self.installedShells() {
+            try? files.removeItem(at: home.appendingPathComponent(".config"))
+            XCTAssertEqual(try run(shell, CitadelTransport.gramTabsReadCommand, path: emptyPath).status, 3, shell.name)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try tabs.write(to: folder.appendingPathComponent("gram-tabs.json"))
+            let read = try run(shell, CitadelTransport.gramTabsReadCommand, path: emptyPath)
+            XCTAssertEqual(read.status, 0, "\(shell.name): \(read.stderr)")
+            XCTAssertEqual(read.stdout, String(decoding: tabs, as: UTF8.self), shell.name)
+        }
+    }
+
     // MARK: - helpers
 
     private struct Shell { let name: String; let path: String }
