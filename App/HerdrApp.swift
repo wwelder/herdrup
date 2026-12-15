@@ -11118,9 +11118,11 @@ final class RosterStressDriver: @unchecked Sendable {
             "pane_id": "stress:bottom",
             "name": "scroll-bottom-marker",
             "agent": "claude",
-            // The Idle section starts collapsed. Keep this marker at the bottom of
-            // the expanded Working section so the UI test can prove displacement.
-            "agent_status": "working",
+            // The LAST row, so the UI test can prove displacement: idle is the last
+            // group and the oldest change sorts last in it. It was the end of Working
+            // while Idle started folded; with idle always shown (edeed84d) ~27 idle rows
+            // followed it and the test's swipes carried it off the top instead.
+            "agent_status": "idle",
             "cwd": "/root/stress",
             "terminal_title_stripped": "must become visible",
             "last_completed_turn": ["completed_unix_ms": 1],
