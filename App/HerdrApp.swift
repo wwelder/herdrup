@@ -2473,13 +2473,7 @@ struct TerminalHomeView: View {
                         settingsIndex   // the section index; each jumps the detail pane
                     case .gram:
                         SectionTopBar(title: "Gram") { hideSidebarButton }
-                        Text("One conversation with your orchestrator, whichever machine is open in Agents. Settings picks the machine it runs on.")
-                            .font(Typography.app(13))
-                            .foregroundStyle(Palette.textDim)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 10)
-                        Spacer(minLength: 0)
+                        GramOrchestratorList()
                     case .feed:
                         SectionTopBar(title: "Feed") { hideSidebarButton }
                         FeedTimelineList()
@@ -2645,9 +2639,8 @@ struct TerminalHomeView: View {
         // set `columnVisibility` themselves in the same transaction, so a same-value
         // re-apply is all this can ever do for a gesture. Its real job is the remount.
         //
-        // The mount (both values equal) follows the section, so Gram keeps its rail. A
-        // change is the owner asking (the chevron, ⌘K) and stands as asked: on Gram too,
-        // where following the section would close the column they have just opened.
+        // The mount (both values equal) re-applies the preference. A change is the owner
+        // asking (the chevron, ⌘K) and stands as asked.
         .onChange(of: sidebarMinimized, initial: true) { was, minimized in
             columnVisibility = was == minimized ? sidebarVisibility(for: selectedTab)
                 : minimized ? .detailOnly : .all
@@ -2681,7 +2674,7 @@ struct TerminalHomeView: View {
                         SelectAgentPlaceholder(lines: glyphFieldLines, spotlight: glyphFieldSpotlight)
                     }
                 case .gram:
-                    GramTab(isActive: true)
+                    GramTab(isActive: true, showsPills: false)
                 case .feed:
                     FeedView()
                 case .board:
@@ -2818,23 +2811,13 @@ struct TerminalHomeView: View {
     private static let sidebarTabBarMaxWidth: CGFloat = DesignTokens.Size.tabBarMaxWidth
 
     private func select(_ tab: HomeTab) {
-        // Only on the way into or out of Gram. Every other switch leaves the column as it
-        // is, including one iPadOS collapsed by itself. Written with the section, in one
-        // transaction, so the detail is laid out once at its final width: a second width
-        // costs the live terminal a reflow (see `toggleSidebar`).
-        if tab != selectedTab, tab == .gram || selectedTab == .gram {
-            columnVisibility = sidebarVisibility(for: tab)
-        }
         selectedTab = tab
     }
 
-    /// Whether the sidebar column shows for a section. Gram is one conversation: its column
-    /// would hold a title, a sentence and empty space where earlier designs kept the
-    /// conversation list. So while Gram is open the column gives way to the rail, and it
-    /// comes back as the owner left it on the way out. The preference (`sidebarMinimized`)
-    /// is not touched; the rail's chevron still opens the column on Gram for whoever asks.
+    /// Whether the sidebar column shows. Every section, Gram included (its column lists the
+    /// orchestrators), follows the owner's preference.
     private func sidebarVisibility(for tab: HomeTab) -> NavigationSplitViewVisibility {
-        sidebarMinimized || tab == .gram ? .detailOnly : .all
+        sidebarMinimized ? .detailOnly : .all
     }
 
     /// The phone's tab bar selection, through `select`.

@@ -55,8 +55,10 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   With several orchestrators, list them in `~/.config/herdr/gram-tabs.json` on that machine,
   e.g. `[{"name":"fleet","agent":"orchestrator"},{"name":"safety","machine":"r2"}]`
   (`machine`: a saved machine's label or host, default the Gram machine; `agent`: its herdr
-  name, default `name`). Gram then shows one pill per orchestrator; each finds its agent by
-  name in any running session of its machine, so a restarted pane keeps its tab. Before a
+  name, default `name`). On the iPhone Gram shows one pill per orchestrator; on the iPad and
+  the Mac its sidebar lists them, each with its machine, what it is doing and for how long, and a
+  dot when it finished a turn since you last had it open. Each finds its agent by name in any
+  running session of its machine, so a restarted pane keeps its tab. Before a
   message goes to an agy agent the app reads its screen and does not send while someone's text
   sits in its input box; text typed in the moment between that read and the send is not caught.
 - **Feed** — cards scripts and agents write on your machines (`~/.config/herdr/feeds/<source>/<id>.json`):
