@@ -31,6 +31,28 @@
 # Upload requires the App Store Connect app record for inc.simcast.herdrup to exist.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Files the build writes take the caller's umask, and codesign writes
+# _CodeSignature/CodeResources with it. Under umask 077 the Mac .pkg then carried an
+# owner-only CodeResources and Apple rejected the build (ITMS-90255, build
+# 20261216211758): the installer installs it as root, so the app could not verify
+# its own signature.
+umask 022
+
+# Fails on any file or folder under $1 that other users cannot read (ITMS-90255).
+require_readable() {
+  local bad
+  bad=$(find "$1" \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \) 2>/dev/null | head -20)
+  [ -z "$bad" ] || { echo "error: not readable by other users (ITMS-90255):" >&2; echo "$bad" >&2; exit 1; }
+}
+
+# The same for a built .pkg: every path in its payload's bill of materials.
+require_readable_pkg() {
+  local tmp bad
+  tmp=$(mktemp -d); pkgutil --expand "$1" "$tmp/x"
+  bad=$(find "$tmp/x" -name Bom -exec lsbom -p Mf {} \; | awk '$1 !~ /^.......r/' | head -20)
+  rm -rf "$tmp"
+  [ -z "$bad" ] || { echo "error: $1 installs files other users cannot read (ITMS-90255):" >&2; echo "$bad" >&2; exit 1; }
+}
 
 SCHEME="${SCHEME:-Herdr}"
 CONFIG="${CONFIG:-Release}"
@@ -78,6 +100,11 @@ xcodebuild archive \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   -allowProvisioningUpdates
 
+# Export signs and packages from the archive: its products must be readable by all.
+# A file's mode is not part of its code signature, so this does not invalidate it.
+chmod -R u+rwX,go+rX "$ARCHIVE/Products"
+require_readable "$ARCHIVE/Products"
+
 if [ "$UPLOAD" = "1" ]; then
   echo "==> export + upload via the signed-in Xcode account"
   xcodebuild -exportArchive \
@@ -95,6 +122,7 @@ else
     -allowProvisioningUpdates
   IPA="$(find "$EXPORT_DIR" -maxdepth 1 \( -name '*.ipa' -o -name '*.pkg' \) 2>/dev/null | head -1 || true)"
   [ -n "$IPA" ] || { echo "error: no .ipa or .pkg produced in $EXPORT_DIR" >&2; exit 1; }
+  case "$IPA" in *.pkg) require_readable_pkg "$IPA" ;; esac
   echo "==> archived + exported: $IPA (build $BUILD_NUMBER)"
   echo "    Set TESTFLIGHT_UPLOAD=1 to upload. Upload needs the App Store Connect"
   echo "    app record for inc.simcast.herdrup."
