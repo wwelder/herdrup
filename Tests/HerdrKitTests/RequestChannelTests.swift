@@ -479,10 +479,11 @@ final class RequestChannelTests: XCTestCase {
 
     func testRouteSendsReplyHeavyMethodsToTheBulkLane() {
         for method in ["agent.transcript", "agent.read", "pane.read", "pane.history",
-                       "gram.list", "gram.get_file", "gram.get_file_chunk"] {
+                       "gram.list", "gram.get_file", "gram.get_file_chunk", "feed.image"] {
             XCTAssertEqual(RequestChannel.route(requestLine("b", method: method))?.lane, .bulk, method)
         }
-        for method in ["agent.list", "ping", "accounts.list", "agent.prompt", "pane.send_text", "gram.post"] {
+        for method in ["agent.list", "ping", "accounts.list", "agent.prompt", "pane.send_text", "gram.post",
+                       "feed.list", "feed.act", "feed.mark"] {
             XCTAssertEqual(RequestChannel.route(requestLine("i", method: method))?.lane, .interactive, method)
         }
     }

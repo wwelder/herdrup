@@ -482,7 +482,7 @@ actor RequestChannel {
     /// history, Gram lists and file bytes.
     static let bulkMethods: Set<String> = [
         "agent.transcript", "agent.read", "pane.read", "pane.history",
-        "gram.list", "gram.get_file", "gram.get_file_chunk",
+        "gram.list", "gram.get_file", "gram.get_file_chunk", "feed.image",
     ]
 
     struct Route: Equatable {
