@@ -475,6 +475,35 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
         XCTAssertEqual(icons.count, 0, "and no icon should be staged beside it")
     }
 
+    /// A FILE URL BESIDE A WEB LINK in one item. Loaded as a URL object the item can
+    /// answer with the link; the file was then refused as "unreadable" (#48 review). The
+    /// pasteboard does not fix which answer comes first: `FileURLItemTests` covers both orders.
+    func testAFileURLBesideAWebLinkStillAttachesTheFile() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("file-and-link-pasteboard")
+
+        XCTAssertTrue(pasteIntoReply(field), "a copied file should offer Paste")
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertTrue(app.staticTexts["linked-note.txt"].waitForExistence(timeout: 10),
+                      "the file should stage — note=\(note.exists ? note.label : "none")")
+        XCTAssertEqual(field.value as? String ?? "", "", "and neither its path nor its link is pasted")
+    }
+
+    /// A DROPPED item whose URL object answers with its web link: the file url is read from
+    /// the exact type's data, requested inside the drop callback (#53 review). The provider
+    /// names the file ONLY there, so this fails if that request is removed or late.
+    func testADroppedFileBehindItsLinkStillStages() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("file-behind-link-drop")
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertTrue(app.staticTexts["behind-link.txt"].waitForExistence(timeout: 10),
+                      "the file should stage — note=\(note.exists ? note.label : "none")")
+    }
+
     /// THE PAPERCLIP (TestFlight 176 feedback). The owner's terminal composer offers the
     /// guest composer's attach button, beside the mic in the one-row composer. A file
     /// picked through its sheet stages a chip and sends exactly as a paste does: its

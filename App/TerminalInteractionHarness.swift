@@ -475,6 +475,8 @@ final class TerminalInteractionHarness: ObservableObject {
     static let navigateNotification = Notification.Name("TerminalInteractionNavigate")
     /// Sets the control pane's reply text from outside the field, the way dictation does.
     static let replyTextNotification = Notification.Name("TerminalInteractionReplyText")
+    /// Drops `[NSItemProvider]` on the control pane's reply, through the composer's own drop path.
+    static let replyDropNotification = Notification.Name("TerminalInteractionReplyDrop")
     static let agents = [MockTransport.pagingAgent(kind: "RESIZE-ALFA", pane: "ix:a"),
                          MockTransport.pagingAgent(kind: "RESIZE-BRAVO", pane: "ix:b")]
     static let driver = TerminalInteractionDriver(control: ScreenshotMock.mode == .control)
@@ -969,6 +971,35 @@ final class TerminalInteractionHarness: ObservableObject {
                 UTType.utf8PlainText.identifier: doc.path,
                 UTType.png.identifier: icon,
             ]]
+        case "file-and-link-pasteboard":
+            // One item offering a file url AND a web link: loaded as a URL object it can
+            // answer with the link, and the file must still stage.
+            let doc = FileManager.default.temporaryDirectory.appendingPathComponent("linked-note.txt")
+            try? Data("a file beside its link".utf8).write(to: doc, options: .atomic)
+            UIPasteboard.general.items = [[
+                UTType.url.identifier: URL(string: "https://example.com/linked-note")! as NSURL,
+                UTType.fileURL.identifier: doc as NSURL,
+                UTType.utf8PlainText.identifier: doc.path,
+            ]]
+        case "file-behind-link-drop":
+            // A DROPPED item whose URL object is its web link (registered first) and whose
+            // file url only its exact type's data names: the file must still stage.
+            let doc = FileManager.default.temporaryDirectory.appendingPathComponent("behind-link.txt")
+            try? Data("named only by the file url's data".utf8).write(to: doc, options: .atomic)
+            let provider = NSItemProvider()
+            func plist(_ url: URL) -> Data? {
+                try? PropertyListSerialization.data(fromPropertyList: [url.absoluteString, ""],
+                                                    format: .binary, options: 0)
+            }
+            for (type, url) in [(UTType.url, URL(string: "https://example.com/behind-link")!),
+                                (UTType.fileURL, doc)] {
+                provider.registerDataRepresentation(forTypeIdentifier: type.identifier,
+                                                    visibility: .all) { load in
+                    load(plist(url), nil)
+                    return nil
+                }
+            }
+            NotificationCenter.default.post(name: Self.replyDropNotification, object: [provider])
         case "batch-insert":
             surfaces[activeID]?.view?.insertText("batch-payload")
         case "ime-commit":
@@ -1028,7 +1059,8 @@ private struct TerminalInteractionControls: View {
         ["80x24", "120x24", "80x32", "natural", "history", "tail", "kitty",
          "reset", "server", "switch", "close", "bounce", "paste-batch", "photo-pasteboard",
          "reply-multiline-pasteboard", "reply-dictation", "newline-pasteboard", "file-pasteboard",
-         "file-url-pasteboard", "finder-document-pasteboard",
+         "file-url-pasteboard", "finder-document-pasteboard", "file-and-link-pasteboard",
+         "file-behind-link-drop",
          "batch-insert", "ime-commit", "keyboard-show", "keyboard-hide", "keyboard-nudge",
          "keyboard-show-live",
          "native-first-key", "native-first-backspace"]
