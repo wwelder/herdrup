@@ -2674,7 +2674,8 @@ struct TerminalHomeView: View {
                         SelectAgentPlaceholder(lines: glyphFieldLines, spotlight: glyphFieldSpotlight)
                     }
                 case .gram:
-                    GramTab(isActive: true, showsPills: false)
+                    // The column lists the orchestrators; while it is hidden the pills do.
+                    GramTab(isActive: true, showsPills: columnVisibility == .detailOnly)
                 case .feed:
                     FeedView()
                 case .board:
