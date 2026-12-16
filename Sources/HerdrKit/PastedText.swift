@@ -8,7 +8,9 @@ public enum PastedText {
     public static func isOnlyALink(_ text: String?) -> Bool {
         guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
               !text.contains(where: \.isWhitespace),
-              let scheme = URL(string: text)?.scheme?.lowercased() else { return false }
-        return ["http", "https", "data", "blob"].contains(scheme)
+              let link = URLComponents(string: text),
+              ["http", "https"].contains(link.scheme?.lowercased() ?? ""),
+              let host = link.host, !host.isEmpty else { return false }
+        return true
     }
 }

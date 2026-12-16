@@ -10,5 +10,9 @@ final class PastedTextTests: XCTestCase {
         XCTAssertFalse(PastedText.isOnlyALink("plain words"))
         XCTAssertFalse(PastedText.isOnlyALink(""))
         XCTAssertFalse(PastedText.isOnlyALink(nil))
+        // Not usable links.
+        XCTAssertFalse(PastedText.isOnlyALink("http:status"))
+        XCTAssertFalse(PastedText.isOnlyALink("https:"))
+        XCTAssertFalse(PastedText.isOnlyALink("data:42"))
     }
 }
