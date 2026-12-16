@@ -1,4 +1,5 @@
 import HerdrKit
+import Combine
 import SwiftUI
 import UIKit
 
@@ -83,7 +84,12 @@ final class ChatModel: ObservableObject {
         store = TranscriptStore(target: target, subagent: subagent)
         presentation = ChatPresentation()
         store.onChange = { [weak self] in self?.sync() }
+        store.onLiveFetch = { [weak self] in self?.liveFetches.send($0) }
     }
+
+    /// Each fetch whose page was applied live (`TranscriptStore.onLiveFetch`). A subject, not
+    /// a published value: a poll that changes nothing must not redraw the chat.
+    let liveFetches = PassthroughSubject<Int, Never>()
 
     var target: String { store.target }
 

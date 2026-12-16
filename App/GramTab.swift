@@ -585,8 +585,8 @@ struct GramMachinePicker: View {
 }
 
 /// Gram's sidebar on a wide layout (regular width: iPad, Mac): one row per orchestrator, with its
-/// machine, what it is doing and for how long, and a dot when it finished a turn since you last
-/// had it open. The row picked is the conversation in the detail column (`GramTab`, no pills).
+/// machine, what it is doing and for how long, and a dot when it finished a turn its Chat has not
+/// shown live yet (`TerminalPaneContent.onTranscriptSeen`). The row picked is the conversation in the detail column (`GramTab`, no pills).
 struct GramOrchestratorList: View {
     @ObservedObject private var saved = SavedHostsStore.shared
     @ObservedObject private var store = OrchestratorTabsStore.shared

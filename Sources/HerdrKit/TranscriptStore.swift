@@ -239,6 +239,13 @@ public final class TranscriptStore {
     /// answered yet (`showCached`). A loaded page or a failed refresh ends it.
     public private(set) var isShowingCached = false
     public var onChange: (() -> Void)?
+    /// Transcript fetches started so far: each newest or after fetch takes the next number
+    /// as it starts.
+    public private(set) var fetchesStarted = 0
+    /// Called with a fetch's number whenever its page is applied live, changed or not: proof
+    /// that the chat shows the server's transcript as of a moment after that fetch started.
+    /// A refresh that only joined another, or failed, or was cancelled, calls nothing.
+    public var onLiveFetch: ((Int) -> Void)?
 
     private var afterCursor: String?
     private var beforeCursor: String?
@@ -299,6 +306,8 @@ public final class TranscriptStore {
             return
         }
         let version = generation
+        fetchesStarted += 1
+        let fetch = fetchesStarted
         do {
             let page = try await client.agentTranscript(target: target, after: after, subagent: subagent)
             guard version == generation else { return }
@@ -309,6 +318,7 @@ public final class TranscriptStore {
                 return
             }
             mergeAfter(page)
+            onLiveFetch?(fetch)
         } catch AgentTranscriptError.cursorExpired {
             guard version == generation else { return }
             await reload(client: client)
@@ -326,10 +336,13 @@ public final class TranscriptStore {
     public func reload(client: HerdrClient) async {
         generation += 1
         let version = generation
+        fetchesStarted += 1
+        let fetch = fetchesStarted
         do {
             let page = try await client.agentTranscript(target: target, limit: newestPageTurns, subagent: subagent)
             guard version == generation else { return }
             applyNewest(page)
+            onLiveFetch?(fetch)
         } catch is CancellationError {
             return
         } catch {
