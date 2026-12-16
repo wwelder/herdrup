@@ -1,0 +1,14 @@
+import XCTest
+@testable import HerdrKit
+
+final class PastedTextTests: XCTestCase {
+    func testOnlyABareLinkLetsTheImageWin() {
+        XCTAssertTrue(PastedText.isOnlyALink("https://pbs.twimg.com/media/abc.jpg?name=large"))
+        XCTAssertTrue(PastedText.isOnlyALink("  http://example.com/a.png\n"))
+        XCTAssertFalse(PastedText.isOnlyALink("Look at this https://example.com/a.png"))
+        XCTAssertFalse(PastedText.isOnlyALink("/Users/me/Desktop/shot.png"))
+        XCTAssertFalse(PastedText.isOnlyALink("plain words"))
+        XCTAssertFalse(PastedText.isOnlyALink(""))
+        XCTAssertFalse(PastedText.isOnlyALink(nil))
+    }
+}

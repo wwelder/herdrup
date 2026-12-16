@@ -5331,6 +5331,9 @@ struct ComposerTextField: UIViewRepresentable {
     var onReturn: ((String) -> Void)?
     var onCommandReturn: (() -> Void)?
     var onPasteFile: ((NSItemProvider) -> Bool)?
+    /// Files or images dropped on the text itself (`ReplyTextView`), which the text view would
+    /// otherwise take as their link or path.
+    var onDropFiles: (([NSItemProvider]) -> Void)?
     /// The pull-to-expand editor's height; nil lets the field size itself to its text,
     /// up to `ComposerStyle.visibleLines`.
     var fixedHeight: CGFloat?
@@ -5349,6 +5352,8 @@ struct ComposerTextField: UIViewRepresentable {
     func makeUIView(context: Context) -> ReplyTextView {
         let view = ReplyTextView()
         view.onPasteFile = onPasteFile
+        view.onDropFiles = onDropFiles
+        view.textDropDelegate = view
         view.onCommandReturn = onCommandReturn
         view.delegate = context.coordinator
         view.backgroundColor = .clear
@@ -5376,6 +5381,7 @@ struct ComposerTextField: UIViewRepresentable {
         view.isApplyingUpdate = true
         defer { view.isApplyingUpdate = false }
         view.onPasteFile = onPasteFile
+        view.onDropFiles = onDropFiles
         view.onCommandReturn = onCommandReturn
         view.configureTypography()
         view.setPlaceholder(placeholder)
@@ -5512,8 +5518,32 @@ struct ComposerTextField: UIViewRepresentable {
         }
     }
 
-    final class ReplyTextView: UITextView {
+    final class ReplyTextView: UITextView, UITextDropDelegate {
         var onPasteFile: ((NSItemProvider) -> Bool)?
+        var onDropFiles: (([NSItemProvider]) -> Void)?
+
+        /// A drag that carries a file or an image, from Finder, Photos or a browser. Dropped
+        /// on the text, it used to land as its link or path: the text view takes every drop
+        /// it can read as text, before the composer's own drop target sees it.
+        private func carriesFiles(_ session: UIDropSession) -> Bool {
+            session.hasItemsConforming(toTypeIdentifiers: [UTType.fileURL.identifier, UTType.image.identifier])
+        }
+
+        func textDroppableView(_ textDroppableView: UIView & UITextDroppable,
+                               proposalForDrop drop: UITextDropRequest) -> UITextDropProposal {
+            guard onDropFiles != nil, !drop.isSameView, carriesFiles(drop.dropSession) else {
+                return drop.suggestedProposal
+            }
+            let proposal = UITextDropProposal(operation: .copy)
+            proposal.dropPerformer = .delegate   // staged as attachments; nothing is inserted
+            return proposal
+        }
+
+        func textDroppableView(_ textDroppableView: UIView & UITextDroppable, willPerformDrop drop: UITextDropRequest) {
+            guard let onDropFiles, !drop.isSameView, carriesFiles(drop.dropSession) else { return }
+            onDropFiles(drop.dropSession.items.map(\.itemProvider))
+        }
+
         var onCommandReturn: (() -> Void)?
         private lazy var sendKeyCommand: UIKeyCommand = {
             let command = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(commandReturn))
@@ -5634,7 +5664,9 @@ struct ComposerTextField: UIViewRepresentable {
                 // is the outcome this whole change exists to remove.
                 return
             }
-            if !UIPasteboard.general.hasStrings, let type = PastedFile.pasteboardType(),
+            // ...except a bare link beside an IMAGE: that is "Copy Image" in a browser or a
+            // chat app, and the image is what was copied.
+            if !UIPasteboard.general.hasStrings || Self.imageWithItsLink(), let type = PastedFile.pasteboardType(),
                let provider = UIPasteboard.general.itemProviders.first(where: {
                    $0.hasItemConformingToTypeIdentifier(type.identifier)
                }),
@@ -5643,6 +5675,11 @@ struct ComposerTextField: UIViewRepresentable {
                 return
             }
             super.paste(sender)
+        }
+
+        private static func imageWithItsLink() -> Bool {
+            UIPasteboard.general.types.contains { UTType($0)?.conforms(to: .image) == true }
+                && PastedText.isOnlyALink(UIPasteboard.general.string)
         }
 
         private var shouldRevealCaretAfterLayout = false
@@ -6940,6 +6977,7 @@ struct TerminalPaneContent: View {
                     sendTapped(currentText)
                 },
                 onPasteFile: pasteReplyAttachment,
+                onDropFiles: { _ = acceptDroppedFiles($0) },
                 fixedHeight: editorHeight
             )
             .frame(minWidth: 0, maxWidth: .infinity)
