@@ -539,6 +539,20 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
     /// Long-press the reply field and tap Paste. Returns false when the menu never offered
     /// it, so the caller can fail with its own message.
     private func pasteIntoReply(_ field: XCUIElement) -> Bool {
+        // Focus first, and press only once the composer has held still for 3 s. Focusing
+        // brings the software keyboard up, and on the CI simulator it can go down again by
+        // itself; either move takes the composer with it and closes an edit menu opened
+        // before. CI 49737973027 (Xcode 27, iPhone and iPad): Paste showed, the keyboard
+        // left, the composer dropped and the menu closed during XCUITest's 10 s idle wait
+        // before the tap ("No matches found ... label == \"Paste\"").
+        field.tap()
+        var last = field.frame, still = Date()
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline, Date().timeIntervalSince(still) < 3 {
+            Thread.sleep(forTimeInterval: 0.3)
+            let now = field.frame
+            if now != last { last = now; still = Date() }
+        }
         field.press(forDuration: 1)
         let paste = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == %@", "Paste"))

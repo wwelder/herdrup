@@ -564,6 +564,13 @@ final class ChatUXSmokeTests: XCTestCase {
         XCTFail("\(what) never came into view: \(element.frame)", file: file, line: line)
     }
 
+    /// The app's largest window. Not `windows.firstMatch`: on iPad (iOS 26.5 and 27.2) that is
+    /// a 0 x 0 window, every frame intersected with it is null, and no colour is ever found.
+    private func largestWindow(_ app: XCUIApplication) -> CGRect {
+        app.windows.allElementsBoundByIndex.map(\.frame)
+            .max { $0.width * $0.height < $1.width * $1.height } ?? app.frame
+    }
+
     /// #550: the chat in omp's theme (dark-tokyo-night). Headings and each step's tool name
     /// are in the accent; code in a known language is highlighted on the theme's code ground,
     /// a language the highlighter does not know stays plain, and typing over all of it draws
@@ -599,11 +606,13 @@ final class ChatUXSmokeTests: XCTestCase {
         let swift = app.staticTexts.matching(NSPredicate(format: "identifier == 'gram-code-text' AND label CONTAINS 'resort'")).firstMatch
         XCTAssertTrue(swift.waitForExistence(timeout: 5), app.debugDescription)
         bringIntoView(swift, in: app, "the Swift block")
-        let window = app.windows.firstMatch.frame
-        // Highlighting runs off the main thread: give it a moment to land.
-        for _ in 0..<10 {
+        // Highlighting runs off the main thread: wait (up to 15 s) until a screenshot shows
+        // the block's keywords and strings, reading its frame again with each screenshot.
+        var swiftFrame = CGRect.null
+        for _ in 0..<30 {
             pixels = try XCTUnwrap(ScreenPixels(app.screenshot()))
-            if pixels.count(string, in: swift.frame.intersection(window)) > 0 { break }
+            swiftFrame = swift.frame.intersection(largestWindow(app))
+            if pixels.count(accent, in: swiftFrame) > 8, pixels.count(string, in: swiftFrame) > 8 { break }
             Thread.sleep(forTimeInterval: 0.5)
         }
         record(app, "chat-colours")
@@ -611,10 +620,9 @@ final class ChatUXSmokeTests: XCTestCase {
         let paragraph = app.staticTexts["The re-sort moves the row under your finger."]
         XCTAssertTrue(paragraph.exists, app.debugDescription)
         XCTAssertEqual(pixels.count(accent, in: paragraph.frame), 0, "body text stays the text colour")
-        let swiftFrame = swift.frame.intersection(window)
         for (colour, kind) in [(accent, "keywords"), (string, "strings"), (comment, "comments"), (function, "functions"),
                                (number, "numbers"), (type, "types"), (codeText, "plain code")] {
-            XCTAssertGreaterThan(pixels.count(colour, in: swiftFrame), 8, "the Swift block should colour its \(kind)")
+            XCTAssertGreaterThan(pixels.count(colour, in: swiftFrame), 8, "the Swift block should colour its \(kind) in \(swiftFrame)")
         }
         XCTAssertGreaterThan(pixels.count(codeBackground, in: swiftFrame), 500, "code sits on the theme's code ground")
 
@@ -623,15 +631,17 @@ final class ChatUXSmokeTests: XCTestCase {
         XCTAssertTrue(plain.waitForExistence(timeout: 5), app.debugDescription)
         bringIntoView(plain, in: app, "the plain block")
         bringIntoView(bash, in: app, "the bash block")
-        for _ in 0..<10 {
+        var bashFrame = CGRect.null
+        for _ in 0..<30 {
             pixels = try XCTUnwrap(ScreenPixels(app.screenshot()))
-            if pixels.count(string, in: bash.frame.intersection(window)) > 0 { break }
+            bashFrame = bash.frame.intersection(largestWindow(app))
+            if pixels.count(comment, in: bashFrame) > 8, pixels.count(string, in: bashFrame) > 8 { break }
             Thread.sleep(forTimeInterval: 0.5)
         }
         record(app, "chat-colours-code")
-        let bashFrame = bash.frame.intersection(window)
+        let window = largestWindow(app)
         for (colour, kind) in [(comment, "comment"), (function, "commands"), (string, "string")] {
-            XCTAssertGreaterThan(pixels.count(colour, in: bashFrame), 8, "the bash block should colour its \(kind)")
+            XCTAssertGreaterThan(pixels.count(colour, in: bashFrame), 8, "the bash block should colour its \(kind) in \(bashFrame)")
         }
         let plainFrame = plain.frame.intersection(window)
         XCTAssertGreaterThan(pixels.count(codeText, in: plainFrame), 8, "an unknown language is drawn in the code text colour")
