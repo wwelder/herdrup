@@ -61,7 +61,9 @@ final class GramFileCacheTests: XCTestCase {
             .appendingPathComponent("payload")
         let payloads = try FileManager.default
             .contentsOfDirectory(at: payloadDir, includingPropertiesForKeys: nil)
-        XCTAssertEqual(payloads, [payloadDir.appendingPathComponent("new-name.txt")],
+        // Names, not URLs: on Darwin the temp root is /var/... and contentsOfDirectory
+        // answers with the resolved /private/var/... path, so equal files compared unequal.
+        XCTAssertEqual(payloads.map(\.lastPathComponent), ["new-name.txt"],
                        "a replaced entry must not leave the previous payload behind")
 
         let hit = try XCTUnwrap(GramFileCache.cached(id: "msg-1", in: root))

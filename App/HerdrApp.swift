@@ -6114,7 +6114,10 @@ struct TerminalPaneContent: View {
                 // byte firehose (#40), full-bleed as the machine ground. A terminal
                 // tap enables direct PTY input; the reply bar remains the deliberate
                 // prompt path for agent messages.
-                Group {
+                // A ZStack, not a Group: a Group hands its modifiers to each branch, so
+                // the Chat overlay below would belong to the branch and remount (and refetch,
+                // and jump to the tail under a tap) when Chat's first page mounts the terminal.
+                ZStack {
                     if mountsTerminal {
                         LiveTerminalView(client: client, paneID: paneID,
                                          geometryKey: agent?.session.map { "\($0)/\(paneID)" },
@@ -11136,9 +11139,11 @@ final class RosterStressDriver: @unchecked Sendable {
             "pane_id": "stress:bottom",
             "name": "scroll-bottom-marker",
             "agent": "claude",
-            // The Idle section starts collapsed. Keep this marker at the bottom of
-            // the expanded Working section so the UI test can prove displacement.
-            "agent_status": "working",
+            // The LAST row, so the UI test can prove displacement: idle is the last
+            // group and the oldest change sorts last in it. It was the end of Working
+            // while Idle started folded; with idle always shown (edeed84d) ~27 idle rows
+            // followed it and the test's swipes carried it off the top instead.
+            "agent_status": "idle",
             "cwd": "/root/stress",
             "terminal_title_stripped": "must become visible",
             "last_completed_turn": ["completed_unix_ms": 1],

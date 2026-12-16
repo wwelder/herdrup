@@ -17,9 +17,10 @@ class TerminalInteractionTestCase: XCTestCase {
     /// history records, where the prompt is legitimately off-viewport.
     private(set) var fixtureMode = ""
 
-    func launch(_ mode: String, environment: [String: String] = [:]) {
+    func launch(_ mode: String, environment: [String: String] = [:], arguments: [String] = []) {
         fixtureMode = mode
         app = XCUIApplication()
+        app.launchArguments = arguments
         app.launchEnvironment = environment
         app.launchEnvironment["HERDR_SCREENSHOT_MOCK"] = mode
         app.launch()
@@ -572,8 +573,14 @@ final class TerminalResizeTests: TerminalInteractionTestCase {
     /// Going to the background releases the claim BEFORE the app comes back (a release sent
     /// while inactive), and the pane claims again on return. The grace is long, so only the
     /// background can have released.
+    ///
+    /// Picture in Picture OFF: it is on by default and starts by itself when the app leaves
+    /// with a pane in front, and a pane PiP keeps showing keeps its claim by design
+    /// (`sceneBackgrounded: wasBackgrounded && !pip.isActive`). With it on, Home started PiP
+    /// and no release could go out; this test is about the plain background.
     func testAppBackgroundReleasesClaimAndReturnReclaims() {
-        launch("resize", environment: ["HERDR_CLAIM_GRACE_MS": "600000"])
+        launch("resize", environment: ["HERDR_CLAIM_GRACE_MS": "600000"],
+               arguments: ["-pip.enabled", "<false/>"])
         let before = wait { self.claimCount("claims", pane: "ix:a", in: $0) > 0 }
         let claimsBefore = claimCount("claims", pane: "ix:a", in: before)
         let releasesBefore = claimCount("inactiveReleases", pane: "ix:a", in: before)
