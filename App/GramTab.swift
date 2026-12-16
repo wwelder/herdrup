@@ -169,8 +169,8 @@ final class OrchestratorTabsStore: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
 
-    /// The saved machine a tab names (`MachineName.pick`), when exactly one is; the Gram
-    /// machine when the tab names none.
+    /// The saved machine a tab names exactly (`MachineName.pick`), when exactly one does; the
+    /// Gram machine when the tab names none.
     static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
         guard let name = tab.machine?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
             return gramMachine
@@ -219,7 +219,7 @@ struct GramTab: View {
             return .success(Destination(host: machine, agent: agentName, picksMachine: true))
         }
         guard let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) else {
-            return .failure(Problem(text: "No single saved machine is named “\(tab.machine ?? "")” on this device. Name it once in Settings → Machines, or use its host in gram-tabs.json."))
+            return .failure(Problem(text: "Machine not found: no single machine saved on this device has the label or host “\(tab.machine ?? "")”. Save it in Settings → Machines, or write its saved host exactly in gram-tabs.json. Nothing is sent from this tab until then."))
         }
         return .success(Destination(host: host, agent: tab.agentName, picksMachine: false))
     }

@@ -54,8 +54,9 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   Settings → Gram picks the machine it runs on and its agent name (default `orchestrator`).
   With several orchestrators, list them in `~/.config/herdr/gram-tabs.json` on that machine,
   e.g. `[{"name":"fleet","agent":"orchestrator"},{"name":"safety","machine":"r2"}]`
-  (`machine`: a saved machine's label or host, or the first part of a host saved in full such as
-  `penthouse` for `penthouse.tail1234.ts.net`; default the Gram machine; `agent`: its herdr
+  (`machine`: a saved machine's label or host, exactly, e.g. `penthouse.tail1234.ts.net` when it
+  is saved by that full name; a name that matches no machine or several shows "Machine not
+  found" and sends nothing; default the Gram machine; `agent`: its herdr
   name, default `name`). In a narrow window (iPhone) Gram shows one pill per orchestrator; in a
   wide one (iPad, Mac) its sidebar lists them, each with its machine, what it is doing and for how long, and a
   dot when it finished a turn since you last had it open. Each finds its agent by name in any
