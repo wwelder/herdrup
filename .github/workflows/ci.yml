@@ -339,37 +339,69 @@ jobs:
               --output-path "${bundle%.xcresult}-attachments"
           done
 
+      - name: Upload terminal receipts and first-failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminal-test-results-${{ matrix.shard }}
+          path: |
+            TestReceipts/
+            SimulatorDevices.json
+          if-no-files-found: ignore
+
+      - name: Stop every test and simulator process
+        # Before the crash check: a report can be written as a process dies. Shuts down every
+        # simulator on this (ephemeral) runner and waits for xcodebuild, simctl and every
+        # simulator's launchd_sim (the app and test runner live under it) to exit; whatever
+        # is left after 3 min is killed, and the step fails if anything still survives.
+        if: always()
+        run: |
+          set -uo pipefail
+          xcrun simctl shutdown all || echo "::warning::simctl shutdown all failed; waiting for the processes anyway"
+          alive() { pgrep -lx 'xcodebuild|simctl|launchd_sim|xcresulttool'; }
+          deadline=$((SECONDS + 180))
+          while alive >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 5; done
+          if alive; then
+            echo "::warning::still running after 180 s; killing them"
+            pkill -9 -x 'xcodebuild|simctl|launchd_sim|xcresulttool' || true
+            sleep 5
+            if alive; then
+              echo "::error::test or simulator processes survive; the crash check cannot be final"
+              exit 1
+            fi
+          fi
+          echo "no test or simulator process left"
+
       - name: Fail on any crash report
-        # ANY CRASH REPORT MAKES THE JOB RED, whatever xcodebuild returned: XCTest can
-        # relaunch a crashed app and still pass the test. Counts every .ips or .crash attached
-        # to a result bundle (exported above) and every one written on this Mac during the
-        # job, of any process; copies the Mac's into TestReceipts/crash-reports for upload.
+        # THE JOB'S LAST STEP, after every test and simulator process has exited (above) and
+        # 20 s more. ANY CRASH REPORT MAKES THE JOB RED, whatever xcodebuild returned: XCTest
+        # can relaunch a crashed app and still pass the test. Red on any file newer than the
+        # job's start in the runner user's or the system's Library/Logs/DiagnosticReports
+        # (symlinks followed, at the root and below), on any .ips or .crash attached to a
+        # result bundle, and on any error while scanning: a folder that is missing, unreadable
+        # or behind a parent that denies traversal, or a find that reports any error. Each
+        # report's first lines go to the log; the receipts were uploaded above.
         if: always()
         run: |
           set -euo pipefail
+          sleep 20
           if [ ! -f "$RUNNER_TEMP/job-start" ]; then
             echo "::error::no job-start marker; cannot tell which crash reports are this job's"
             exit 1
           fi
-          # The verdict comes from the reports found, never from copying them. ANY ERROR WHILE
-          # SCANNING FAILS THE JOB: a report folder that is missing, not a directory or not
-          # traversable (its own or a parent's permissions), or a find that reports any error
-          # inside it. -H follows a report folder that is itself a symlink.
           host=""
           for dir in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
             if [ ! -d "$dir" ] || [ ! -x "$dir" ] || [ ! -r "$dir" ]; then
               echo "::error::cannot search $dir for crash reports: missing, not a directory or not readable"
               exit 1
             fi
-            if ! listed=$(find -H "$dir" -type f \( -name '*.ips' -o -name '*.crash' \) \
-                -newer "$RUNNER_TEMP/job-start" -print); then
-              echo "::error::cannot search $dir for crash reports"
+            if ! listed=$(find -L "$dir" ! -type d -newer "$RUNNER_TEMP/job-start" -print); then
+              echo "::error::cannot search all of $dir for crash reports"
               exit 1
             fi
             host+="$listed"$'\n'
           done
-          if ! attached=$(find TestReceipts -path TestReceipts/crash-reports -prune -o -type f \
-              \( -name '*.ips' -o -name '*.crash' \) -print); then
+          if ! attached=$(find -L TestReceipts -type f \( -name '*.ips' -o -name '*.crash' \) -print); then
             echo "::error::cannot search TestReceipts for attached crash reports"
             exit 1
           fi
@@ -381,22 +413,13 @@ jobs:
           echo "$found" | while read -r report; do echo "::error::crash report: $report"; done
           { echo "### Crash reports (the job fails on any)"; echo "$found" | sed 's/^/- /'; } \
             >>"$GITHUB_STEP_SUMMARY"
-          # Keep the runner's reports for the upload; a copy that fails is reported too.
-          mkdir -p TestReceipts/crash-reports
           echo "$host" | sed '/^$/d' | while read -r report; do
-            cp "$report" TestReceipts/crash-reports/ || echo "::error::could not copy $report"
+            echo "::group::$report"
+            head -c 20000 "$report" || echo "::error::could not read $report"
+            echo
+            echo "::endgroup::"
           done
           exit 1
-
-      - name: Upload terminal receipts and first-failure diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: terminal-test-results-${{ matrix.shard }}
-          path: |
-            TestReceipts/
-            SimulatorDevices.json
-          if-no-files-found: ignore
 
   # The required status check on main. It keeps the name the branch protection rule
   # already requires, and passes only if every device shard passed.
