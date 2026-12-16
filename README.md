@@ -262,11 +262,13 @@ iPhone job runs font, status-motion and remaining app tests. A failed first run 
 its job even if the diagnostic rerun passes; there are no retries, and a build is never
 retried. An exit 0 alone is never a pass: every round, the SwiftTerm one and the optimized
 Settings regression included, also needs a readable result bundle with passed tests and no
-failures (the Settings one: its one test, passed). Any crash report (`.ips` or `.crash`)
-attached to a result bundle, or written during the job in the runner's or the system's
-`Library/Logs/DiagnosticReports`, fails the job too, whatever `xcodebuild` returned (XCTest can
+failures (the Settings one: its one test, passed). The job's last step checks for crashes,
+after every test and simulator process has exited and 20 s more: any file newer than the job's
+start in the runner's or the system's `Library/Logs/DiagnosticReports`, or any `.ips` or
+`.crash` attached to a result bundle, fails the job, whatever `xcodebuild` returned (XCTest can
 relaunch a crashed app and pass); so does any error while scanning (a report folder that is
-missing, unreadable or behind a parent that denies traversal) or a report that cannot be copied. The runner's reports are uploaded under `TestReceipts/crash-reports/`.
+missing, unreadable or behind a parent that denies traversal). Each report's first lines are in
+that step's log.
 Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.
