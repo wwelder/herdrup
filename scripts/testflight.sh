@@ -38,20 +38,30 @@ cd "$(dirname "$0")/.."
 # its own signature.
 umask 022
 
-# Fails on any file or folder under $1 that other users cannot read (ITMS-90255).
+# Fails on any file or folder under $1 that other users cannot read or enter (ITMS-90255).
+# `awk 'NR<=20'` caps the listing but reads it all: `head` would end the pipe early
+# (SIGPIPE under pipefail) and the script would exit before printing anything.
 require_readable() {
   local bad
-  bad=$(find "$1" \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \) 2>/dev/null | head -20)
+  bad=$(find "$1" \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \) | awk 'NR<=20')
   [ -z "$bad" ] || { echo "error: not readable by other users (ITMS-90255):" >&2; echo "$bad" >&2; exit 1; }
 }
 
-# The same for a built .pkg: every path in its payload's bill of materials.
+# The same for a built .pkg: every path in its payload's bill of materials, folders
+# needing read AND enter. A package whose bill of materials cannot be read fails.
 require_readable_pkg() {
-  local tmp bad
-  tmp=$(mktemp -d); pkgutil --expand "$1" "$tmp/x"
-  bad=$(find "$tmp/x" -name Bom -exec lsbom -p Mf {} \; | awk '$1 !~ /^.......r/' | head -20)
+  local tmp bom modes bad="" count=0
+  tmp=$(mktemp -d)
+  pkgutil --expand "$1" "$tmp/x" || { rm -rf "$tmp"; echo "error: cannot expand $1" >&2; exit 1; }
+  while IFS= read -r bom; do
+    modes=$(lsbom -p Mf "$bom" 2>/dev/null) || modes=""
+    [ -n "$modes" ] || { rm -rf "$tmp"; echo "error: cannot read the bill of materials $bom" >&2; exit 1; }
+    count=$((count + 1))
+    bad+=$(printf '%s\n' "$modes" | awk '/^d/ ? $1 !~ /^d......r.x/ : $1 !~ /^.......r/')$'\n'
+  done < <(find "$tmp/x" -name Bom)
   rm -rf "$tmp"
-  [ -z "$bad" ] || { echo "error: $1 installs files other users cannot read (ITMS-90255):" >&2; echo "$bad" >&2; exit 1; }
+  [ "$count" -gt 0 ] || { echo "error: no bill of materials in $1" >&2; exit 1; }
+  [ -z "${bad//[$'\n']/}" ] || { echo "error: $1 installs files other users cannot read (ITMS-90255):" >&2; printf '%s' "$bad" | awk 'NF && ++n<=20' >&2; exit 1; }
 }
 
 SCHEME="${SCHEME:-Herdr}"
