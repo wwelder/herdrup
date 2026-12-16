@@ -9,8 +9,10 @@ Fail-closed: a file is only listed when it is
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or
-  - a host ExcUserFault_*.ips whose header says is_simulated 1 (a fault report: the
-    process was not terminated), or a host JetsamEvent-*.ips with bug_type 298 (the
+  - in the system's report folder (SYSTEM_REPORTS; simulator processes report to the
+    runner user's), a host ExcUserFault_*.ips whose header says platform 1 (macOS) and
+    is_simulated 1 (a fault report: the process was not terminated), or a host
+    JetsamEvent-*.ips with bug_type 298 and no platform other than macOS (the
     host's memory-pressure snapshot; a kill that matters shows as a failed result).
 Anything else, an unreadable file or one this cannot parse, is red. A new daemon is
 red until named here in a PR.
@@ -35,6 +37,8 @@ SIMULATOR_DAEMONS = {
     "nsurlsessiond",
 }
 IOS_SIMULATOR = 7
+MACOS = 1
+SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 
 
@@ -55,9 +59,12 @@ def classify(path):
         if not isinstance(name, str):
             name = repr(name)
         base = os.path.basename(path)
-        if base.startswith("ExcUserFault_") and type(header.get("is_simulated")) is int and header["is_simulated"] == 1:
+        on_host = path.startswith(SYSTEM_REPORTS)
+        if (on_host and base.startswith("ExcUserFault_") and header.get("platform") == MACOS
+                and type(header.get("is_simulated")) is int and header["is_simulated"] == 1):
             return "listed", f"host fault report, process not terminated: {name}"
-        if base.startswith("JetsamEvent-") and header.get("bug_type") == "298":
+        if (on_host and base.startswith("JetsamEvent-") and header.get("bug_type") == "298"
+                and header.get("platform", MACOS) == MACOS):
             return "listed", "host memory-pressure report (JetsamEvent)"
         if header.get("platform") == IOS_SIMULATOR and name in SIMULATOR_DAEMONS:
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
