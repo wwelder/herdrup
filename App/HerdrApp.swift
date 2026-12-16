@@ -5318,13 +5318,19 @@ private enum PastedFile {
     }
 
     /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
-    /// drop): a file url or an image is a file, even beside its link or its path (a
-    /// browser's image, a Finder file); otherwise any text or link is text; otherwise
-    /// concrete bytes are a file.
+    /// drop): a file url, an image or a document (PDF, audio, video) is a file, even beside
+    /// its link, its path or its text; otherwise an item that loads as a string or a link
+    /// is text (a page's selection, which also carries HTML and a web archive); otherwise
+    /// other concrete bytes are a file.
     static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-        if types.contains(where: { $0.conforms(to: .fileURL) || $0.conforms(to: .image) }) { return .file }
-        if types.contains(where: { $0.conforms(to: .text) || $0.conforms(to: .url) }) { return .text }
+        if types.contains(where: {
+            $0.conforms(to: .fileURL) || $0.conforms(to: .image)
+                || $0.conforms(to: .pdf) || $0.conforms(to: .audiovisualContent)
+        }) { return .file }
+        if provider.canLoadObject(ofClass: NSString.self) || provider.canLoadObject(ofClass: URL.self) {
+            return .text
+        }
         return types.contains(where: isAttachment) ? .file : .other
     }
 }
@@ -6089,12 +6095,16 @@ struct TerminalPaneContent: View {
     /// sent at once submitted the prompt without its last words.
     private func submitAfterVoice() {
         guard !voiceFinishing else { return }
+        guard !loadingReplyAttachment else {
+            actionNote = "Wait for the attachments to finish adding."
+            return
+        }
         voiceFinishing = true
         voiceStopToken += 1
         Task {
             await client.settleAgentVoice(pane: paneID)
             voiceFinishing = false
-            if hasReplyContent { sendTapped() } else { send(.key("Enter")) }
+            if hasReplyContent || loadingReplyAttachment { sendTapped() } else { send(.key("Enter")) }
         }
     }
 
@@ -6997,7 +7007,7 @@ struct TerminalPaneContent: View {
                     sendTapped(currentText)
                 },
                 onPasteFile: pasteReplyAttachment,
-                onDropItems: takeReplyItems,
+                onDropItems: { takeReplyItems($0, textAt: $1, perform: $2) },
                 fixedHeight: editorHeight
             )
             .frame(minWidth: 0, maxWidth: .infinity)
@@ -7045,7 +7055,7 @@ struct TerminalPaneContent: View {
                     }
                 if !hasReplyContent && !agentVoiceLive {
                     SavedPromptsMenu(onSelect: usePrompt)
-                        .disabled(sending || autoDelivering || replyDictating)
+                        .disabled(sending || autoDelivering || replyDictating || loadingReplyAttachment)
                 } else {
                     Button {
                         if agentVoiceLive { submitAfterVoice(); return }
@@ -7110,7 +7120,7 @@ struct TerminalPaneContent: View {
     @discardableResult
     private func pasteReplyAttachment(_ provider: NSItemProvider) -> Bool {
         guard PastedFile.kind(of: provider) == .file else { return false }
-        return takeReplyItems([provider], textAt: nil, perform: true)
+        return takeReplyItems([provider], textAt: nil, perform: true, pasted: true)
     }
 
     /// Takes what a drop or a file paste carries, deciding PER ITEM before accepting:
@@ -7120,13 +7130,15 @@ struct TerminalPaneContent: View {
     /// until it returns. The composer stays busy (`loadingReplyAttachment`: no send, no
     /// other import) until the whole batch has landed.
     ///
-    /// `perform` false only answers whether anything would be taken (a drop proposal);
-    /// when nothing would, it shows why.
+    /// `perform` false only answers whether anything would be taken (a drop proposal),
+    /// touching no state.
     @discardableResult
-    private func takeReplyItems(_ providers: [NSItemProvider], textAt offset: Int?, perform: Bool) -> Bool {
-        // One batch at a time: a second one would end the first's busy state early.
-        guard !loadingReplyAttachment else {
-            actionNote = "Still adding the last attachments."
+    private func takeReplyItems(_ providers: [NSItemProvider], textAt offset: Int?, perform: Bool,
+                                pasted: Bool = false) -> Bool {
+        // One batch at a time: a second one would end the first's busy state early. Nor
+        // during a pre-filled task's delivery, which sends and clears the draft on its own.
+        guard !loadingReplyAttachment, !autoDelivering else {
+            if perform { actionNote = loadingReplyAttachment ? "Still adding the last attachments." : "Wait for the task to be sent." }
             return false
         }
         let plan = ComposerDrop.plan(
@@ -7135,13 +7147,15 @@ struct TerminalPaneContent: View {
             limit: ComposerStaging.maxAttachments,
             fileRefusal: replyAttachmentRefusal(),
             takesText: replyFieldEditable)
+        // A proposal (`perform` false) only answers; the note is for a drop that happened.
         guard plan.takesAnything else {
-            if let note = ComposerDrop.note(refusal: plan.refusal, skipped: plan.skipped) { actionNote = note }
+            if perform, let note = ComposerDrop.note(refusal: plan.refusal, skipped: plan.skipped) { actionNote = note }
             return false
         }
         guard perform else { return true }
         loadingReplyAttachment = true
         ctrlArmed = false
+        let draft = reply
         // ponytail: up to `maxAttachments` files load and copy at once (each size-checked
         // before its copy); serialise the loads if that disk burst ever matters.
         let batch = ReplyBatch(count: providers.count)
@@ -7155,10 +7169,12 @@ struct TerminalPaneContent: View {
                 }
             }
         }
-        for index in plan.files { Self.stageReplyFile(providers[index], done: collect(index)) }
+        // A paste's items stay readable after it returns; a drop's do not, so a drop asks
+        // for one representation per item, here, and never falls back later.
+        for index in plan.files { Self.stageReplyFile(providers[index], lateFallback: pasted, done: collect(index)) }
         for index in plan.texts { Self.loadReplyText(providers[index], done: collect(index)) }
         group.notify(queue: .main) {
-            finishReplyItems(batch.items.compactMap { $0 }, plan: plan, textAt: offset)
+            finishReplyItems(batch.items.compactMap { $0 }, plan: plan, textAt: offset, in: draft)
         }
         return true
     }
@@ -7210,7 +7226,10 @@ struct TerminalPaneContent: View {
 
     /// Loads and stages one file item, copying inside the provider's callback (its file is
     /// gone after it returns). The size is checked before the copy (`GramStaging.stageCopy`).
-    private static func stageReplyFile(_ provider: NSItemProvider, done: @escaping (ReplyItem?) -> Void) {
+    /// One representation is asked for, chosen here; `lateFallback` (a paste only) lets an
+    /// in-memory item with no file representation be read as data afterwards.
+    private static func stageReplyFile(_ provider: NSItemProvider, lateFallback: Bool,
+                                       done: @escaping (ReplyItem?) -> Void) {
         let types = provider.registeredTypeIdentifiers.lazy.compactMap { UTType($0) }
         // A FILE URL WINS when the item carries one. A Finder copy of a document vends
         // the file url AND the document's ICON (com.apple.icns, which conforms to
@@ -7222,15 +7241,14 @@ struct TerminalPaneContent: View {
         // Without a file url the item is in-memory: a screenshot, an image copied out of
         // Safari, a PDF put on the pasteboard as data. Then an image wins over any other
         // concrete type.
-        // Never a Finder document's icon (see above), even when its file cannot be read.
-        let concrete = types.first(where: { $0.conforms(to: .image) && $0 != .icns })
-            ?? types.first(where: { PastedFile.isAttachment($0) && $0 != .icns })
         guard types.contains(where: { $0.conforms(to: .fileURL) }) else {
-            guard let concrete else {
+            guard let concrete = types.first(where: { $0.conforms(to: .image) })
+                    ?? types.first(where: { PastedFile.isAttachment($0) })
+            else {
                 done(.failed(provider.suggestedName ?? "1 item"))
                 return
             }
-            stageReplyBytes(provider, type: concrete, done: done)
+            stageReplyBytes(provider, type: concrete, lateFallback: lateFallback, done: done)
             return
         }
 
@@ -7239,11 +7257,9 @@ struct TerminalPaneContent: View {
         // copy from there, inside a security scope, because a document picked outside the
         // app's container is only readable while that scope is open.
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            // No readable file behind the url (a browser's image vends one it cannot
-            // resolve): its bytes, when it carries them.
+            // Only a file is staged from here, never a link's or a path's text.
             guard let source = url, source.isFileURL else {
-                if let concrete { stageReplyBytes(provider, type: concrete, done: done) }
-                else { done(.failed(provider.suggestedName ?? "1 file")) }
+                done(.failed(provider.suggestedName ?? "1 file"))
                 return
             }
             let scoped = source.startAccessingSecurityScopedResource()
@@ -7282,7 +7298,7 @@ struct TerminalPaneContent: View {
 
     /// Stages an item's concrete bytes of `type`: its file representation, or for an
     /// in-memory item with none, its data.
-    private static func stageReplyBytes(_ provider: NSItemProvider, type: UTType,
+    private static func stageReplyBytes(_ provider: NSItemProvider, type: UTType, lateFallback: Bool,
                                         done: @escaping (ReplyItem?) -> Void) {
         let typeIdentifier = type.identifier
         let isImage = type.conforms(to: .image)
@@ -7307,6 +7323,10 @@ struct TerminalPaneContent: View {
                 } ?? .failed(name))
                 return
             }
+            guard lateFallback else {
+                done(.failed(name))
+                return
+            }
             provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
                 done(data.flatMap {
                     GramStaging.stageData($0, named: name, in: ComposerStaging.session,
@@ -7319,7 +7339,8 @@ struct TerminalPaneContent: View {
     }
 
     /// Publishes a whole drop or paste at once, in drop order, with one note for all of it.
-    private func finishReplyItems(_ items: [ReplyItem], plan: ComposerDrop.Plan, textAt offset: Int?) {
+    private func finishReplyItems(_ items: [ReplyItem], plan: ComposerDrop.Plan, textAt offset: Int?,
+                                  in draft: String) {
         loadingReplyAttachment = false
         var skipped = plan.skipped
         var failed: [String] = []
@@ -7345,10 +7366,14 @@ struct TerminalPaneContent: View {
         startReplyUploads(added)
         if !texts.isEmpty {
             if replyFieldEditable {
-                let current = reply as NSString
-                let at = min(max(0, offset ?? current.length), current.length)
-                reply = current.replacingCharacters(in: NSRange(location: at, length: 0),
-                                                    with: texts.joined(separator: " "))
+                // At the drop point only in the draft it was taken from, and only between
+                // whole characters; a draft edited while the files loaded gets it at the end.
+                let utf16 = reply.utf16
+                let at = reply == draft
+                    ? offset.flatMap { utf16.index(utf16.startIndex, offsetBy: $0, limitedBy: utf16.endIndex) }?
+                        .samePosition(in: reply)
+                    : nil
+                reply.insert(contentsOf: texts.joined(separator: " "), at: at ?? reply.endIndex)
             } else {
                 skipped.append("\(texts.count) text item\(texts.count == 1 ? "" : "s") during dictation")
             }
@@ -7391,6 +7416,7 @@ struct TerminalPaneContent: View {
     /// Insert a saved prompt into the reply field and send it — the same path a typed reply
     /// takes (`sendTapped` → mode-aware `send(.submitText)` → confirmed `agent.prompt`).
     private func usePrompt(_ p: SavedPrompt) {
+        guard !loadingReplyAttachment else { return }
         reply = p.text
         sendTapped()
     }
@@ -7858,6 +7884,11 @@ struct TerminalPaneContent: View {
     /// The reply-bar send action. A pending pre-fill is delivered PROMPT-ONLY
     /// (never rawKeys, at any time); a normal reply uses the usual routing.
     private func sendTapped(_ text: String? = nil) {
+        // Every way to send ends here: never with a drop or paste still landing.
+        guard !loadingReplyAttachment else {
+            actionNote = "Wait for the attachments to finish adding."
+            return
+        }
         // An explicit Send ALWAYS takes over from any pending auto-deliver and goes
         // through the normal prompt path (`send` → agent.prompt, server-gated). It must
         // never be gated on the pre-fill delivery succeeding — that is exactly what could
