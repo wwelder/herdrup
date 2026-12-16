@@ -45,10 +45,10 @@ RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 def from_macos(header, need_platform):
     """The header positively says macOS: an integer platform 1 (required, or if present)
     and an os_version that starts with "macOS "."""
-    platform = header.get("platform")
-    if platform is None and need_platform:
-        return False
-    if platform is not None and (type(platform) is not int or platform != MACOS):
+    if "platform" in header:
+        if type(header["platform"]) is not int or header["platform"] != MACOS:
+            return False
+    elif need_platform:
         return False
     os_version = header.get("os_version")
     return isinstance(os_version, str) and os_version.startswith("macOS ")

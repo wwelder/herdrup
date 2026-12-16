@@ -54,6 +54,7 @@ cases = {
     host("JetsamEvent-6.ips", json.dumps({"bug_type": "298", "platform": True, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
     host("JetsamEvent-7.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",                                                    # no os_version
     host("JetsamEvent-8.ips", json.dumps({"bug_type": "298", "platform": 1, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "listed",
+    host("JetsamEvent-9.ips", json.dumps({"bug_type": "298", "platform": None, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
     host("JetsamEvent-2.ips", json.dumps({"bug_type": "309", "app_name": "Herdr"}) + "\n{}\n"): "red",
     host("Herdr-JetsamEvent-1.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",
     report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
