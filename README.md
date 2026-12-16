@@ -59,7 +59,8 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   found" and sends nothing; default the Gram machine; `agent`: its herdr
   name, default `name`). In a narrow window (iPhone) Gram shows one pill per orchestrator; in a
   wide one (iPad, Mac) its sidebar lists them, each with its machine, what it is doing and for how long, and a
-  dot when it finished a turn since you last had it open. Each finds its agent by name in any
+  dot when it finished a turn its Chat has not yet shown you (Chat in front, the app active, the
+  transcript loaded live; the terminal view or a cached page does not count). Each finds its agent by name in any
   running session of its machine, so a restarted pane keeps its tab. Before a
   message goes to an agy agent the app reads its screen and does not send while someone's text
   sits in its input box; text typed in the moment between that read and the send is not caught.

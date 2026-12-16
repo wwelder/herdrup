@@ -415,6 +415,56 @@ final class TranscriptStoreTests: XCTestCase {
         XCTAssertTrue(store.currentPlan.isEmpty, "an explicit empty snapshot must not revive an older plan")
     }
 
+    /// Gram's unread mark: each fetch carries the completion sampled just before it starts,
+    /// and only a page applied live reports it; a refused fetch reports nothing.
+    func testEachLivePageReportsTheCompletionSampledBeforeItsFetch() async throws {
+        var round = 0
+        let (client, _) = scripted { _ in
+            defer { round += 1 }
+            return round == 2 ? #"{"id":"x","error":{"code":"unavailable","message":"no"}}"# : Self.page([])
+        }
+        let store = TranscriptStore(target: "agent")
+        var sampled: Int64 = 0
+        store.completionBeforeFetch = { sampled += 10; return sampled }
+        var shown: [Int64] = []
+        store.onLiveFetch = { shown.append($0) }
+        await store.refresh(client: client)   // newest page, sampled 10
+        await store.refresh(client: client)   // after page, unchanged, sampled 20
+        await store.refresh(client: client)   // refused, sampled 30: not shown
+        XCTAssertEqual(shown, [10, 20])
+        store.completionBeforeFetch = nil
+        await store.refresh(client: client)
+        XCTAssertEqual(shown, [10, 20], "no sample, nothing to report")
+    }
+
+    /// A reload that lands while an after fetch waits for its completion sample replaces the
+    /// history: the older fetch is then superseded and must not merge its page under the new
+    /// one (it carries a cursor from the replaced list).
+    func testAReloadDuringTheSampleSupersedesTheWaitingFetch() async throws {
+        var newest = 0
+        let (client, _) = scripted { params in
+            if params["after"] != nil { return Self.page([Self.entry("stale")]) }
+            defer { newest += 1 }
+            return Self.page([Self.entry(newest == 0 ? "first" : "newest")])
+        }
+        let store = TranscriptStore(target: "agent")
+        await store.refresh(client: client)
+        XCTAssertEqual(store.entries.map(\.id), ["first"])
+        var reloaded = false
+        var shown: [Int64] = []
+        store.onLiveFetch = { shown.append($0) }
+        store.completionBeforeFetch = { [unowned store] in
+            if !reloaded {
+                reloaded = true
+                await store.reload(client: client)   // lands during the after fetch's sample
+            }
+            return 7
+        }
+        await store.refresh(client: client)
+        XCTAssertEqual(store.entries.map(\.id), ["newest"], "the superseded after page was merged")
+        XCTAssertEqual(shown, [7], "only the reload's page was shown")
+    }
+
     func testSubagentsAreLiveMetadataThatOlderPagesNeverRollBack() async throws {
         func with(_ page: String, subagents: String) -> String {
             page.replacingOccurrences(of: #""result":{"#, with: #""result":{"subagents":\#(subagents),"#)

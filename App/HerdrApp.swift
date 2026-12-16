@@ -5794,6 +5794,13 @@ struct TerminalPaneContent: View {
     /// is no list to go back to, so it has no back button or edge swipe, and it does not
     /// offer to close the agent.
     let embedded: Bool
+    /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
+    /// the chat is in front and the app is active, from live pages only (see
+    /// `followTranscriptSeen`). Gram's unread marks advance from this alone.
+    let onTranscriptSeen: ((Int64) -> Void)?
+    /// The agent name `onTranscriptSeen` belongs to: a page found by name reports only while
+    /// the pane's agent still has it.
+    let transcriptSeenAgent: String?
     /// The page was opened with a `draft` in its reply field (see `init`).
     private let opensWithDraft: Bool
     /// The draft starts a side question to Claude (`ClaudeSideAnswer`). Its answer shows only
@@ -5993,8 +6000,11 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false) {
+         embedded: Bool = false, transcriptSeenAgent: String? = nil,
+         onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
+        self.transcriptSeenAgent = transcriptSeenAgent
+        self.onTranscriptSeen = onTranscriptSeen
         self.client = client
         self.paneID = paneID
         self.title = title
@@ -6388,6 +6398,14 @@ struct TerminalPaneContent: View {
             await deliverPrefillIfNeeded()
         }
         .task(id: paneID) { await adoptVirtualMic() }
+        // Gram's unread mark. Restarted whenever what is on screen changes, so the loop
+        // never reads a stale front, chat or scene state; every live page is checked as it lands.
+        .task(id: [isForeground ? "front" : "", showingChat ? "chat" : "", scenePhase == .active ? "active" : ""]) {
+            await followTranscriptSeen()
+        }
+        .onReceive(chatModel.shownCompletions) { done in
+            if reportsTranscriptSeen { onTranscriptSeen?(done) }
+        }
         // An answer that came back mid-recording is taken up when the recording ends.
         .onChange(of: replyDictating) { _, live in if !live { Task { await adoptVirtualMic() } } }
         .task(id: paneID) {
@@ -7831,6 +7849,33 @@ struct TerminalPaneContent: View {
         // The list names no session; the pane keeps the one it was opened with, so what is
         // withheld from another session's agent (`fromOtherSession`) stays withheld.
         agent = agent?.session.map(live.inSession) ?? live
+    }
+
+    /// Whether Gram's unread mark may advance from this pane: its chat is in front and the app
+    /// is active.
+    private var reportsTranscriptSeen: Bool {
+        onTranscriptSeen != nil && isForeground && showingChat && scenePhase == .active
+    }
+
+    /// While the chat is in front, every transcript fetch first samples the agent's newest
+    /// completion (`TranscriptStore.completionBeforeFetch`); a page applied live then reports
+    /// it (`shownCompletions`). The sample is nil for an unreachable agent or one no longer
+    /// named `transcriptSeenAgent`, the name the page asked for (a renamed pane must not mark
+    /// that name's destination); an agent with no completed turn samples 0.
+    // ponytail: one agent listing per transcript fetch while the chat is in front; sample from
+    // the turn-completed event instead if that listing ever matters.
+    private func followTranscriptSeen() async {
+        guard reportsTranscriptSeen, let name = transcriptSeenAgent else { return }
+        let client = client, paneID = paneID
+        chatModel.store.completionBeforeFetch = {
+            guard let listed = try? await client.agentList().first(where: { $0.paneID == paneID }),
+                  !listed.isUnreachable, listed.name == name
+            else { return nil }
+            return listed.lastCompletedTurn?.completedUnixMs ?? 0
+        }
+        defer { chatModel.store.completionBeforeFetch = nil }
+        await chatModel.refresh(client: client)   // one now; the chat's own polls follow
+        while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
     /// One prompt-only delivery attempt for a pending pre-fill. The tested
