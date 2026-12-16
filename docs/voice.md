@@ -51,9 +51,9 @@ one, or when the GPU is full, it runs on the CPU.
 Check it:
 
 ```sh
-curl -s http://127.0.0.1:8178/                      # ok large-v3-turbo loaded|unloaded
+curl -s http://127.0.0.1:8178/                      # ok large-v3-turbo loaded|unloaded (503 while the model downloads, or with why the download failed)
 head -c 64000 /dev/zero | herdrup-transcribe        # silence: an empty line, exit 0
-~/.local/share/herdrup-stt/.venv/bin/python ~/.local/share/herdrup-stt/server.py --check   # also: a job given up on is dropped
+~/.local/share/herdrup-stt/.venv/bin/python ~/.local/share/herdrup-stt/server.py --check   # also: a job given up on is dropped; a clip waits for the download, and is told if it failed
 journalctl --user -u herdrup-stt -n 20
 ```
 
@@ -93,8 +93,16 @@ headphones; switching it off stops the one playing.
 
 The speech is made on a **speaking host**, found the way the voice host is: the app asks
 every saved machine for `herdrup-speak` and remembers the one that answers
-(`speech.machine`). Contract: text on stdin, WAV on stdout; `herdrup-speak --warm` only
-starts loading the voice and returns. Switching the speaker on sends `--warm`.
+(`speech.machine`). Contract: text on stdin, WAV on stdout (the app keeps at most 32 MB);
+`herdrup-speak --warm` only starts loading the voice and returns, and must print a line
+starting with `ok`: a machine is taken as the speaker only on that answer. Switching the
+speaker on sends `--warm`.
+
+What is a new reply is the machine's to say: while the page is shown, the app fetches every
+3 s what herdr appended to the agent's transcript after its cursor, and reads each turn that
+ended `done` there, once, however many ended meanwhile. A new conversation in the same pane is
+followed from its start, and an agent without a transcript yet is asked again until it has one.
+Leaving the page, or switching the speaker off, drops what is queued and playing at once.
 
 Ours is **penthouse** (RTX 3090): Qwen3-TTS (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, voice
 `serena`, Chinese and English) served by vLLM in the Docker container `qwen-tts` on

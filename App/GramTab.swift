@@ -446,35 +446,62 @@ private struct OrchestratorPage: View {
     }
 
     /// While the speaker is on and the page is shown: each turn the agent finishes from now
-    /// on, its final answer read by `GramReadAloud`. Every 3 s it asks whether a turn ended,
-    /// and then reads the newest turns, so an answer is read whole, once. The page owns what
-    /// is read until this ends.
+    /// on, its final answer read by `GramReadAloud`. Every 3 s it fetches what herdr appended
+    /// after its cursor (`FinishedReplies`), so the machine says what is new, and an answer is
+    /// read whole, once, however many turns ended meanwhile. The page owns what is read until
+    /// this ends, and gives it up the moment its task is cancelled, not when a fetch returns.
     private func readReplies() async {
         guard readAloud, isActive, let found else { return }
         let reader = GramReadAloud.shared
         let owner = reader.listen()
         defer { reader.release(owner) }
-        let since = UInt64(Date().timeIntervalSince1970 * 1000)
-        var read = Set<String>()
-        var looked: Int64?
+        await withTaskCancellationHandler {
+            await followReplies(found.client, pane: found.agent.paneID, owner: owner)
+        } onCancel: {
+            Task { @MainActor in reader.release(owner) }
+        }
+    }
+
+    private func followReplies(_ client: HerdrClient, pane: String, owner: UUID) async {
+        let reader = GramReadAloud.shared
+        var replies = FinishedReplies()
+        var started = false
+        // Turns found on a newest page are read once the speaker has followed this pane for a
+        // while: a new conversation in it, or an agent that had no transcript at first.
+        var following = false
         while !Task.isCancelled {
             do {
-                let agent = try await found.client.agentList().first { $0.paneID == found.agent.paneID }
-                let done = agent?.lastCompletedTurn?.completedUnixMs ?? 0
-                if done != looked {
-                    let page = try await found.client.agentTranscript(target: found.agent.paneID, limit: 3, cache: false)
+                var answers: [String]
+                if started, let after = replies.after {
+                    let page = try await client.agentTranscript(target: pane, after: after, cache: false)
                     try Task.checkCancellation()
-                    for turn in FinishedReplies.turns(in: page.entries, since: since, excluding: read) {
-                        read.insert(turn.turnEnd)
-                        reader.say(turn.answer, owner: owner)
+                    if let next = replies.next(page) {
+                        answers = next
+                    } else {   // another conversation in this pane
+                        started = false
+                        continue
                     }
-                    looked = done
+                } else {
+                    let page = try await client.agentTranscript(target: pane, limit: 20, cache: false)
+                    try Task.checkCancellation()
+                    answers = replies.start(page, readingAll: following)
+                    started = true
+                    following = true
+                    reader.available(owner)
                 }
+                for answer in answers { reader.say(answer, owner: owner) }
             } catch AgentTranscriptError.unsupported {
+                // A fresh agent may have no transcript yet: asked again, and its first turns
+                // are read once it has one.
                 reader.unavailable(owner)
-                return
+                following = true
+                started = false
+            } catch AgentTranscriptError.cursorExpired {
+                // ponytail: a turn that ended past the newest page's 20 while the cursor was
+                // lost is not read; restarting reads the rest, and none twice.
+                started = false
             } catch {
-                // Asked again at the next look; `looked` moves only after a read.
+                // Asked again at the next look, from the same cursor.
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }

@@ -5,6 +5,7 @@ Listens on 127.0.0.1 only. The app reaches it through `herdrup-transcribe` over 
 connection it already has, so nothing new is open on the network.
 """
 import gc
+import http.client
 import os
 import select
 import socket
@@ -52,11 +53,32 @@ def load():
     return model
 
 
+# The model's files: fetched at start (the service's own HERDRUP_STT_MODEL), and again after a
+# failed fetch, by the next clip. A clip waits for a fetch under way, and the service answers
+# "ok" only once the files are there, so the first clip after a model change never races it.
+fetched = threading.Event()
+fetch_error = None
+fetching = threading.Lock()
+
+
 def fetch():
+    global fetch_error
     try:
         download_model(MODEL)
-    except Exception as error:  # offline: the first clip tries again
-        print(f"model download failed: {error}", file=sys.stderr, flush=True)
+        fetch_error = None
+    except Exception as error:  # offline, or no such model
+        fetch_error = str(error) or type(error).__name__
+        print(f"model download failed: {fetch_error}", file=sys.stderr, flush=True)
+    finally:
+        fetched.set()
+
+
+def refetch():
+    """Starts fetching again after a failed fetch, unless one is under way."""
+    with fetching:
+        if fetched.is_set() and fetch_error is not None:
+            fetched.clear()
+            threading.Thread(target=fetch, daemon=True).start()
 
 
 def unload_when_idle():
@@ -125,7 +147,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self.reply(200, f"ok {MODEL} {'loaded' if model is not None else 'unloaded'}\n")
+        if not fetched.is_set():
+            self.reply(503, f"downloading {MODEL}\n")
+        elif fetch_error is not None:
+            self.reply(503, f"download of {MODEL} failed: {fetch_error}\n")
+        else:
+            self.reply(200, f"ok {MODEL} {'loaded' if model is not None else 'unloaded'}\n")
 
     def gone(self) -> bool:
         """The client hung up. It sends nothing after its request, so anything to read on
@@ -144,6 +171,14 @@ class Handler(BaseHTTPRequestHandler):
         pcm = self.rfile.read(length)
         if len(pcm) != length:  # the sender went away mid-upload
             return
+        while not fetched.wait(0.2):  # the model's files are still downloading
+            if self.gone():
+                return
+        if fetch_error is not None:
+            error = fetch_error
+            refetch()
+            self.reply(503, f"The speech model {MODEL} could not be downloaded: {error}\n")
+            return
         try:
             text = transcribe(pcm, self.gone)
         except Exception as error:
@@ -161,13 +196,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def demo() -> None:
     """`server.py --check`: silence gives no words, and a job its caller gave up on is
-    dropped, under way and in the queue, through `herdrup-transcribe` as the app runs it."""
+    dropped, under way and in the queue, through `herdrup-transcribe` as the app runs it;
+    and a clip waits for the model's download, and is told when it failed."""
     assert transcribe(bytes(32_000)) == "", "silence must not transcribe to words"
     noise = os.urandom(32_000 * 30)
     assert transcribe(noise, gone=lambda: True) is None, "a job nobody waits for ran to its end"
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    check_download(server)
     beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "herdrup-transcribe")
     wrapper = beside if os.path.exists(beside) else os.path.expanduser("~/.local/bin/herdrup-transcribe")
 
@@ -203,12 +240,48 @@ def demo() -> None:
     print("ok")
 
 
+def check_download(server) -> None:
+    """A clip sent while the model downloads waits for it; a failed download is reported to
+    the clip and on GET, and the next clip fetches again."""
+    global download_model
+    real, outcomes = download_model, ["offline", None]
+
+    def stand_in(_):
+        time.sleep(0.5)
+        outcome = outcomes.pop(0)
+        if outcome:
+            raise OSError(outcome)
+
+    download_model = stand_in
+    try:
+        fetched.clear()
+        threading.Thread(target=fetch, daemon=True).start()
+
+        def ask(method, body=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            connection.request(method, "/", body=body)
+            response = connection.getresponse()
+            return response.status, response.read().decode()
+
+        assert ask("GET")[0] == 503, "ok before the model's files were there"
+        fetched.wait(5)
+        status, note = ask("GET")
+        assert status == 503 and "offline" in note, f"a failed download answered GET {status} {note!r}"
+        status, note = ask("POST", bytes(3200))
+        assert status == 503 and "offline" in note, f"a failed download answered a clip {status} {note!r}"
+        # That clip fetched again; the next waits for that download, which works.
+        assert ask("POST", bytes(3200)) == (200, "\n"), "a clip did not wait for the download"
+        assert ask("GET")[0] == 200
+    finally:
+        download_model = real
+        fetched.wait(5)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
         demo()
     else:
-        # The model is loaded at the first clip; its files are fetched now (the service's own
-        # HERDRUP_STT_MODEL), so that clip does not wait for a download.
+        # The model is loaded at the first clip; its files are fetched now.
         threading.Thread(target=fetch, daemon=True).start()
         threading.Thread(target=unload_when_idle, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

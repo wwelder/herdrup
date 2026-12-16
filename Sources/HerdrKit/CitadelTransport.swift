@@ -598,7 +598,11 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         }
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await link.run(stdin: stdin) { chunk in await output.append(chunk) } }
+                group.addTask {
+                    try await link.run(stdin: stdin) { chunk in
+                        if !(await output.append(chunk)) { feed.finish() }   // too much: close it
+                    }
+                }
                 group.addTask {
                     try await Task.sleep(for: limit)
                     throw DeadlineExceeded()
@@ -607,20 +611,43 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
                 try await group.next()   // the command's end, or the deadline
             }
         } catch let exit as RemoteExitError {
+            try await output.checkSize()
             if exit.remoteExitCode == 127 { return nil }
             let note = await output.note
             throw TransportError.machineCommandFailed(stderr: note.isEmpty ? "The machine could not transcribe that." : note)
         }
+        try await output.checkSize()
         return await output.text
     }
 
     private actor TranscribeOutput {
+        /// The most of a command's output kept: speech of the longest reply is a few MB. Past
+        /// `maxStdout` the caller closes the channel and fails; stderr is cut at `maxStderr`.
+        static let maxStdout = 32 * 1024 * 1024
+        static let maxStderr = 64 * 1024
         private var stdout = Data()
         private var stderr = ""
-        func append(_ chunk: ExecCommandOutput) {
+        private(set) var overflowed = false
+        /// False once the output passed `maxStdout`: nothing more is kept.
+        func append(_ chunk: ExecCommandOutput) -> Bool {
+            guard !overflowed else { return false }
             switch chunk {
-            case .stdout(let bytes): stdout.append(contentsOf: bytes.readableBytesView)
-            case .stderr(let bytes): stderr += String(buffer: bytes)
+            case .stdout(let bytes):
+                guard stdout.count + bytes.readableBytes <= Self.maxStdout else {
+                    overflowed = true
+                    stdout = Data()
+                    return false
+                }
+                stdout.append(contentsOf: bytes.readableBytesView)
+            case .stderr(let bytes):
+                if stderr.utf8.count < Self.maxStderr { stderr += String(buffer: bytes) }
+            }
+            return true
+        }
+        /// Throws when the output passed `maxStdout`.
+        func checkSize() throws {
+            if overflowed {
+                throw TransportError.machineCommandFailed(stderr: "The machine's answer was larger than \(Self.maxStdout / 1024 / 1024) MB.")
             }
         }
         var text: String { String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -766,7 +793,11 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         defer { feed.finish() }
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await link.run(stdin: stdin) { chunk in await output.append(chunk) } }
+                group.addTask {
+                    try await link.run(stdin: stdin) { chunk in
+                        if !(await output.append(chunk)) { feed.finish() }   // too much: close it
+                    }
+                }
                 group.addTask {
                     try await Task.sleep(for: limit)
                     throw DeadlineExceeded()
@@ -775,10 +806,12 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
                 try await group.next()
             }
         } catch let exit as RemoteExitError {
+            try await output.checkSize()
             if exit.remoteExitCode == 127 { return nil }
             let note = await output.note
             throw TransportError.machineCommandFailed(stderr: note.isEmpty ? "Speech failed (exit \(exit.remoteExitCode))." : note)
         }
+        try await output.checkSize()
         try Task.checkCancellation()
         let answer = await output.bytes
         if probe, !answer.starts(with: Data("ok".utf8)) {
