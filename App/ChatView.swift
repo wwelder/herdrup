@@ -806,7 +806,7 @@ struct ChatView: View {
                 .conversationColumn()
             }
         }
-        .background { probe("chat-area", "Chat area") }
+        .background(alignment: .top) { probe("chat-area", "Chat area") }
         // Land once loaded and Find is shut. Keyed on both: a ChatView remounted after
         // `.background` (`ScenePhase.mountsChat`) with Find still open starts unlanded, and
         // only closing Find (not `model.loaded`) can let it land; the guard keeps it a no-op
@@ -1293,10 +1293,15 @@ struct ChatView: View {
 
     /// UI tests measure the chat's whole width (`chat-area`: `chat-view`'s own frame spans its
     /// scrolled-away content); the column is `chat-column` (`conversationColumn`).
+    /// A 1 pt strip, not the chat's full height: iOS 27 orders this background element after
+    /// the scroll view, so a full-height one won the accessibility hit test over the rows drawn
+    /// in front of it and XCUITest found visible rows (a note card at the tail) not hittable.
+    /// Upstream #577 dropped it for a 1 pt strip the same way.
     @ViewBuilder private func probe(_ identifier: String, _ label: String) -> some View {
         #if DEBUG
         if ScreenshotMock.mode != nil {
             Color.clear
+                .frame(height: 1)
                 .accessibilityElement()
                 .accessibilityIdentifier(identifier)
                 .accessibilityLabel(label)
