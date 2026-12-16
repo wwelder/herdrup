@@ -138,12 +138,13 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(github.event.inputs.only_suite == '' && '["iphone-terminal","iphone-app","ipad","settings-gram"]' || '["focused"]') }}
-    # Worst test/build rounds (iPad), including Chat UX and Gram column: 25 + 20 + 5 + 5 + 20 + 10,
-    # SwiftTerm build 10 + test 15, six 10-min diagnostic rounds + SwiftTerm's 15 = 185m.
+    # Worst test/build rounds (iPad), including Chat UX and Gram column: 25 + 35 + 5 + 5 + 20 + 10,
+    # SwiftTerm build 10 + test 15, six 10-min diagnostic rounds + SwiftTerm's 15 = 200m.
     # At most nine boot checks: first 10m, next eight 5m, each with 15s kill grace.
-    # That adds <53m, leaving >17m for setup/build/upload inside the 255m ceiling.
+    # That adds <53m, leaving >17m for setup/build/upload inside the 270m ceiling.
+    # (iPadControl is 35m on the Xcode 27 image; see ui-shard.sh.)
     # The deadline is a failure ceiling, not the expected green-run duration.
-    timeout-minutes: 255
+    timeout-minutes: 270
     env:
       SHARD: ${{ matrix.shard }}
       ONLY_SUITE: ${{ github.event.inputs.only_suite }}

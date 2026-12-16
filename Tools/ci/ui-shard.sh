@@ -149,6 +149,15 @@ boot_simulator() {
     echo "::error::simulator $udid failed to become ready within $budget (exit $status); see $log"
     return 1
   fi
+  # iOS shows a "Speed up your typing by sliding your finger…" tip over the first software
+  # keyboard a device brings up (upstream 6f8ce98d: it covered the keyboard in
+  # TerminalSelectionTests). The device's own preference marks it as seen; set after each
+  # boot, in both domains iOS versions have read it from. Best effort.
+  for domain in com.apple.keyboard.preferences com.apple.Preferences; do
+    "$TIMEOUT_BIN" --signal=TERM --kill-after=5s 30s xcrun simctl spawn "$udid" defaults write "$domain" \
+      DidShowContinuousPathIntroduction -bool true >>"$log" 2>&1 \
+      || echo "$(date -u +%FT%TZ) could not mark the keyboard tip as seen in $domain" >>"$log"
+  done
   ready_devices="$ready_devices$udid "
 }
 
@@ -396,7 +405,9 @@ case "$shard" in
     # ChatViewTests (#485, ~3.5 min on a hosted runner) run here: in the app round they
     # pushed iPhoneApp to 29 min of tests against its 30 m budget, which run 39930335960
     # exceeded. This shard had ~18 min of tests in that run against 40 m.
-    run_suite iPhoneChat "$IPHONE_UDID" 10m -only-testing:HerdrUITests/ChatViewTests || failed=1
+    # 15m: on the Xcode 27 image this round took 551 s (CI 49722587441) and ran out of 10m
+    # on its 21st of 23 cases (49737973027).
+    run_suite iPhoneChat "$IPHONE_UDID" 15m -only-testing:HerdrUITests/ChatViewTests || failed=1
     check_classes_ran TestReceipts/iPhoneChat-first.xcresult ChatViewTests || failed=1
     # Chat UX owns a separate round so its keyboard/history checks cannot consume
     # the general app suite's existing 30-minute deadline. 20m, as on iPad: round 4 added
@@ -455,7 +466,9 @@ case "$shard" in
     # iPad's hardware-keyboard prerequisite and the iPad-only detail column.
     # Run 38862083708/4 spent 14m on passing cases before the old 15m cap cut off launch.
     # Leave room for the remaining cases; individual test limits and failures are unchanged.
-    run_suite iPadControl "$IPAD_UDID" 20m -only-testing:HerdrUITests/TerminalControlTests || failed=1
+    # 35m: on the Xcode 27 image 20m held 20 of its 29 cases (CI 49737973027; single
+    # launches took up to 174 s).
+    run_suite iPadControl "$IPAD_UDID" 35m -only-testing:HerdrUITests/TerminalControlTests || failed=1
     run_suite iPadSelectAgent "$IPAD_UDID" 5m -only-testing:HerdrUITests/SelectAgentFieldTests || failed=1
     # The needs-you pill pinned at the top of the sidebar (#551).
     run_suite iPadNeedsYouPill "$IPAD_UDID" 5m -only-testing:HerdrUITests/NeedsYouPillTests || failed=1
