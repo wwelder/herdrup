@@ -107,9 +107,9 @@ jobs:
       # App/Generated/DesignTokens.swift is written from design/tokens.json (shared with
       # Herdrup Desktop) by Tools/tokens/generate.py. Regenerate it and fail if the
       # committed copy differs, so the JSON and the Swift the app builds cannot drift.
-      - name: Test the UI shards' retry gates (Tools/ci/xcresult-tests.py)
+      - name: Test the UI shards' retry gate (Tools/ci/retry-gate.py)
         # Here, not in the Swift job: its swift container has no Python.
-        run: python3 Tools/ci/test_xcresult_tests.py
+        run: python3 Tools/ci/test_retry_gate.py
 
       - name: Verify the design tokens are generated
         run: |
@@ -285,18 +285,16 @@ jobs:
       # optimized Settings regression.
       - name: Build app and tests for simulator (SwiftTerm 1.15.0 + Metal)
         run: |
+          # One build: a build error fails the job, never a second build. The raw log is kept
+          # beside the receipts for what xcbeautify leaves out.
           set -o pipefail
+          mkdir -p TestReceipts
           xcodebuild build-for-testing \
             -project Herdr.xcodeproj -scheme Herdr \
             -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
             -derivedDataPath .build-dd \
             -clonedSourcePackagesDirPath SourcePackages \
-            CODE_SIGNING_ALLOWED=NO | xcbeautify || xcodebuild build-for-testing \
-            -project Herdr.xcodeproj -scheme Herdr \
-            -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
-            -derivedDataPath .build-dd \
-            -clonedSourcePackagesDirPath SourcePackages \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee TestReceipts/build.log | xcbeautify
 
       - name: Check the built bundle version
         # READS THE BUILT PRODUCT, not the generated source plist. That distinction is

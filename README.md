@@ -258,15 +258,17 @@ Terminal UI queries match the exact `terminal-surface` accessibility identifier 
 searching unrelated labels and values. Focus, input and viewport assertions remain unchanged.
 
 The four simulator jobs run in parallel. Gram shares the iPhone terminal job; the other
-iPhone job runs font, status-motion and remaining app tests. A failed test in a device test
-round gets one retry (the SwiftTerm API round and the optimized Settings regression get none:
-a failure there fails the job, and SwiftTerm's rerun is diagnostics only):
-if the first run's failures are exactly the retried tests (no runner error, no crash) and every
-one passes on the retry, the job passes and each is reported as FLAKY (a warning, a line in the
-job summary and in `TestReceipts/FLAKES.txt`). Each attempt's screenshots are in its own folder,
-`<round>-first-attachments` or `<round>-retry-attachments`, so a capture that only the passing
-retry made is only in the latter. Anything else fails the job, and a timeout gets no
-retry. Manual reruns execute the entire selected job.
+iPhone job runs font, status-motion and remaining app tests. A device test round in which
+exactly one test case failed, on its own assertion or UI automation failure, gets one retry of
+that case (`Tools/ci/retry-gate.py` decides from the round's result bundle). Anything else stays
+red without a retry: more than one failure, a suite failure, any crash (crash text in an issue or
+a crash report of any process), a test or build error, a timeout, or a missing or unreadable
+result bundle. The retry passes the round only if it shows exactly that case passing, cleanly;
+the case is then reported as FLAKY (a warning and a line in the job summary). Every attempt and
+its outcome is in `TestReceipts/RETRIES.txt`, and each attempt's screenshots in its own folder,
+`<round>-first-attachments` or `<round>-retry-attachments`. The SwiftTerm API round and the
+optimized Settings regression get no retry, and a build is never retried. Manual reruns execute
+the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.
 It saves a successful build before testing, so a test failure does not discard the build.
