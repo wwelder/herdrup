@@ -1143,6 +1143,7 @@ private struct FeedAskCard: View {
                     .foregroundStyle(Palette.textDim)
                     .lineLimit(3)
             }
+            FeedImagesRow(entry: entry)
             FeedActionButtons(entry: entry, sending: sending, onChoose: onChoose, onReply: onOpen)
                 .padding(.top, 6)
         }
@@ -1308,6 +1309,7 @@ private struct FeedRow: View {
                         .foregroundStyle(dim ? Palette.textFaint : Palette.textDim)
                         .lineLimit(3)
                 }
+                FeedImagesRow(entry: entry, height: 56)
                 FeedStatusLine(entry: entry, output: output)
             }
         }
@@ -1548,6 +1550,8 @@ struct FeedReaderView: View {
                 ChatMarkdownView(markdown: entry.body, tone: .article)
                     .padding(.top, 18)
             }
+            FeedImagesRow(entry: entry, height: 180, opensFullSize: true)
+                .padding(.top, 18)
             FeedStatusLine(entry: entry, output: store.outputs[entry.asking], lines: nil)
                 .padding(.top, 18)
         }

@@ -222,6 +222,38 @@ public struct FeedLinkMatch: Equatable, Sendable {
 }
 
 /// One card, as the timeline and the reader show it.
+/// An image a card shows (`herdr feed ask --image`), stored on the card's machine. The app
+/// fetches it from that machine alone (`HerdrClient.feedImage`), never from the web, and
+/// shows it only when its bytes hash to `sha256`.
+public struct FeedImage: Codable, Sendable, Hashable {
+    public let sha256: String
+    public let mime: String
+    public let size: UInt64
+    /// The file's name on the asking machine, without its folder.
+    public let name: String
+
+    /// What herdr takes: at most four per card, each at most 5 MiB.
+    public static let maxPerCard = 4
+    public static let maxBytes: UInt64 = 5 * 1024 * 1024
+    static let extensions = ["image/png": "png", "image/jpeg": "jpg", "image/gif": "gif",
+                             "image/webp": "webp", "image/heic": "heic"]
+
+    /// For Quick Look, which tells a file's type by its extension.
+    public var fileExtension: String { Self.extensions[mime] ?? "img" }
+
+    /// A card's `images`, as far as they are well formed: a sha256, an image type herdr
+    /// stores, a size within its limit.
+    static func valid(_ listed: [FeedImage]) -> [FeedImage] {
+        listed.filter {
+            AgentAvatarImage.isValidSHA256($0.sha256) && extensions[$0.mime] != nil
+                && $0.size > 0 && $0.size <= maxBytes
+        }.prefix(maxPerCard).map {
+            FeedImage(sha256: $0.sha256, mime: $0.mime, size: $0.size,
+                      name: String($0.name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last ?? ""))
+        }
+    }
+}
+
 public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// `source/id`, the file's own name, so read and starred marks survive a rewrite. A card
     /// read from one of several machines is `machine|source/id`: two machines can serve the
@@ -260,6 +292,9 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// What the machine says is wrong with a card it still serves whole (`FeedCardFile.error`):
     /// why a question can't be answered. Such a card never waits for the owner.
     public var problem: String? = nil
+    /// The card's images (`FeedImage`); nil for a card without any, and in history saved
+    /// before cards had them.
+    public var images: [FeedImage]? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -290,7 +325,9 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
         func stamp(_ date: Date?) -> String { date.map { String($0.timeIntervalSince1970) } ?? none }
         let parts = [title, body, summary ?? none, link?.absoluteString ?? none, stamp(date), stamp(expires),
                      input ?? none, confirm ?? none, asker.map { [$0.session, $0.paneID, $0.agent].joined(separator: none) } ?? none]
-        return (parts + actions.flatMap { [$0.id, $0.label, $0.role ?? none] }).map { Array($0.utf8) }
+        // Images only when there are any, so a card without them reads as it did before.
+        let pictures = (images ?? []).map(\.sha256)
+        return (parts + actions.flatMap { [$0.id, $0.label, $0.role ?? none] } + pictures).map { Array($0.utf8) }
     }
 
     /// The asking this card is of (`FeedAsking`): the same for a question and for the answer
@@ -334,7 +371,7 @@ public enum FeedCards {
         let body = card.body ?? ""
         let title = card.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = file.source + "/" + file.id
-        return FeedEntry(
+        var entry = FeedEntry(
             id: machine.map { $0 + "|" + name } ?? name, source: file.source, cardID: file.id,
             title: title.isEmpty ? file.id : title, body: body,
             summary: card.summary?.isEmpty == false ? card.summary : nil,
@@ -343,6 +380,9 @@ public enum FeedCards {
             expires: card.expires.flatMap(parseDate), outcome: card.outcome, reply: reply, machine: machine,
             asker: card.asker?.value, read: file.read, state: file.state, question: file.question,
             receipt: file.receipt, wake: file.wake, problem: file.error)
+        let images = FeedImage.valid((card.images?.value ?? []).compactMap(\.value))
+        entry.images = images.isEmpty ? nil : images
+        return entry
     }
 
     /// What a tapped notification opens, on any herdr: a card to read, never one to answer.
@@ -485,6 +525,7 @@ public enum FeedCards {
         let expires: String?
         let outcome: String?
         let asker: Lenient<FeedAsker>?
+        let images: Lenient<[Lenient<FeedImage>]>?
     }
 
     /// A field read when it is well formed and dropped when it is not, so that a card with

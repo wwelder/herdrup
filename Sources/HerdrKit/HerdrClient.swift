@@ -414,6 +414,62 @@ public actor HerdrClient {
         }
     }
 
+    public enum FeedImageError: Error, Equatable {
+        /// The machine's herdr predates card images.
+        case unsupported
+        /// The machine no longer has the image.
+        case gone
+        /// What came back is not the image the card lists.
+        case invalid
+    }
+
+    private struct FeedImageParams: Encodable {
+        let source: String
+        let id: String
+        let sha256: String
+        let offset: UInt64
+    }
+
+    private struct FeedImageChunk: Decodable {
+        let size: UInt64
+        let offset: UInt64
+        let dataBase64: String
+        enum CodingKeys: String, CodingKey {
+            case size, offset
+            case dataBase64 = "data_base64"
+        }
+    }
+
+    /// An image of a card's question from its machine (`feed.image`), in chunks of at most
+    /// 512 KiB, and only when the bytes are the size the card lists and hash to its sha256.
+    public func feedImage(_ image: FeedImage, of entry: FeedEntry) async throws -> Data {
+        guard image.size <= FeedImage.maxBytes else { throw FeedImageError.invalid }
+        let maxEncoded = (Self.gramMaxChunkBytes + 2) / 3 * 4
+        var data = Data()
+        data.reserveCapacity(Int(image.size))
+        while data.count < Int(image.size) {
+            let chunk: FeedImageChunk
+            do {
+                // herdr keeps a card's images with its question: a kept answer's id is
+                // `<question>/<answer>`, its question's own is `question.id`.
+                let params = FeedImageParams(source: entry.source, id: entry.question?.id ?? entry.cardID,
+                                             sha256: image.sha256, offset: UInt64(data.count))
+                chunk = try await call("feed.image", params, as: FeedImageChunk.self)
+            } catch let error as APIError where Self.isUnknownMethod(error, "feed.image") {
+                throw FeedImageError.unsupported
+            } catch let error as APIError where error.code == "not_found" {
+                throw FeedImageError.gone
+            }
+            guard chunk.size == image.size, chunk.offset == UInt64(data.count),
+                  chunk.dataBase64.utf8.count <= maxEncoded,
+                  let bytes = Data(base64Encoded: chunk.dataBase64), !bytes.isEmpty,
+                  bytes.count <= Int(image.size) - data.count else { throw FeedImageError.invalid }
+            data.append(bytes)
+        }
+        guard AgentAvatarImage.sha256(of: data) == image.sha256 else { throw FeedImageError.invalid }
+        return data
+    }
+
     /// A nil field is left out, so a herdr from before `generation` never sees it.
     private struct FeedActParams: Encodable {
         let source: String
