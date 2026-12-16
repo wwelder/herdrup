@@ -680,6 +680,12 @@ public actor HerdrClient {
         try await (transport as? CitadelTransport)?.transcribe(pcm: pcm)
     }
 
+    /// `text` spoken on this machine as WAV audio, or nil when it does not speak
+    /// (`CitadelTransport.speakCommand`). Nil text only starts loading its voice model.
+    public func speak(_ text: String?) async throws -> Data? {
+        try await (transport as? CitadelTransport)?.speak(text)
+    }
+
     struct RegisterDeviceParams: Encodable {
         let deviceToken: String
         let platform: String
@@ -2235,13 +2241,14 @@ public actor HerdrClient {
     /// that cannot deserialize the method reports `.unsupported` like a non-omp agent.
     public func agentTranscript(
         target: String, before: String? = nil, after: String? = nil, limit: UInt32? = nil,
-        subagent: String? = nil
+        subagent: String? = nil, cache: Bool = true
     ) async throws -> AgentTranscriptPage {
         let params = AgentTranscriptParams(target: target, before: before, after: after,
                                            limit: limit.map { min(max($0, 1), 50) }, subagent: subagent)
         // The newest page (no cursor) is what a chat opens on, so it is what a cold start
         // paints from; a page of older history or of appended entries is not.
-        let keeper = before == nil && after == nil ? contentCache : nil
+        // `cache: false` is a read that is not the chat's page (Gram's speaker).
+        let keeper = cache && before == nil && after == nil ? contentCache : nil
         do {
             return try await call("agent.transcript", params, as: AgentTranscriptPage.self,
                                   record: keeper.map { cache in { line, _ in

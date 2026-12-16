@@ -1,0 +1,10 @@
+[Unit]
+Description=herdrup text-to-speech, loaded while used (127.0.0.1:8094 -> docker qwen-tts)
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/herdrup-speak/speak-warm.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

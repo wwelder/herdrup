@@ -61,6 +61,9 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   running session of its machine, so a restarted pane keeps its tab. Before a
   message goes to an agy agent the app reads its screen and does not send while someone's text
   sits in its input box; text typed in the moment between that read and the send is not caught.
+  The speaker above the conversation reads each reply aloud on one of your machines, and while
+  it is on, a dictation you end with a tap on the mic is sent (not Claude's own voice, which
+  writes into Claude's prompt) ([docs/voice.md](docs/voice.md#replies-read-aloud)).
 - **Feed** — cards scripts and agents write on your machines (`~/.config/herdr/feeds/<source>/<id>.json`):
   something to read, or a question with buttons. The feed lives on one machine: agents on every
   machine push their cards there, and Settings → Feed picks it. The Feed tab then reads only that

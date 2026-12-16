@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart herdrup-speak when it stops answering
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'curl -fsS -m 10 http://127.0.0.1:8094/ >/dev/null || systemctl --user restart herdrup-speak.service'

@@ -29,7 +29,9 @@ command is a voice host, whatever is behind it.
 
 Ours is **r2** (Linux, RTX 4090): Whisper `large-v3-turbo` through faster-whisper, as a
 systemd user service on `127.0.0.1:8178`. Nothing listens on the network; the phone reaches
-it through its SSH connection. A clip comes back in about half a second.
+it through its SSH connection. A clip comes back in about half a second. The model is loaded
+by the first clip (about 2.5 s more) and dropped 30 minutes after the last, so the GPU is
+free while nobody dictates; the idle process keeps about 0.4 GB of it (its CUDA context).
 
 ### Set up a voice host
 
@@ -42,14 +44,14 @@ loginctl show-user "$USER" -p Linger   # must say yes, or: sudo loginctl enable-
 
 It installs `~/.local/share/herdrup-stt/` (the server and its venv),
 `~/.local/bin/herdrup-transcribe` and `~/.config/systemd/user/herdrup-stt.service`, enabled,
-so it starts at boot. The first start downloads the model (1.6 GB) into
-`~/.cache/huggingface`. With an NVIDIA GPU it takes about 2.3 GB of it; without one, or
-when the GPU is full at start, it runs on the CPU.
+so it starts at boot. At each start it fetches the model it is set to (1.6 GB) into
+`~/.cache/huggingface` if it is not there yet. With an NVIDIA GPU it takes about 2.3 GB of it while loaded; without
+one, or when the GPU is full, it runs on the CPU.
 
 Check it:
 
 ```sh
-curl -s http://127.0.0.1:8178/                      # ok large-v3-turbo
+curl -s http://127.0.0.1:8178/                      # ok large-v3-turbo loaded|unloaded
 head -c 64000 /dev/zero | herdrup-transcribe        # silence: an empty line, exit 0
 ~/.local/share/herdrup-stt/.venv/bin/python ~/.local/share/herdrup-stt/server.py --check   # also: a job given up on is dropped
 journalctl --user -u herdrup-stt -n 20
@@ -63,6 +65,7 @@ Tune it with `Environment=` lines in the unit, then
 | `HERDRUP_STT_LANGUAGES` | `en,zh` | The languages spoken. A short clip is only ever heard as one of these. Empty: any language. |
 | `HERDRUP_STT_VOCABULARY` | herdr, herdrup, Gram, … | Names Whisper should spell this way. |
 | `HERDRUP_STT_MODEL` | `large-v3-turbo` | Any faster-whisper model. |
+| `HERDRUP_STT_IDLE` | `1800` | Seconds the model stays loaded after the last clip. |
 | `HERDRUP_STT_PORT` | `8178` | The loopback port. Change the default in `~/.local/bin/herdrup-transcribe` to match: a command run over SSH does not see the unit's environment. |
 
 Remove it:
@@ -77,6 +80,49 @@ systemctl --user daemon-reload
 
 Install it there and remove it from the old one. The app notices on the next dictation: the
 old machine answers "not here" and the search runs again.
+
+## Replies read aloud
+
+The speaker over Gram's conversation reads each reply the orchestrator on screen finishes,
+from the moment it is switched on: the prose of the final answer, without code, tables or
+links, up to about two minutes. While it is on, a dictation is sent as soon as the mic stops,
+so a conversation needs no tap but the mic. (Not with Claude's own voice, above: its words
+go into Claude's prompt, where Return sends them. A stop that is not a tap on the mic, such as
+leaving the page or the time limit, leaves the words in the field.) Replies play through the device's speaker or
+headphones; switching it off stops the one playing.
+
+The speech is made on a **speaking host**, found the way the voice host is: the app asks
+every saved machine for `herdrup-speak` and remembers the one that answers
+(`speech.machine`). Contract: text on stdin, WAV on stdout; `herdrup-speak --warm` only
+starts loading the voice and returns. Switching the speaker on sends `--warm`.
+
+Ours is **penthouse** (RTX 3090): Qwen3-TTS (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, voice
+`serena`, Chinese and English) served by vLLM in the Docker container `qwen-tts` on
+`127.0.0.1:8091`. The 3090 is shared, so the model is not kept loaded. A small always-on
+service, `herdrup-speak.service` on `127.0.0.1:8094`, starts the container for the first
+request and stops it 30 minutes after the last, which frees all 9 GB it takes. A reply comes
+in about a second while it is loaded; **the first after a quiet half hour waits about 3.5
+minutes** (measured 215 s: vLLM compiles and captures the model's graphs at every start).
+Switching the speaker on starts that load, so it is usually done before a reply comes.
+A timer checks the service every 5 minutes and restarts it if it does not answer.
+
+### Set up a speaking host
+
+On a Linux machine with Docker, an NVIDIA GPU and the `qwen-tts` container (see the comment
+in `scripts/speak-host/install.sh`), as a user in the `docker` group:
+
+```sh
+sh herdrup/scripts/speak-host/install.sh   # also sets the container to not start at boot
+echo "Hello" | herdrup-speak > /tmp/hello.wav
+python3 ~/.local/share/herdrup-speak/speak-warm.py --check   # the load/stop rules, without Docker
+curl -s http://127.0.0.1:8094/             # ok loaded|loading|stopped
+journalctl --user -u herdrup-speak -n 20
+```
+
+Tune it with `Environment=` lines in `herdrup-speak.service`: `HERDRUP_TTS_IDLE` (seconds,
+default 1800), `HERDRUP_TTS_VOICE` (default `serena`; also vivian, ryan, aiden, …),
+`HERDRUP_TTS_CONTAINER`, `HERDRUP_TTS_UPSTREAM`. To keep the model loaded instead, set
+`HERDRUP_TTS_IDLE=31536000` (a year); the first request after a reboot still loads it.
 
 ## When the mic says something
 

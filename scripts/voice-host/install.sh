@@ -16,4 +16,4 @@ systemctl --user enable herdrup-stt.service
 systemctl --user restart herdrup-stt.service
 # Without lingering, the user's services stop at logout and do not start at boot.
 loginctl show-user "$(id -un)" -p Linger | grep -q yes || echo "Run: sudo loginctl enable-linger $(id -un)"
-echo "Installed. First start downloads the model; check with: curl -s http://127.0.0.1:8178/"
+echo "Installed. Check with: curl -s http://127.0.0.1:8178/"

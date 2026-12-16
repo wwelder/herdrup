@@ -187,3 +187,47 @@ final class TranscribeAttemptTests: XCTestCase {
         XCTAssertTrue(link.ended.isSet, "the attempt's channel outlived the cancel")
     }
 }
+
+/// `CitadelTransport.speak(probe:over:limit:)` without SSH: only an "ok" makes a machine a
+/// speaker, and a cancel is never an answer, even from a channel that ends quietly on it.
+final class SpeakAttemptTests: XCTestCase {
+    struct Link: RequestChannelLink {
+        let answer: String?
+        func run(
+            stdin: AsyncStream<ByteBuffer>,
+            onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
+        ) async throws {
+            // nil: waits, and on a cancel returns as if the command had ended.
+            guard let answer else { try? await Task.sleep(for: .seconds(60)); return }
+            await onOutput(.stdout(ByteBuffer(string: answer)))
+        }
+    }
+
+    func testOnlyAnOkMakesASpeaker() async throws {
+        let ok = try await CitadelTransport.speak(probe: true, over: Link(answer: "ok loading\n"), limit: .seconds(5))
+        XCTAssertNotNil(ok)
+        do {
+            _ = try await CitadelTransport.speak(probe: true, over: Link(answer: ""), limit: .seconds(5))
+            XCTFail("an empty answer made a speaker")
+        } catch {}
+        let audio = try await CitadelTransport.speak(probe: false, over: Link(answer: "RIFF"), limit: .seconds(5))
+        XCTAssertEqual(audio, Data("RIFF".utf8))
+    }
+
+    func testACancelIsNeverAnAnswer() async {
+        let attempt = Task { try await CitadelTransport.speak(probe: true, over: Link(answer: nil), limit: .seconds(60)) }
+        try? await Task.sleep(for: .milliseconds(50))
+        attempt.cancel()
+        let result = await attempt.result
+        XCTAssertThrowsError(try result.get())
+    }
+
+    func testAMachineThatNeverAnswersIsGivenUpOn() async {
+        do {
+            _ = try await CitadelTransport.speak(probe: false, over: Link(answer: nil), limit: .milliseconds(50))
+            XCTFail("no deadline")
+        } catch {
+            XCTAssertTrue(error is DeadlineExceeded, "\(error)")
+        }
+    }
+}

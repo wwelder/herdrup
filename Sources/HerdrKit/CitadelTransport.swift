@@ -624,6 +624,7 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             }
         }
         var text: String { String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+        var bytes: Data { stdout }
         /// The transcriber's own words when it failed (curl prints the service's reply), else stderr.
         var note: String { text.isEmpty ? stderr.trimmingCharacters(in: .whitespacesAndNewlines) : text }
     }
@@ -728,6 +729,62 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             throw TransportError.machineCommandFailed(stderr: "gram-tabs.json could not be read (exit \(failure.remoteExitCode))")
         }
         return stdout
+    }
+
+    /// Speaks `text` on this machine (`herdrup-speak`, docs/voice.md), or with nil text only
+    /// starts loading its voice model (`--warm`). The text rides in the command as base64.
+    static func speakCommand(_ text: String?) throws -> String {
+        var command = "/bin/sh -c '"
+            + #"PATH="$HOME/.local/bin:/usr/bin:/bin:$PATH"; command -v herdrup-speak >/dev/null || exit 127; "#
+        guard let text else { return command + "exec herdrup-speak --warm'" }
+        command += #"IFS=; printf %s "$*" | base64 -d | herdrup-speak' sh"#
+        appendPayloadWords(Data(text.utf8).base64EncodedString(), to: &command)
+        guard command.utf8.count <= maxCommandBytes else {
+            throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
+        }
+        return command
+    }
+
+    /// `text` spoken as WAV audio, or nil when this machine does not speak. With nil text it
+    /// only asks the machine to start loading its voice, and the answer is the service's
+    /// "ok <state>". On a connection of its own, like `transcribe(pcm:)`, so the deadline or a
+    /// cancel ends it: 30 s for that probe, 15 minutes for speech (a cold voice loads for
+    /// about 3.5).
+    public func speak(_ text: String?) async throws -> Data? {
+        let command = try Self.speakCommand(text)
+        let link = SharedFirstLink(
+            shared: { nil },
+            dedicated: { [connection] in try await connection.dedicatedChannel(running: command) })
+        return try await Self.speak(probe: text == nil, over: link, limit: text == nil ? .seconds(30) : .seconds(900))
+    }
+
+    /// `speak(_:)` over `link`. A probe counts only when the machine answered "ok", and a cancel
+    /// or the deadline never comes back as an answer.
+    static func speak(probe: Bool, over link: RequestChannelLink, limit: Duration) async throws -> Data? {
+        let output = TranscribeOutput()
+        let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
+        defer { feed.finish() }
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await link.run(stdin: stdin) { chunk in await output.append(chunk) } }
+                group.addTask {
+                    try await Task.sleep(for: limit)
+                    throw DeadlineExceeded()
+                }
+                defer { group.cancelAll() }
+                try await group.next()
+            }
+        } catch let exit as RemoteExitError {
+            if exit.remoteExitCode == 127 { return nil }
+            let note = await output.note
+            throw TransportError.machineCommandFailed(stderr: note.isEmpty ? "Speech failed (exit \(exit.remoteExitCode))." : note)
+        }
+        try Task.checkCancellation()
+        let answer = await output.bytes
+        if probe, !answer.starts(with: Data("ok".utf8)) {
+            throw TransportError.machineCommandFailed(stderr: "The speaking machine did not answer.")
+        }
+        return answer
     }
 
     /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.

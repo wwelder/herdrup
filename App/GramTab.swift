@@ -195,6 +195,7 @@ struct GramTab: View {
     /// The phone picks an orchestrator with pills; a wide layout lists them in its sidebar
     /// (`GramOrchestratorList`).
     var showsPills = true
+    @ObservedObject private var reader = GramReadAloud.shared
     @ObservedObject private var saved = SavedHostsStore.shared
     @ObservedObject private var store = OrchestratorTabsStore.shared
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
@@ -243,9 +244,20 @@ struct GramTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Even one: its pill names the orchestrator the file put in place of Settings' one.
-            if showsPills, machine != nil, !tabs.isEmpty {
-                pills.padding(.vertical, 8)
+            if machine != nil {
+                HStack(spacing: 0) {
+                    // Even one: its pill names the orchestrator the file put in place of Settings' one.
+                    if showsPills, !tabs.isEmpty { pills } else { Spacer() }
+                    GramReadAloudButton().padding(.trailing, 8)
+                }
+                .padding(.vertical, showsPills && !tabs.isEmpty ? 8 : 2)
+                if let note = reader.note {
+                    Text(verbatim: note)
+                        .font(Typography.app(12))
+                        .foregroundStyle(Palette.textFaint)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                }
             }
             if let problem = store.problem(for: machine?.connectionKey ?? "") {
                 Text(verbatim: problem)
@@ -410,6 +422,7 @@ private struct OrchestratorPage: View {
     let picksMachine: Bool
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(GramReadAloud.onKey) private var readAloud = false
     @State private var found: (client: HerdrClient, agent: AgentInfo)?
     @State private var problem: String?
 
@@ -429,12 +442,50 @@ private struct OrchestratorPage: View {
             }
         }
         .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
+        .task(id: "\(destination)/\(isActive)/\(readAloud)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
+            await readReplies()
+        }
         // Left: the replies on screen up to now were seen. One more look finds the last.
         // ponytail: a turn that completes during that look counts as seen too.
         .onChange(of: isActive) { was, now in
             guard was, !now, scenePhase == .active, let client = FleetClients.shared.client(for: machine) else { return }
             let last = found?.agent.session ?? "default"
             Task { markSeen(try? await OrchestratorLookup.locate(agentName, on: client, last: last)?.agent) }
+        }
+    }
+
+    /// While the speaker is on and the page is shown: each turn the agent finishes from now
+    /// on, its final answer read by `GramReadAloud`. Every 3 s it asks whether a turn ended,
+    /// and then reads the newest turns, so an answer is read whole, once. The page owns what
+    /// is read until this ends.
+    private func readReplies() async {
+        guard readAloud, isActive, let found else { return }
+        let reader = GramReadAloud.shared
+        let owner = reader.listen()
+        defer { reader.release(owner) }
+        let since = UInt64(Date().timeIntervalSince1970 * 1000)
+        var read = Set<String>()
+        var looked: Int64?
+        while !Task.isCancelled {
+            do {
+                let agent = try await found.client.agentList().first { $0.paneID == found.agent.paneID }
+                let done = agent?.lastCompletedTurn?.completedUnixMs ?? 0
+                if done != looked {
+                    let page = try await found.client.agentTranscript(target: found.agent.paneID, limit: 3, cache: false)
+                    try Task.checkCancellation()
+                    for turn in FinishedReplies.turns(in: page.entries, since: since, excluding: read) {
+                        read.insert(turn.turnEnd)
+                        reader.say(turn.answer, owner: owner)
+                    }
+                    looked = done
+                }
+            } catch AgentTranscriptError.unsupported {
+                reader.unavailable(owner)
+                return
+            } catch {
+                // Asked again at the next look; `looked` moves only after a read.
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
     }
 
