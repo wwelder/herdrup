@@ -476,7 +476,8 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
     }
 
     /// A FILE URL BESIDE A WEB LINK in one item. Loaded as a URL object the item can
-    /// answer with the link; the file was then refused as "unreadable" (#48 review).
+    /// answer with the link; the file was then refused as "unreadable" (#48 review). The
+    /// pasteboard does not fix which answer comes first: `FileURLItemTests` covers both orders.
     func testAFileURLBesideAWebLinkStillAttachesTheFile() {
         launch("control")
         let field = app.textViews["terminal-reply-input"]
@@ -502,8 +503,10 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
         XCTAssertTrue(pasteIntoReply(field), "a copied link should offer Paste")
         XCTAssertTrue(poll(10, every: 0.25) {
             (field.value as? String ?? "").contains("https://example.com/shared-link")
-        }, "the link should paste as text")
+        }, "the link should paste as text — value=\(field.value as? String ?? "")")
         XCTAssertFalse(replyAttachmentChip.exists, "and nothing should stage")
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertFalse(note.exists && note.label.contains("unreadable"), "nor be tried as a file")
     }
 
     /// THE PAPERCLIP (TestFlight 176 feedback). The owner's terminal composer offers the

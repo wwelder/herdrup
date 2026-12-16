@@ -980,11 +980,10 @@ final class TerminalInteractionHarness: ObservableObject {
                 UTType.utf8PlainText.identifier: doc.path,
             ]]
         case "link-with-metadata-pasteboard":
-            // A shared link: the link, its title and LinkPresentation metadata (data, not
-            // text). The metadata is not a file: the link pastes as text.
+            // A shared link: the link and its LinkPresentation metadata (bare data), with NO
+            // plain text, so the classifier decides (with text, the text check would).
             UIPasteboard.general.items = [[
                 UTType.url.identifier: URL(string: "https://example.com/shared-link")! as NSURL,
-                UTType.utf8PlainText.identifier: "https://example.com/shared-link",
                 "com.apple.linkpresentation.metadata": Data([0x62, 0x70, 0x6c, 0x69, 0x73, 0x74]),
             ]]
         case "batch-insert":

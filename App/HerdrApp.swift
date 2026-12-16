@@ -5281,13 +5281,25 @@ struct EdgeSwipeBack: UIViewRepresentable {
 /// the pane (which stages the item), so the two can never disagree about what "a pasted
 /// file" is.
 private enum PastedFile {
-    /// An ALLOWLIST of real payloads: a file url (any file, by reference), an image, a PDF,
-    /// audio or video. Anything else that rides along as data (a link's title, its
-    /// LinkPresentation metadata, a bookmark, RTF, a web archive) is not a file. SVG is
-    /// an image AND XML text, so it is text unless it comes as a file url.
+    /// A file url (any file, by reference), or a payload: CONTENT (an image, a PDF, a movie,
+    /// an Office or iWork document, an ePub) or an ARCHIVE (a zip, a disk image). What rides
+    /// along with a link as bare data (its title, its LinkPresentation metadata, a bookmark)
+    /// is neither. Never text (RTF, JSON, a contact card, SVG, which is an image AND XML
+    /// text), nor the rich-text and web-archive forms of a page's selection.
     static func isAttachment(_ type: UTType) -> Bool {
-        guard !type.conforms(to: .svg) else { return false }
-        return [UTType.fileURL, .image, .pdf, .audiovisualContent].contains { type.conforms(to: $0) }
+        if type.conforms(to: .fileURL) { return true }
+        guard type.conforms(to: .content) || type.conforms(to: .archive) else { return false }
+        return !type.conforms(to: .text) && type != .rtfd && type != .flatRTFD && type != .webArchive
+    }
+
+    /// Whether an item staging `type` would stage a document's PREVIEW: an image chosen for an
+    /// item named as a declared document that is no image ("Budget.numbers" offering only its
+    /// thumbnail beside a type this composer does not take).
+    static func onlyPreview(of provider: NSItemProvider, type: UTType) -> Bool {
+        guard type.conforms(to: .image), let name = provider.suggestedName,
+              let named = UTType(filenameExtension: URL(fileURLWithPath: name).pathExtension)
+        else { return false }
+        return !named.isDynamic && named.conforms(to: .content) && !named.conforms(to: .image)
     }
 
     /// The first attachable type on the general pasteboard, read from TYPE METADATA ONLY.
@@ -7275,37 +7287,32 @@ struct TerminalPaneContent: View {
             return
         }
         guard type.conforms(to: .fileURL) else {
+            if PastedFile.onlyPreview(of: provider, type: type) {
+                done(.refused("\(provider.suggestedName ?? "1 file") (only its preview could be read)"))
+                return
+            }
             stageReplyBytes(provider, type: type, lateFallback: lateFallback, done: done)
             return
         }
 
         // A file url is a REFERENCE, not bytes: copy from the real file, inside a security
         // scope, because a document from outside the app's container is only readable while
-        // that scope is open. Loaded as a URL object, the path proven on the Mac. An item
-        // that also offers a web link can answer with the link: then the file url is read
-        // from its exact type's data (`fileURL(from:)`).
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            if let url, url.isFileURL {
-                stageReplyFileURL(url, done: done)
-                return
-            }
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                guard let source = data.flatMap(Self.fileURL(from:)) else {
-                    done(.failed(provider.suggestedName ?? "1 file"))
-                    return
-                }
-                stageReplyFileURL(source, done: done)
+        // that scope is open. Asked for two ways AT ONCE, here, inside the caller's callback
+        // (a drag's item is readable only then): as a URL object, the path proven on the Mac,
+        // which can answer with a web link offered beside the file; and as the exact type's
+        // data. The first file url staged wins (`FileURLItem`).
+        let item = FileURLItem()
+        func answer(_ url: URL?) {
+            switch item.offer(url) {
+            case .stage(let source): stageReplyFileURL(source, done: done)
+            case .failed: done(.failed(provider.suggestedName ?? "1 file"))
+            case .wait: break
             }
         }
-    }
-
-    /// A `public.file-url` representation's url. A pasteboard keeps it as a property list,
-    /// [the url's string, its base] (read as bytes, that list is no url); elsewhere it is
-    /// the url's bytes.
-    private static func fileURL(from data: Data) -> URL? {
-        let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any]
-        let string = list?.first as? String ?? String(data: data, encoding: .utf8)
-        return string.flatMap { URL(string: $0) }.flatMap { $0.isFileURL ? $0 : nil }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in answer(url) }
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+            answer(data.flatMap(FileURLItem.url(from:)))
+        }
     }
 
     /// Copies the file at `source` (a file url's target) into staging, inside its security scope.
