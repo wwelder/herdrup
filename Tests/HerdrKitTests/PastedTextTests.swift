@@ -14,5 +14,9 @@ final class PastedTextTests: XCTestCase {
         XCTAssertFalse(PastedText.isOnlyALink("http:status"))
         XCTAssertFalse(PastedText.isOnlyALink("https:"))
         XCTAssertFalse(PastedText.isOnlyALink("data:42"))
+        XCTAssertFalse(PastedText.isOnlyALink("https://%20"))
+        XCTAssertFalse(PastedText.isOnlyALink("http://[not:an:ip]"))
+        XCTAssertFalse(PastedText.isOnlyALink("https://example.org:65536"))
+        XCTAssertTrue(PastedText.isOnlyALink("https://cdn.example.org:8443/x.png"))
     }
 }

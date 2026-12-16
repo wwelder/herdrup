@@ -5331,10 +5331,6 @@ struct ComposerTextField: UIViewRepresentable {
     var onReturn: ((String) -> Void)?
     var onCommandReturn: (() -> Void)?
     var onPasteFile: ((NSItemProvider) -> Bool)?
-    /// Files or images dropped on the text itself (`ReplyTextView`), which the text view would
-    /// otherwise take as their link or path.
-    var onDropFiles: (([NSItemProvider]) -> Void)?
-    var canTakeFiles: () -> Bool = { true }
     /// The pull-to-expand editor's height; nil lets the field size itself to its text,
     /// up to `ComposerStyle.visibleLines`.
     var fixedHeight: CGFloat?
@@ -5353,9 +5349,13 @@ struct ComposerTextField: UIViewRepresentable {
     func makeUIView(context: Context) -> ReplyTextView {
         let view = ReplyTextView()
         view.onPasteFile = onPasteFile
-        view.onDropFiles = onDropFiles
-        view.canTakeFiles = canTakeFiles
-        view.textDropDelegate = view
+        // A composer that takes files leaves drops to the composer's own drop target: the text
+        // view takes every drop it can read as text, so a file or an image dropped on the
+        // text landed as its link or path. (Text dropped there is still typed in: the
+        // target's `acceptDroppedFiles` does it.)
+        if onPasteFile != nil, let drop = view.textDropInteraction {
+            view.removeInteraction(drop)
+        }
         view.onCommandReturn = onCommandReturn
         view.delegate = context.coordinator
         view.backgroundColor = .clear
@@ -5383,8 +5383,6 @@ struct ComposerTextField: UIViewRepresentable {
         view.isApplyingUpdate = true
         defer { view.isApplyingUpdate = false }
         view.onPasteFile = onPasteFile
-        view.onDropFiles = onDropFiles
-        view.canTakeFiles = canTakeFiles
         view.onCommandReturn = onCommandReturn
         view.configureTypography()
         view.setPlaceholder(placeholder)
@@ -5521,84 +5519,8 @@ struct ComposerTextField: UIViewRepresentable {
         }
     }
 
-    final class ReplyTextView: UITextView, UITextDropDelegate {
+    final class ReplyTextView: UITextView {
         var onPasteFile: ((NSItemProvider) -> Bool)?
-        var onDropFiles: (([NSItemProvider]) -> Void)?
-
-        /// Whether the composer can take files now (not while a send or another file is in
-        /// flight); a drop it cannot take is refused rather than swallowed.
-        var canTakeFiles: () -> Bool = { true }
-
-        /// A drag whose every item is a file or an image, from Finder, Photos or a browser.
-        /// Dropped on the text, such an item used to land as its link or path: the text view
-        /// takes every drop it can read as text before the composer's own drop target sees
-        /// it. A drag that also carries text is left to the text view.
-        private func carriesOnlyFiles(_ session: UIDropSession) -> Bool {
-            !session.items.isEmpty && session.items.allSatisfy {
-                $0.itemProvider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-                    || $0.itemProvider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
-            }
-        }
-
-        func textDroppableView(_ textDroppableView: UIView & UITextDroppable,
-                               proposalForDrop drop: UITextDropRequest) -> UITextDropProposal {
-            guard onDropFiles != nil, !drop.isSameView, carriesOnlyFiles(drop.dropSession) else {
-                return drop.suggestedProposal
-            }
-            guard canTakeFiles() else { return UITextDropProposal(operation: .forbidden) }
-            let proposal = UITextDropProposal(operation: .copy)
-            proposal.dropPerformer = .delegate   // staged as attachments; nothing is inserted
-            return proposal
-        }
-
-        func textDroppableView(_ textDroppableView: UIView & UITextDroppable, willPerformDrop drop: UITextDropRequest) {
-            guard let onDropFiles, !drop.isSameView, carriesOnlyFiles(drop.dropSession), canTakeFiles() else { return }
-            Self.copyLocally(drop.dropSession.items.map(\.itemProvider), then: onDropFiles)
-        }
-
-        /// Starts copying each dropped item to a file of the app's own at once, because UIKit
-        /// answers a drop's data requests only while the drop is being performed, and hands the
-        /// copies on, in order, when all are done. A file url wins over an image beside it (a
-        /// Finder item's icon), as on paste.
-        // ponytail: the copies stay in the temp folder for the system to clear.
-        private static func copyLocally(_ providers: [NSItemProvider], then deliver: @escaping ([NSItemProvider]) -> Void) {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("drop-\(UUID().uuidString)")
-            let lock = NSLock()
-            var copies = [URL?](repeating: nil, count: providers.count)
-            let group = DispatchGroup()
-            for (index, provider) in providers.enumerated() {
-                let keep: (URL?) -> Void = { source in
-                    guard let source else { return }
-                    let place = folder.appendingPathComponent("\(index)")
-                    let copy = place.appendingPathComponent(source.lastPathComponent)
-                    let scoped = source.startAccessingSecurityScopedResource()
-                    defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-                    guard (try? FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)) != nil,
-                          (try? FileManager.default.copyItem(at: source, to: copy)) != nil else { return }
-                    lock.withLock { copies[index] = copy }
-                }
-                group.enter()
-                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                        keep(url)
-                        group.leave()
-                    }
-                } else if let type = provider.registeredTypeIdentifiers.first(where: {
-                    UTType($0)?.conforms(to: .image) == true
-                }) {
-                    provider.loadFileRepresentation(forTypeIdentifier: type) { url, _ in
-                        keep(url)   // the url lasts only for this call
-                        group.leave()
-                    }
-                } else {
-                    group.leave()
-                }
-            }
-            group.notify(queue: .main) {
-                deliver(lock.withLock { copies }.compactMap { $0 }.compactMap { NSItemProvider(contentsOf: $0) })
-            }
-        }
-
         var onCommandReturn: (() -> Void)?
         private lazy var sendKeyCommand: UIKeyCommand = {
             let command = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(commandReturn))
@@ -7035,8 +6957,6 @@ struct TerminalPaneContent: View {
                     sendTapped(currentText)
                 },
                 onPasteFile: pasteReplyAttachment,
-                onDropFiles: { _ = acceptDroppedFiles($0) },
-                canTakeFiles: { !sending && !loadingReplyAttachment && replyAttachments.count < ComposerStaging.maxAttachments },
                 fixedHeight: editorHeight
             )
             .frame(minWidth: 0, maxWidth: .infinity)
@@ -7155,6 +7075,16 @@ struct TerminalPaneContent: View {
         guard !providers.isEmpty else { return false }
         Task { @MainActor in
             for provider in providers {
+                // Text: the field's own drop handling is off (`ComposerTextField`), so dropped
+                // words are typed in here.
+                let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+                if !types.contains(where: { $0.conforms(to: .image) || PastedFile.isAttachment($0) }),
+                   provider.canLoadObject(ofClass: NSString.self) {
+                    if let words = await Self.droppedText(provider), !words.isEmpty {
+                        reply += reply.isEmpty || reply.hasSuffix(" ") || reply.hasSuffix("\n") ? words : " " + words
+                    }
+                    continue
+                }
                 // Up to five seconds per file: a staged copy of a large document off a
                 // network volume is slow, and abandoning the rest of the drag is worse
                 // than waiting.
@@ -7168,6 +7098,12 @@ struct TerminalPaneContent: View {
             }
         }
         return true
+    }
+
+    private static func droppedText(_ provider: NSItemProvider) async -> String? {
+        await withCheckedContinuation { done in
+            _ = provider.loadObject(ofClass: NSString.self) { text, _ in done.resume(returning: text as? String) }
+        }
     }
 
     /// Stages a pasted FILE of any kind — a photo, a PDF, a log, a zip — as the reply's
