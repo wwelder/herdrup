@@ -260,26 +260,107 @@ run_suite() {
     echo "::error::$label exceeded its ${budget} budget; see TestReceipts/$label-first.log"
     return 1
   fi
-  echo "::error::$label first run failed; the failure stands. Rerunning only the failed tests for raw diagnostics"
   local failed
   failed=$(failed_tests "TestReceipts/$label-first.xcresult")
+  retry_failed_tests "$label" "$udid" "$failed" "$APP_UNDER_TEST"
+}
+
+XCRESULT_TESTS="$(cd "$(dirname "$0")" && pwd)/xcresult-tests.py"
+SIM_TMP=$(mktemp -d)
+
+# A FAILED TEST GETS ONE RETRY (orchestrator's decision for the fork, 2026-12-16, as upstream
+# 69b1c4d8 and 0ae60fd2 did; this rerun used to be diagnostics only, "the failure stands").
+# Exactly the round's failed Class/method cases run once more on the same device. The round
+# passes only if the first run's failure is nothing but those cases (no test-runner error
+# outside a Class/method case, no issue that mentions a crash, no crash report of the app)
+# and the retry exits 0, records every one of them as passed and no other case as anything
+# else, and attaches no crash report of the app. Each such case is a flake: a `<label>
+# <Class/method>` line in TestReceipts/FLAKES.txt, a ::warning:: and a line in the job
+# summary, and its cause is a follow-up. Otherwise the first failure stands and the retry is
+# its diagnostics. A round with no failed case recorded gets no retry, and a round that ran
+# out of its budget never gets here.
+# EVERY GATE IS A POSITIVE CHECK (upstream's review of #747): only a command that read its
+# input and exited 0 clears it. A gate that cannot run, cannot read, or fails keeps the failure.
+# retry_failed_tests LABEL UDID FAILED APP: returns 0 when the retry passed.
+retry_failed_tests() {
+  local label="$1" udid="$2" failed="$3" app="$4" status=0 bundle_id="" verdict="" selector flaky
+  local verdicts="TestReceipts/$label-retry-verdict.txt" selectors=()
+  local first_tests="$SIM_TMP/$label-first-tests.json" retry_tests="$SIM_TMP/$label-retry-tests.json"
   if [ -z "$failed" ]; then
-    echo "::warning::$label: no failed test case recorded in the result bundle; no diagnostic rerun"
+    echo "::error::$label first run failed with no failed test case recorded in its result bundle; the failure stands, no retry"
     return 1
   fi
-  echo "$failed" | tee "TestReceipts/$label-diagnostic-selection.txt"
-  # Diagnostics only: the failed tests usually rerun in 1-3 min. A short cap keeps a
-  # pathological rerun from eating the job budget that the receipt upload needs.
-  # shellcheck disable=SC2086 # one -only-testing argument per line
+  # One -only-testing:Bundle/Class/method per line, no spaces (failed_tests); no mapfile:
+  # macOS's /bin/bash is 3.2.
+  # shellcheck disable=SC2206
+  selectors=($failed)
+  echo "$label first run failed; running only its failed tests once more. If every one passes, the round passes and each is recorded as a flake"
+  printf '%s\n' "${selectors[@]}" | tee "TestReceipts/$label-retry-selection.txt"
+  # The failed tests usually rerun in 1-3 min. A short cap keeps a pathological retry from
+  # eating the job budget that the receipt upload needs; a retry that runs out fails.
   "$TIMEOUT_BIN" --signal=INT 10m xcodebuild test-without-building "${PROJECT[@]}" \
       -destination "platform=iOS Simulator,id=$udid" \
       -parallel-testing-enabled NO \
       -test-timeouts-enabled YES \
       -default-test-execution-time-allowance 300 \
       -maximum-test-execution-time-allowance 600 \
-      -resultBundlePath "TestReceipts/$label-diagnostic.xcresult" \
-      $failed 2>&1 | tee "TestReceipts/$label-diagnostic.log" >/dev/null || true
-  return 1
+      -resultBundlePath "TestReceipts/$label-retry.xcresult" \
+      "${selectors[@]}" 2>&1 | tee "TestReceipts/$label-retry.log" | xcbeautify || status=$?
+  if ! : >"$verdicts"; then
+    echo "::error::$label first run failed and its retry verdict cannot be written to $verdicts; the failure stands"
+    return 1
+  fi
+  bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" 2>>"$verdicts") || bundle_id=""
+  if ! "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 xcrun xcresulttool get test-results tests \
+      --path "TestReceipts/$label-first.xcresult" >"$first_tests" 2>>"$verdicts"; then
+    verdict="cannot read the first run's result bundle"
+  elif ! python3 "$XCRESULT_TESTS" no-runner-error "$first_tests" >>"$verdicts" 2>&1; then
+    verdict="the first run's record does not show only test-case failures"
+  elif ! python3 "$XCRESULT_TESTS" no-crash-issues "TestReceipts/$label-first.xcresult" >>"$verdicts" 2>&1; then
+    verdict="the first run's issues mention a crash or cannot be read"
+  elif [ -z "$bundle_id" ]; then
+    verdict="no bundle identifier in $app/Info.plist to check for crash reports"
+  elif ! no_app_crash_in "TestReceipts/$label-first.xcresult" "$bundle_id" >>"$verdicts" 2>&1; then
+    verdict="the first run's attachments do not show that $bundle_id did not crash"
+  elif [ "$status" -ne 0 ]; then
+    verdict="the retry failed too (xcodebuild exit $status)"
+  elif ! "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 xcrun xcresulttool get test-results tests \
+      --path "TestReceipts/$label-retry.xcresult" >"$retry_tests" 2>>"$verdicts"; then
+    verdict="cannot read the retry's result bundle"
+  elif ! python3 "$XCRESULT_TESTS" all-passed "$retry_tests" "${selectors[@]}" >>"$verdicts" 2>&1; then
+    verdict="the retry's result bundle does not show every failed test passed"
+  elif ! no_app_crash_in "TestReceipts/$label-retry.xcresult" "$bundle_id" >>"$verdicts" 2>&1; then
+    verdict="the retry's attachments do not show that $bundle_id did not crash"
+  fi
+  if [ -n "$verdict" ]; then
+    echo "::error::$label first run failed and $verdict; the failure stands. See TestReceipts/$label-first.* and $label-retry.* ($(paste -sd ';' "$verdicts" 2>/dev/null))"
+    return 1
+  fi
+  for selector in "${selectors[@]}"; do
+    flaky="${selector#-only-testing:}"
+    flaky="${flaky#*/}"
+    echo "$label $flaky" >>TestReceipts/FLAKES.txt
+    echo "::warning::FLAKY (failed, then passed on its one retry): $label $flaky"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      echo "- FLAKY (failed, then passed on its one retry): \`$label\` \`$flaky\`" >>"$GITHUB_STEP_SUMMARY"
+    fi
+  done
+  return 0
+}
+
+# no_app_crash_in BUNDLE BUNDLE_ID: succeeds only when BUNDLE's attachments were exported and
+# hold no crash report of BUNDLE_ID. Each export goes to a new path; a successful export of a
+# bundle without attachments may leave no directory, which then holds no crash report.
+no_app_crash_in() {
+  local bundle="$1" bundle_id="$2" out
+  out=$(mktemp -u "$SIM_TMP/crash-check.XXXXXX") || return 1
+  if ! "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 600 xcrun xcresulttool export attachments \
+      --path "$bundle" --output-path "$out" >/dev/null 2>&1; then
+    echo "cannot export the attachments of $bundle"
+    return 1
+  fi
+  mkdir -p "$out" || return 1
+  python3 "$XCRESULT_TESTS" no-app-crash "$out" "$bundle_id"
 }
 
 # Fails unless every class named after the bundle executed at least one test in it.

@@ -73,6 +73,9 @@ jobs:
       - name: Test vendored SwiftTerm core
         run: swift test --package-path Vendor/SwiftTerm
 
+      - name: Test the UI shards' retry gates (Tools/ci/xcresult-tests.py)
+        run: python3 Tools/ci/test_xcresult_tests.py
+
 
   # The shipped symbol font is a PRIVATE-USE-ONLY SUBSET of the upstream Nerd Fonts
   # artifact, because no cascade ordering can be right while the font also maps 14
