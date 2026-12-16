@@ -74,10 +74,37 @@ final class FinishedRepliesTests: XCTestCase {
         XCTAssertEqual(replies.next(page(turns(3...3), after: "x3", session: "s2")), ["Reply 3."])
     }
 
-    /// An agent that had no transcript when the speaker began: its first turns are new.
+    /// An agent that had no transcript when the speaker began: all its turns are new, paged
+    /// back to its start.
     func testAFreshAgentsFirstTurnsAreRead() {
         var replies = FinishedReplies()
         XCTAssertFalse(replies.needsOlder(turns(1...1), session: "s1"))
-        XCTAssertEqual(replies.start(turns(1...1), session: "s1", after: "c1", freshAgent: true), ["Reply 1."])
+        XCTAssertTrue(replies.needsOlder(turns(2...21), session: "s1", freshAgent: true))
+        XCTAssertEqual(replies.start(turns(1...21), session: "s1", after: "c21", freshAgent: true),
+                       (1...21).map { "Reply \($0)." })
+    }
+
+    /// A pane that goes back to a conversation it showed before reads on from where it was.
+    func testAConversationFollowedBeforeReadsOnFromWhereItWas() {
+        var replies = FinishedReplies()
+        _ = replies.start(turns(1...3), session: "A", after: "a3")
+        XCTAssertNil(replies.next(page([user("u1")], after: "b1", session: "B")))
+        XCTAssertEqual(replies.start(turns(1...1, "b"), session: "B", after: "b1"), ["bReply 1."])
+        XCTAssertNil(replies.next(page(turns(4...4), after: "a4", session: "A")))
+        XCTAssertFalse(replies.needsOlder(turns(1...4), session: "A"))
+        XCTAssertEqual(replies.start(turns(1...4), session: "A", after: "a4"), ["Reply 4."])
+    }
+
+    /// A rewound history moves where reading starts to its own last turn end, so the next turn
+    /// is read; and a rewind that brings back older turns reads none of them.
+    func testARewindNeitherSkipsTheNextTurnNorReplaysOlderOnes() {
+        var replies = FinishedReplies()
+        _ = replies.start(turns(1...3), session: "s1", after: "c3")
+        XCTAssertEqual(replies.start(turns(1...2), session: "s1", after: "c2"), [])
+        XCTAssertEqual(replies.start(turns(1...2) + turns(4...4), session: "s1", after: "c4"), ["Reply 4."])
+
+        var other = FinishedReplies()
+        _ = other.start(turns(81...98), session: "s1", after: "c98")
+        XCTAssertEqual(other.start(turns(79...96), session: "s1", after: "c96"), [])
     }
 }

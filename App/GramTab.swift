@@ -487,7 +487,7 @@ private struct OrchestratorPage: View {
                     var before = newest.before
                     var pages = 1
                     // ponytail: at most 10 pages (200 turns) back; past that nothing older is read.
-                    while let cursor = before, pages < 10, replies.needsOlder(entries, session: newest.sessionID) {
+                    while let cursor = before, pages < 10, replies.needsOlder(entries, session: newest.sessionID, freshAgent: freshAgent) {
                         let older = try await client.agentTranscript(target: pane, before: cursor, limit: 20, cache: false)
                         try Task.checkCancellation()
                         entries = older.entries + entries

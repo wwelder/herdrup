@@ -246,8 +246,10 @@ def demo() -> None:
 def check_download(server) -> None:
     """A clip sent while the model downloads waits for it; a failed download is reported to
     the clip and on GET, and the next clip fetches again."""
-    global download_model
+    global download_model, MODEL, model_path
     real, outcomes = download_model, ["offline", None]
+    # A model to download, whatever this host is configured with (a local folder skips it).
+    configured, MODEL = MODEL, "large-v3-turbo"
 
     def stand_in(name):
         time.sleep(0.5)
@@ -279,6 +281,8 @@ def check_download(server) -> None:
     finally:
         download_model = real
         fetched.wait(5)
+        MODEL = configured
+        fetch()  # the configured model, as the service would load it
 
 
 if __name__ == "__main__":

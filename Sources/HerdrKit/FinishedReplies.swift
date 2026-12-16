@@ -12,49 +12,60 @@ public struct FinishedReplies: Sendable {
     /// herdr's cursor: the next `after` fetch. Nil until a stretch of history was taken.
     public private(set) var after: String?
     private var session: String?
-    /// The last turn end seen: where a restart in the same conversation reads from.
-    private var anchor: String?
-    /// The turn ends seen in this conversation, and the replies already spoken.
-    private var ended = Set<String>()
-    private var spoken = Set<String>()
+    /// What was seen of each conversation the speaker followed, kept while it listens, so a
+    /// pane that goes back to an earlier conversation reads on from where it was.
+    private struct Progress: Sendable {
+        /// The last turn end seen: where a restart reads from.
+        var anchor: String?
+        var ended = Set<String>()
+        var spoken = Set<String>()
+    }
+    private var progress: [String: Progress] = [:]
+    private var current = Progress()
     /// The replies of the latest turn, in order, by id: herdr re-sends one when it changes
     /// (a reply becoming final as a trailing tool ends), which may come with a later turn end.
     private var turn: [(id: String, text: String, final: Bool)] = []
 
     public init() {}
 
+    private var firstContact: Bool { session == nil && progress.isEmpty }
+
+    private func known(_ id: String?) -> Progress? {
+        id == session && !firstContact ? current : progress[id ?? ""]
+    }
+
     /// Whether a stretch of history (newest page first, then older ones before it) must reach
-    /// further back before `start` can tell what in it is new: for another conversation, back to
-    /// its start; for the same one, back to the last turn end seen.
-    public func needsOlder(_ entries: [TranscriptEntry], session id: String?) -> Bool {
-        guard session != nil else { return false }   // first contact: nothing in it is read
-        if id != session { return true }
-        guard let anchor else { return false }
+    /// further back before `start` can tell what in it is new: a conversation not followed
+    /// before (or a fresh agent's), back to its start; a known one, back to its last turn end
+    /// seen.
+    public func needsOlder(_ entries: [TranscriptEntry], session id: String?, freshAgent: Bool = false) -> Bool {
+        if firstContact { return freshAgent }
+        guard let seen = known(id) else { return true }
+        guard let anchor = seen.anchor else { return false }
         return !entries.contains { $0.id == anchor }
     }
 
-    /// Takes a stretch of history, oldest first, `complete` when it reaches the conversation's
-    /// start, and returns the answers to read. `freshAgent`: the speaker began before the agent
-    /// had a transcript, so on first contact all of it is new.
+    /// Takes a stretch of history, oldest first, and returns the answers to read. `freshAgent`:
+    /// the speaker began before the agent had a transcript, so on first contact all of it is new.
     public mutating func start(_ entries: [TranscriptEntry], session id: String?, after cursor: String?,
                                freshAgent: Bool = false) -> [String] {
-        let firstContact = session == nil
-        let sameConversation = !firstContact && id == session
-        let found = sameConversation && anchor.map { anchor in entries.contains { $0.id == anchor } } == true
-        if !sameConversation {
-            ended = []
-            spoken = []
-            turn = []
-        }
+        let first = firstContact
+        let seen = first ? nil : known(id)
+        if let session, !first { progress[session] = current }
+        current = seen ?? Progress()
         session = id
         after = cursor
-        // Before the anchor (same conversation) everything was seen; when it is gone, history
-        // was rewound or reaches past what was fetched, and none of it is read.
-        var live = firstContact ? freshAgent : !sameConversation
+        turn = []
+        // A known conversation reads what follows its last turn end seen, compared with the
+        // anchor as it was before this stretch; when the stretch does not hold it, history was
+        // rewound (or reaches past what was fetched) and none of it is read.
+        let previous = seen?.anchor
+        let found = previous.map { anchor in entries.contains { $0.id == anchor } } ?? false
+        var live = first ? freshAgent : seen == nil
         var answers: [String] = []
         for entry in entries {
             if let answer = take(entry, resent: false, speaking: live) { answers.append(answer) }
-            if found, !live, entry.id == anchor { live = true }
+            if found, !live, entry.id == previous { live = true }
         }
         return answers
     }
@@ -80,11 +91,11 @@ public struct FinishedReplies: Sendable {
                 turn.append((entry.id, text, final))
             }
         case .turnEnd(let status, _) where !resent:
-            guard ended.insert(entry.id).inserted else { return nil }
-            anchor = entry.id
+            current.anchor = entry.id   // the latest turn end in the history as it now is
+            guard current.ended.insert(entry.id).inserted else { return nil }
             guard let reply = turn.last(where: \.final) else { return nil }
             // Spoken once, even when a later turn end of the same turn finds it again.
-            guard spoken.insert(reply.id).inserted, status == .done, speaking else { return nil }
+            guard current.spoken.insert(reply.id).inserted, status == .done, speaking else { return nil }
             return reply.text
         default:
             break
