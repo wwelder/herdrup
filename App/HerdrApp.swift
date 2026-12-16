@@ -5634,7 +5634,9 @@ struct ComposerTextField: UIViewRepresentable {
                 // is the outcome this whole change exists to remove.
                 return
             }
-            if !UIPasteboard.general.hasStrings, let type = PastedFile.pasteboardType(),
+            // ...except a bare link beside an IMAGE: that is "Copy Image" in a browser or a
+            // chat app, and the image is what was copied.
+            if !UIPasteboard.general.hasStrings || Self.imageWithItsLink(), let type = PastedFile.pasteboardType(),
                let provider = UIPasteboard.general.itemProviders.first(where: {
                    $0.hasItemConformingToTypeIdentifier(type.identifier)
                }),
@@ -5643,6 +5645,14 @@ struct ComposerTextField: UIViewRepresentable {
                 return
             }
             super.paste(sender)
+        }
+
+        /// One item holding an image and nothing but its link.
+        private static func imageWithItsLink() -> Bool {
+            let pasteboard = UIPasteboard.general
+            return pasteboard.numberOfItems == 1
+                && pasteboard.types.contains { UTType($0)?.conforms(to: .image) == true }
+                && PastedText.isOnlyALink(pasteboard.string)
         }
 
         private var shouldRevealCaretAfterLayout = false
