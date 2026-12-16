@@ -41,6 +41,8 @@ cases = {
     report("array-header.ips", "[1]\n{}\n"): "red",
     report("array-name.ips", json.dumps({"app_name": ["Spotlight"], "platform": 7}) + "\n{}\n"): "red",
     report("object-name.ips", json.dumps({"app_name": {"a": 1}, "platform": 7}) + "\n{}\n"): "red",
+    report("two-actions.diag", "Command: Herdr\nEvent: cpu usage\nAction taken: none\nAction taken: Process killed\n"): "red",
+    report("two-events.diag", "Command: x\nEvent: disk writes\nEvent: something new\nAction taken: none\n"): "red",
     report("Herdr-1.crash", "Process: Herdr\n"): "red",
     report("something.txt", "x"): "red",
     os.path.join(d, "missing.ips"): "red",
@@ -48,4 +50,11 @@ cases = {
 for path, want in cases.items():
     got, why = cr.classify(path)
     assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
-print(f"ok: {len(cases)} cases")
+# The script itself: a lone surrogate in a header must not stop the other files' lines.
+import subprocess
+import sys
+odd = report("odd-name.ips", '{"app_name":"\\ud800","platform":7}\n{}\n')
+herdr = report("Herdr-2.ips", ips("Herdr", 7))
+out = subprocess.run([sys.executable, "-I", spec.origin], input=f"{odd}\n{herdr}\n", capture_output=True, text=True, check=True).stdout
+assert [l.split("\t")[0] for l in out.splitlines()] == ["red", "red"], out
+print(f"ok: {len(cases) + 1} cases")

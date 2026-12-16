@@ -50,18 +50,21 @@ def classify(path):
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
         fields = {}
-        for line in head.splitlines()[:40]:
+        for line in head.splitlines():
             key, sep, value = line.partition(":")
             if sep:
-                fields.setdefault(key.strip(), value.strip())
-        event, action = fields.get("Event"), fields.get("Action taken")
-        if event in RESOURCE_EVENTS and action == "none":
-            return "listed", f"host resource report: {fields.get('Command', '?')}, {event}, action taken: none"
-        return "red", f".diag that is not a known resource report left running (event {event!r}, action taken {action!r})"
+                fields.setdefault(key.strip(), []).append(value.strip())
+        events, actions = fields.get("Event", []), fields.get("Action taken", [])
+        if len(events) == 1 and len(actions) == 1 and events[0] in RESOURCE_EVENTS and actions[0] == "none":
+            return "listed", f"host resource report: {fields.get('Command', ['?'])[0]}, {events[0]}, action taken: none"
+        return "red", f".diag that is not one known resource report left running (events {events!r}, actions taken {actions!r})"
     return "red", "not a known report kind"
 
 
 def main():
+    # Odd bytes in a path or header must not stop the sort: escape them, never raise.
+    sys.stdin.reconfigure(errors="surrogateescape")
+    sys.stdout.reconfigure(errors="backslashreplace")
     for path in sys.stdin.read().splitlines():
         if path:
             try:

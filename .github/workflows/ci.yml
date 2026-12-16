@@ -430,18 +430,19 @@ jobs:
             echo
             echo "::endgroup::"
           done < <(printf '%s\n' "$host" | sed '/^$/d')
+          if [ -n "$red" ]; then
+            printf '%s\n' "$red" | while read -r line; do echo "::error::crash report: $line"; done
+            { echo "### Crash reports (the job fails on these)"; printf '%s\n' "$red" | sed 's/^/- /'; } \
+              >>"$GITHUB_STEP_SUMMARY"
+          fi
           if [ "$unread" -ne 0 ]; then
             echo "::error::a runner report could not be read for the log; the job fails"
+            echo "- A runner report could not be read for the log; the job fails." >>"$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$red" ] || [ "$unread" -ne 0 ]; then
             exit 1
           fi
-          if [ -z "$red" ]; then
-            echo "no crash reports that fail the job"
-            exit 0
-          fi
-          printf '%s\n' "$red" | while read -r line; do echo "::error::crash report: $line"; done
-          { echo "### Crash reports (the job fails on these)"; printf '%s\n' "$red" | sed 's/^/- /'; } \
-            >>"$GITHUB_STEP_SUMMARY"
-          exit 1
+          echo "no crash reports that fail the job"
 
   # The required status check on main. It keeps the name the branch protection rule
   # already requires, and passes only if every device shard passed.
