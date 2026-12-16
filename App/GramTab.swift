@@ -169,17 +169,13 @@ final class OrchestratorTabsStore: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
 
-    /// The saved machine a tab names: the one whose label, host or host without its port is
-    /// that name, when exactly one is; the Gram machine when it names none.
+    /// The saved machine a tab names exactly (`MachineName.pick`), when exactly one does; the
+    /// Gram machine when the tab names none.
     static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
-        guard let name = tab.machine?.trimmingCharacters(in: .whitespaces).lowercased(), !name.isEmpty else {
+        guard let name = tab.machine?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
             return gramMachine
         }
-        let named = hosts.filter { host in
-            [host.label, host.host, HostEndpoint.parse(host.host)?.host ?? host.host]
-                .contains { $0.lowercased() == name }
-        }
-        return named.count == 1 ? named[0] : nil
+        return MachineName.pick(name, among: hosts.map { ($0.label, $0.host) }).map { hosts[$0] }
     }
 }
 
@@ -223,7 +219,7 @@ struct GramTab: View {
             return .success(Destination(host: machine, agent: agentName, picksMachine: true))
         }
         guard let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) else {
-            return .failure(Problem(text: "No single saved machine is named “\(tab.machine ?? "")” on this device. Name it once in Settings → Machines, or use its host in gram-tabs.json."))
+            return .failure(Problem(text: "Machine not found: no single machine saved on this device has the label or host “\(tab.machine ?? "")”. Save it in Settings → Machines, or write its saved host exactly in gram-tabs.json. Nothing is sent from this tab until then."))
         }
         return .success(Destination(host: host, agent: tab.agentName, picksMachine: false))
     }
