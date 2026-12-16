@@ -260,10 +260,13 @@ searching unrelated labels and values. Focus, input and viewport assertions rema
 The four simulator jobs run in parallel. Gram shares the iPhone terminal job; the other
 iPhone job runs font, status-motion and remaining app tests. A failed first run still fails
 its job even if the diagnostic rerun passes; there are no retries, and a build is never
-retried. A round that exits 0 still fails without a readable result recording passed tests and
-no failures. Any crash report (`.ips` or `.crash`) attached to a result bundle or written on the
-runner during the job fails the job too, whatever `xcodebuild` returned (XCTest can relaunch a
-crashed app and pass); the runner's reports are uploaded under `TestReceipts/crash-reports/`.
+retried. An exit 0 alone is never a pass: every round, the SwiftTerm one and the optimized
+Settings regression included, also needs a readable result bundle with passed tests and no
+failures (the Settings one: its one test, passed). Any crash report (`.ips` or `.crash`)
+attached to a result bundle, or written during the job in the runner's or the system's
+`Library/Logs/DiagnosticReports`, fails the job too, whatever `xcodebuild` returned (XCTest can
+relaunch a crashed app and pass); so does a report directory that cannot be searched or a report
+that cannot be copied. The runner's reports are uploaded under `TestReceipts/crash-reports/`.
 Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.

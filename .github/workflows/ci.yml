@@ -348,20 +348,37 @@ jobs:
             echo "::error::no job-start marker; cannot tell which crash reports are this job's"
             exit 1
           fi
-          mkdir -p TestReceipts/crash-reports
-          reports="$HOME/Library/Logs/DiagnosticReports"
-          if [ -d "$reports" ]; then
-            find "$reports" -type f \( -name '*.ips' -o -name '*.crash' \) -newer "$RUNNER_TEMP/job-start" \
-              -exec cp {} TestReceipts/crash-reports/ \;
-          fi
-          found=$(find TestReceipts -type f \( -name '*.ips' -o -name '*.crash' \) | sort)
-          if [ -n "$found" ]; then
-            echo "$found" | while read -r report; do echo "::error::crash report: $report"; done
-            { echo "### Crash reports (the job fails on any)"; echo "$found" | sed 's/^/- /'; } \
-              >>"$GITHUB_STEP_SUMMARY"
+          # The verdict comes from the reports found, never from copying them; a directory
+          # that cannot be searched fails the job.
+          host=""
+          for dir in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            [ -e "$dir" ] || continue
+            if ! listed=$(find "$dir" -type f \( -name '*.ips' -o -name '*.crash' \) \
+                -newer "$RUNNER_TEMP/job-start" -print); then
+              echo "::error::cannot search $dir for crash reports"
+              exit 1
+            fi
+            host+="$listed"$'\n'
+          done
+          if ! attached=$(find TestReceipts -path TestReceipts/crash-reports -prune -o -type f \
+              \( -name '*.ips' -o -name '*.crash' \) -print); then
+            echo "::error::cannot search TestReceipts for attached crash reports"
             exit 1
           fi
-          echo "no crash reports"
+          found=$(printf '%s\n%s\n' "$host" "$attached" | sed '/^$/d' | sort)
+          if [ -z "$found" ]; then
+            echo "no crash reports"
+            exit 0
+          fi
+          echo "$found" | while read -r report; do echo "::error::crash report: $report"; done
+          { echo "### Crash reports (the job fails on any)"; echo "$found" | sed 's/^/- /'; } \
+            >>"$GITHUB_STEP_SUMMARY"
+          # Keep the runner's reports for the upload; a copy that fails is reported too.
+          mkdir -p TestReceipts/crash-reports
+          echo "$host" | sed '/^$/d' | while read -r report; do
+            cp "$report" TestReceipts/crash-reports/ || echo "::error::could not copy $report"
+          done
+          exit 1
 
       - name: Upload terminal receipts and first-failure diagnostics
         if: always()

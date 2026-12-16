@@ -206,8 +206,9 @@ install_app_under_test() {
   echo "$(date -u +%FT%TZ) installed in $(( $(date +%s) - start )) s" | tee -a "$log"
 }
 
-# require_passed_result BUNDLE: an exit 0 counts only with a readable result that records at
-# least one passed test and no failed one; a missing or unreadable bundle fails the round.
+# require_passed_result BUNDLE [COUNT]: an exit 0 counts only with a readable result that records
+# at least one passed test and no failed one (exactly COUNT tests, all passed, when given); a
+# missing or unreadable bundle fails the round.
 require_passed_result() {
   local summary
   if ! summary=$("$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
@@ -218,11 +219,16 @@ require_passed_result() {
   python3 -c '
 import json, sys
 data = json.loads(sys.argv[2])
-if data.get("result") != "Passed" or data.get("failedTests") != 0 or not data.get("passedTests"):
-    print("::error::%s: result %r, %r passed, %r failed" % (sys.argv[1], data.get("result"),
-          data.get("passedTests"), data.get("failedTests")))
+count = int(sys.argv[3]) if len(sys.argv) > 3 else None
+bad = data.get("result") != "Passed" or data.get("failedTests") != 0 or not data.get("passedTests")
+if count is not None:
+    bad = bad or data.get("totalTestCount") != count or data.get("passedTests") != count
+if bad:
+    print("::error::%s: result %r, %r of %r tests passed, %r failed%s" % (sys.argv[1],
+          data.get("result"), data.get("passedTests"), data.get("totalTestCount"),
+          data.get("failedTests"), "" if count is None else "; %d must pass" % count))
     sys.exit(1)
-' "$1" "$summary"
+' "$1" "$summary" ${2:+"$2"}
 }
 
 # Prints one -only-testing argument per failed test case in an .xcresult. A runner that
@@ -548,6 +554,8 @@ case "$shard" in
           -resultBundlePath TestReceipts/settings-device-stack.xcresult \
           -only-testing:HerdrUITests/SettingsTests/testCompactSettingsSurviveResizeAndResume \
           2>&1 | tee TestReceipts/settings-device-stack.log | xcbeautify || failed=1
+      # Its exit status alone is no pass: the result must show the one regression passed.
+      require_passed_result TestReceipts/settings-device-stack.xcresult 1 || failed=1
       # XCTest activation can restart a crashed app and still report a pass.
       # Without a readable export the guard cannot tell, so that fails the shard too.
       if ! xcrun xcresulttool export attachments \
