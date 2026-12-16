@@ -30,9 +30,9 @@ public enum GramStaging {
     /// `maxBytes`. The per-item directory is removed on every failure path, so a
     /// rejected pick leaves nothing behind.
     ///
-    /// The caller stats the source first (an unstat-able pick must never reach an
-    /// unbounded copy); this re-checks the COPY, which is the file the upload will
-    /// actually read.
+    /// The SOURCE is checked before copying (a regular file with a known size within
+    /// `maxBytes`), so an oversized or unstat-able pick never reaches an unbounded copy;
+    /// the COPY is checked again, because it is the file the upload will actually read.
     public static func stageCopy(
         of source: URL,
         named name: String,
@@ -42,7 +42,9 @@ public enum GramStaging {
         // Only a regular file: a picked folder or package reports its own directory
         // metadata as its size, so the size checks would pass while `copyItem`
         // recursively copies an unbounded tree into temporary storage.
-        guard (try? source.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        let values = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values?.isRegularFile == true, let sourceSize = values?.fileSize,
+              sourceSize > 0, sourceSize <= maxBytes
         else { return nil }
         let dir = sessionDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

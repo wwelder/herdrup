@@ -127,6 +127,16 @@ final class GramStagingTests: XCTestCase {
             GramStaging.stageCopy(of: oneByte, named: "tiny.bin", in: session, maxBytes: cap))
         XCTAssertEqual(tiny.size, 1)
     }
+    /// An oversized source is refused BEFORE anything is written: a dropped multi-gigabyte
+    /// file must not fill temporary storage on its way to a size check. The staging
+    /// directory is not even created.
+    func testOversizedSourceIsRefusedBeforeCopying() throws {
+        let overCap = try sourceFile(Data(repeating: 5, count: 2048))
+        let untouched = session.appendingPathComponent("never-created", isDirectory: true)
+        XCTAssertNil(GramStaging.stageCopy(of: overCap, named: "big.bin", in: untouched, maxBytes: 1024))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: untouched.path))
+    }
+
     func testLoadedImageDataStagesWithTheSameBounds() throws {
         let bytes = Data([0xFF, 0xD8, 0xFF, 0xD9])
         let staged = try XCTUnwrap(
