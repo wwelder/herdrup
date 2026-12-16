@@ -306,8 +306,11 @@ public final class TranscriptStore {
             await reload(client: client)
             return
         }
-        let completion = await completionBeforeFetch?()
+        // The generation is read BEFORE the sample's await: a reload landing during it
+        // replaces the history, and this fetch's cursor belongs to the replaced list.
         let version = generation
+        let completion = await completionBeforeFetch?()
+        guard version == generation else { return }
         do {
             let page = try await client.agentTranscript(target: target, after: after, subagent: subagent)
             guard version == generation else { return }
@@ -335,8 +338,9 @@ public final class TranscriptStore {
     /// Replaces everything with the newest page.
     public func reload(client: HerdrClient) async {
         generation += 1
-        let completion = await completionBeforeFetch?()
         let version = generation
+        let completion = await completionBeforeFetch?()
+        guard version == generation else { return }   // a newer reload started meanwhile
         do {
             let page = try await client.agentTranscript(target: target, limit: newestPageTurns, subagent: subagent)
             guard version == generation else { return }
