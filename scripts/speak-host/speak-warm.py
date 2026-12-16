@@ -11,6 +11,7 @@ the last one, which frees the GPU. Listens on 127.0.0.1 only; the app reaches it
     POST /warm    starts loading, answers at once
     GET  /        "ok <state>", state = loaded | loading | stopped
 """
+import http.client
 import json
 import os
 import subprocess
@@ -36,6 +37,7 @@ starting = threading.Lock()
 active = 0  # requests being answered; changed under `starting`
 attempts = 0  # loads finished so far, and whether the last one worked: a caller that waited
 last_ok = True  # on someone else's attempt takes its outcome instead of trying again
+stale = False  # a failed load left the container running under another request: stopped when that ends
 
 
 def docker(*args):
@@ -61,21 +63,30 @@ def state():
     return "loaded" if healthy() else "loading" if running() else "stopped"
 
 
-def load():
+def load(before=None, own=0):
     """Starts the container if it is stopped and waits until the model answers. One attempt
     at a time: who waited on another's attempt takes its outcome, so no caller waits longer
-    than LOAD_LIMIT. A failed attempt stops the container, so the next caller starts afresh."""
-    global used, attempts, last_ok
+    than LOAD_LIMIT. `before` is the count of attempts when the caller arrived: a request
+    reads it before it waits to be admitted, so an attempt under way then (a warm-up) is
+    joined, not followed by a second. A failed attempt stops the container, so the next
+    caller starts afresh, but never under another request: `own` is the caller's own count
+    in `active`."""
+    global used, attempts, last_ok, stale
     used = time.monotonic()
-    before = attempts
+    if before is None:
+        before = attempts
     with starting:
         if healthy():
             return True
         if attempts != before:
             return last_ok and healthy()
         last_ok = attempt()
+        stale = False
         if not last_ok and running():
-            docker("stop", "-t", "30", CONTAINER)
+            if active <= own:
+                docker("stop", "-t", "30", CONTAINER)
+            else:
+                stale = True
         attempts += 1  # counted once it is over, so who waited on it sees it changed
         return last_ok
 
@@ -107,10 +118,16 @@ def admit():
 
 
 def leave():
-    global active, used
+    """Counts a request out. The last one out stops a container a failed load left running under
+    it, unless the model answers by now."""
+    global active, used, stale
     with starting:
         active -= 1
         used = time.monotonic()
+        if stale and active == 0:
+            stale = False
+            if not healthy() and running():
+                docker("stop", "-t", "30", CONTAINER)
 
 
 def stop_when_idle():
@@ -152,14 +169,15 @@ class Handler(BaseHTTPRequestHandler):
         if not text:
             self.reply(400, "Nothing to say.\n")
             return
+        before = attempts  # before admission, which waits for an attempt under way
         admit()
         try:
-            self.speak(text)
+            self.speak(text, before)
         finally:
             leave()
 
-    def speak(self, text):
-        if not load():
+    def speak(self, text, before):
+        if not load(before, own=1):
             self.reply(503, f"The voice model did not start. Check: docker logs {CONTAINER}\n")
             return
         request = urllib.request.Request(
@@ -222,7 +240,72 @@ def demo():
     first.join()
     assert waited < LOAD_LIMIT + 0.5, f"waited {waited:.1f} s: tried again after the first attempt"
     assert not box["running"], "a container that never answered was left running"
+
+    # Through the handler, as herdrup-speak calls it: a /speak sent while a warm-up's attempt
+    # is under way joins it, and fails with it, instead of starting a second.
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Voice)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    for each in (upstream, server):
+        threading.Thread(target=each.serve_forever, daemon=True).start()
+    global UPSTREAM
+    UPSTREAM = f"http://127.0.0.1:{upstream.server_port}"
+
+    def post(path, body=b""):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        connection.request("POST", path, body=body)
+        response = connection.getresponse()
+        return response.status, response.read()
+
+    box["starts"] = 0
+    original = fake
+
+    def counting(*args):
+        if args[0] == "start":
+            box["starts"] += 1
+        return original(*args)
+
+    docker = counting
+    assert post("/warm")[0] == 202
+    time.sleep(0.2)
+    began = time.monotonic()
+    status, _ = post("/speak", "hello".encode())
+    waited = time.monotonic() - began
+    assert status == 503, f"a /speak behind a failed warm-up answered {status}"
+    assert box["starts"] == 1 and waited < LOAD_LIMIT + 0.5, f"{box['starts']} attempts, {waited:.1f} s"
+
+    box["start"] = "works"
+    status, audio = post("/speak", "hello".encode())
+    assert status == 200 and audio == Voice.audio, f"speech answered {status}"
+    assert box["starts"] == 2
+
+    # A failed attempt never stops the container under another request.
+    box["running"] = True
+    stops = box["stops"]
+    admit()
+    box["start"] = "hangs"
+    healthy = lambda: False
+    assert not load(own=0)
+    assert box["stops"] == stops, "stopped under a request"
+    leave()
+    assert box["stops"] == stops + 1 and not box["running"], "a hung container outlived the request"
+    server.shutdown()
+    upstream.shutdown()
     print("ok")
+
+
+class Voice(BaseHTTPRequestHandler):
+    """A stand-in for the model's speech endpoint in `--check`."""
+    audio = b"RIFF-stand-in"
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.audio)))
+        self.end_headers()
+        self.wfile.write(self.audio)
+
+    def log_message(self, *_):
+        pass
 
 
 if __name__ == "__main__":

@@ -214,6 +214,28 @@ final class SpeakAttemptTests: XCTestCase {
         XCTAssertEqual(audio, Data("RIFF".utf8))
     }
 
+    /// Sends more than the speech cap, then waits until the caller closes its input.
+    struct Flood: RequestChannelLink {
+        func run(
+            stdin: AsyncStream<ByteBuffer>,
+            onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
+        ) async throws {
+            let chunk = ByteBuffer(bytes: [UInt8](repeating: 0, count: 1 << 20))
+            for _ in 0..<40 { await onOutput(.stdout(chunk)) }
+            for await _ in stdin {}
+        }
+    }
+
+    func testSpeechLargerThanTheCapClosesTheChannelAndFails() async {
+        do {
+            _ = try await CitadelTransport.speak(probe: false, over: Flood(), limit: .seconds(5))
+            XCTFail("an answer past the cap was taken")
+        } catch {
+            XCTAssertFalse(error is DeadlineExceeded, "the channel was not closed: \(error)")
+            XCTAssertTrue("\(error)".contains("larger than"), "\(error)")
+        }
+    }
+
     func testACancelIsNeverAnAnswer() async {
         let attempt = Task { try await CitadelTransport.speak(probe: true, over: Link(answer: nil), limit: .seconds(60)) }
         try? await Task.sleep(for: .milliseconds(50))

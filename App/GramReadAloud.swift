@@ -52,10 +52,17 @@ final class GramReadAloud: ObservableObject {
         owner = nil
     }
 
-    /// The conversation of `token` has no transcript to read replies from.
+    /// The conversation of `token` has no transcript to read replies from (yet).
     func unavailable(_ token: UUID) {
-        if owner == token { note = "This orchestrator's replies can't be read aloud: its agent has no transcript." }
+        if owner == token { note = Self.noTranscript }
     }
+
+    /// The conversation of `token` has a transcript again.
+    func available(_ token: UUID) {
+        if owner == token, note == Self.noTranscript { note = nil }
+    }
+
+    private static let noTranscript = "This orchestrator's replies can't be read aloud yet: its agent has no transcript."
 
     /// A dictation took the mic: the reply playing stops, and the next waits for the mic.
     func micTaken() {
