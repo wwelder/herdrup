@@ -9,11 +9,14 @@ bundle stays red without retry."
       For the first run. Prints the one -only-testing:Bundle/Class/method to retry and exits 0
       only when: xcodebuild exited 65 (tests failed; a build error, a timeout or any other exit
       is not a test failure); the bundle's database records exactly one test case run that did
-      not pass or skip, as a Failure of a Bundle/Class/method case; the summary
-      (`xcresulttool get test-results summary`) says the same one case failed and nothing else;
-      every issue is a Runtime Warning or an assertion or UI automation failure owned by that
-      case run (never by a suite); the database records no test or build error; no issue text
-      mentions a crash; and no crash report (.ips) of any process is attached.
+      not pass or skip, as a Failure of a Bundle/Class/method case, and every case run has its
+      case; the summary (`xcresulttool get test-results summary`) says the same one case failed
+      and nothing else; every issue is a Runtime Warning or an Assertion Failure owned by that
+      case run (never by a suite; a UI automation failure can be the app dying, so it is not
+      retried); the database records no test or build error; no issue field and no summary
+      failure text shows any sign of a crash (signal, segmentation fault, abort, fatal error,
+      exited or terminated, lost connection, ...); and no crash report (.ips) of any process is
+      attached. A sign of a crash is never retried, even when it might have been something else.
 
   retry-gate.py recovered EXIT SUMMARY_JSON BUNDLE ATTACHMENTS_DIR SELECTOR
       For the retry. Exits 0 only when xcodebuild exited 0, the database and the summary record
@@ -31,11 +34,18 @@ import sys
 
 CASE = re.compile(r"\w+/\w+\(\)")
 BUNDLE_NAME = re.compile(r"\w+")
-FAILURE_TYPES = {"Assertion Failure", "UI Automation Failure"}
+# Only an XCTAssert-style failure. A UI automation failure (a tap, a launch, an app with no
+# process) can be the app dying, so it is not retried (orchestrator, second read of #45).
+FAILURE_TYPES = {"Assertion Failure"}
 WARNING = "Runtime Warning"
 NOT_RUN_OR_PASSED = {"Success", "Skipped"}
-CRASH = re.compile(r"crash|\bSIG[A-Z]{2,6}\b|\bsignal \d|EXC_[A-Z]|terminated unexpectedly|"
-                   r"unexpected exit|encountered an error|lost connection|abort", re.I)
+# Any sign of a process failure, in any issue field or the summary's failure text: never retried.
+CRASH = re.compile(r"crash|segment|\bSIG[A-Z]{2,6}\b|signal|abort|fatal|EXC_[A-Z]|exception|"
+                   r"exited|unexpected(ly)? exit|terminat|killed|jetsam|watchdog|hang|"
+                   r"encountered an error|lost connection|connection interrupted|"
+                   r"not have a process|no process|not running|process id|pid \d|bootstrap|"
+                   r"no such (file|process)|failed to (launch|terminate|get)|"
+                   r"memory|stack overflow|illegal instruction|bus error|trap", re.I)
 
 
 class Refused(Exception):
@@ -54,7 +64,7 @@ def database(bundle):
         connection = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
         runs = connection.execute(
             "SELECT tcr.rowid, tcr.result, tc.identifier, t.name"
-            " FROM TestCaseRuns tcr JOIN TestCases tc ON tcr.testCase_fk = tc.rowid"
+            " FROM TestCaseRuns tcr LEFT JOIN TestCases tc ON tcr.testCase_fk = tc.rowid"
             " LEFT JOIN TestSuites ts ON tc.testSuite_fk = ts.rowid"
             " LEFT JOIN Testables t ON ts.testable_fk = t.rowid").fetchall()
         issues = connection.execute(
@@ -119,6 +129,9 @@ def eligible(exit_status, summary_path, bundle, attachments):
     check(data.get("failedTests") == 1 and isinstance(failures, list) and len(failures) == 1,
           "the summary does not record exactly one failed test: failedTests=%r testFailures=%r"
           % (data.get("failedTests"), failures))
+    for failure in failures:
+        text = json.dumps(failure)
+        check(not CRASH.search(text), "the summary's failure mentions a crash: %s" % text[:300])
     check(failures[0].get("testIdentifierString") == identifier
           and failures[0].get("targetName") == bundle_name,
           "the summary's failure %r is not %s/%s" % (failures[0], bundle_name, identifier))

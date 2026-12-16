@@ -134,7 +134,8 @@ class RetryGateTests(unittest.TestCase):
         self.assertIn("not owned by", out)
 
     def test_no_retry_for_another_kind_of_issue_on_the_case(self):
-        for kind in ("Uncaught Exception", "Thrown Error", "System Failure", "Unmatched Expected Failure"):
+        for kind in ("UI Automation Failure", "Uncaught Exception", "Thrown Error", "System Failure",
+                     "Unmatched Expected Failure"):
             with self.subTest(kind=kind):
                 bundle, run = self.one_failure(kind.replace(" ", ""))
                 bundle.issue(kind, run=run, compact="x")
@@ -149,6 +150,39 @@ class RetryGateTests(unittest.TestCase):
         bundle, _ = self.one_failure("warning")
         bundle.issue("Runtime Warning", run=None, detailed="the app crashed")
         self.assertEqual(self.eligible(bundle.close())[0], 1)
+
+    def test_no_retry_for_any_sign_of_a_crash_in_the_issue(self):
+        # Reader, second round: a segmentation fault with no .ips attached was retried.
+        texts = ("Herdr exited unexpectedly (Segmentation fault: 11)", "Fatal error: index out of range",
+                 "Application terminated: signal 6", "Thread 1: EXC_BAD_ACCESS", "abort() called",
+                 "Lost connection to the test runner", "Herdr is not running (no process)",
+                 "Failed to terminate com.example.Herdr", "Killed by watchdog")
+        for index, text in enumerate(texts):
+            for field in ("compact", "sanitized", "detailed"):
+                with self.subTest(text=text, field=field):
+                    bundle, run = self.one_failure("sign%d%s" % (index, field))
+                    bundle.issue("Assertion Failure", run=run, **{field: text})
+                    self.assertEqual(self.eligible(bundle.close())[0], 1)
+
+    def test_no_retry_for_a_crash_only_in_the_summary(self):
+        bundle, _ = self.one_failure()
+        path = bundle.close()
+        for text in ("Herdr crashed with signal SIGABRT", "Segmentation fault: 11"):
+            with self.subTest(text=text):
+                summary = self.summary(result="Failed", failedTests=1, testFailures=[
+                    {"testIdentifierString": "A/testOne()", "targetName": "HerdrUITests", "failureText": text}])
+                code, out = self.eligible(path, summary)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", out)
+
+    def test_no_retry_for_a_case_run_without_its_case(self):
+        # A second failed run whose TestCases row is missing must not vanish in a join.
+        bundle, _ = self.one_failure()
+        bundle.db.execute("INSERT INTO TestCaseRuns VALUES (99, 1, 'Failure')")
+        self.assertEqual(self.eligible(bundle.close())[0], 1)
+        bundle, _ = self.one_failure("orphan-success")
+        bundle.db.execute("INSERT INTO TestCaseRuns VALUES (99, 1, 'Success')")
+        self.assertEqual(self.eligible(bundle.close())[0], 0)
 
     def test_no_retry_with_any_crash_report_attached(self):
         bundle, _ = self.one_failure()

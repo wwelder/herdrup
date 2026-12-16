@@ -244,24 +244,25 @@ SIM_TMP=$(mktemp -d)
 # 2026-12-16, after the reader of herdrup#45 showed that a retry of several failures could hide
 # a suite failure or a crash). A failed round is retried only when Tools/ci/retry-gate.py shows,
 # from the first run's own result bundle, that exactly one Class/method case failed, on an
-# assertion or UI automation issue of its own, with no other failure, no suite issue, no test or
-# build error, no crash text and no crash report of any process, and xcodebuild exited 65.
+# assertion failure of its own, with no other failure, no suite issue, no UI automation failure,
+# no test or build error, no sign of a crash in any issue or the summary and no crash report of
+# any process, and xcodebuild exited 65.
 # Then that one case runs again on the same device, and the round passes only if the retry's
 # bundle shows exactly that case passing with no issue, no crash text and no crash report. Every
-# attempt and its outcome is a line in TestReceipts/RETRIES.txt; a recovered case is FLAKY: a
-# ::warning:: and a line in the job summary, and fixing its cause is a follow-up. A timeout, a
-# build error, a missing bundle or more than one failure stays red with no retry.
+# refusal, attempt and outcome is a line in TestReceipts/RETRIES.txt and in the job summary
+# (a failed write fails the round); FLAKY only for a recovered case, also a ::warning::, and
+# fixing its cause is a follow-up. A timeout, a build error, a crash, a missing bundle or more
+# than one failure stays red with no retry.
 # retry_single_failure LABEL UDID FIRST_EXIT: returns 0 only when the retry recovered.
 retry_single_failure() {
   local label="$1" udid="$2" first_status="$3" status=0 selector reason
-  local log=TestReceipts/RETRIES.txt
   if ! selector=$(retry_gate eligible "$first_status" "TestReceipts/$label-first"); then
     echo "::error::$label failed and gets no retry: $selector"
-    echo "$label no retry: $selector" >>"$log" || true
+    record_retry "$label: failed, no retry: $selector" || true
     return 1
   fi
   echo "$label failed one test case, $selector; running it once more"
-  echo "$label retry: $selector" >>"$log" || return 1
+  record_retry "$label: retrying ${selector#-only-testing:}" || return 1
   # A short cap keeps a pathological retry from eating the job budget that the receipt
   # upload needs; a retry that runs out fails.
   "$TIMEOUT_BIN" --signal=INT 10m xcodebuild test-without-building "${PROJECT[@]}" \
@@ -274,16 +275,20 @@ retry_single_failure() {
       "$selector" 2>&1 | tee "TestReceipts/$label-retry.log" | xcbeautify || status=$?
   if ! reason=$(retry_gate recovered "$status" "TestReceipts/$label-retry" "$selector"); then
     echo "::error::$label: ${selector#-only-testing:} did not recover on its retry: $reason"
-    echo "$label retry failed: $selector: $reason" >>"$log" || true
+    record_retry "$label: ${selector#-only-testing:} failed its retry: $reason" || true
     return 1
   fi
-  echo "$label FLAKY: $selector" >>"$log" || return 1
+  record_retry "$label: FLAKY (failed, then passed on its one retry): ${selector#-only-testing:}" || return 1
   echo "::warning::FLAKY (failed, then passed on its one retry): $label ${selector#-only-testing:}"
-  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    echo "- FLAKY (failed, then passed on its one retry): \`$label\` \`${selector#-only-testing:}\`" \
-      >>"$GITHUB_STEP_SUMMARY" || return 1
-  fi
   return 0
+}
+
+# record_retry LINE: appends LINE to TestReceipts/RETRIES.txt and, on GitHub, the job summary.
+record_retry() {
+  echo "$1" >>TestReceipts/RETRIES.txt || return 1
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "- $1" >>"$GITHUB_STEP_SUMMARY" || return 1
+  fi
 }
 
 # retry_gate MODE EXIT PREFIX [SELECTOR]: runs retry-gate.py on PREFIX.xcresult with its summary
