@@ -5316,6 +5316,17 @@ private enum PastedFile {
     static func pasteboardHasFileURL() -> Bool {
         UIPasteboard.general.contains(pasteboardTypes: [UTType.fileURL.identifier])
     }
+
+    /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
+    /// drop): a file url or an image is a file, even beside its link or its path (a
+    /// browser's image, a Finder file); otherwise any text or link is text; otherwise
+    /// concrete bytes are a file.
+    static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        if types.contains(where: { $0.conforms(to: .fileURL) || $0.conforms(to: .image) }) { return .file }
+        if types.contains(where: { $0.conforms(to: .text) || $0.conforms(to: .url) }) { return .text }
+        return types.contains(where: isAttachment) ? .file : .other
+    }
 }
 
 struct ComposerTextField: UIViewRepresentable {
@@ -5331,6 +5342,11 @@ struct ComposerTextField: UIViewRepresentable {
     var onReturn: ((String) -> Void)?
     var onCommandReturn: (() -> Void)?
     var onPasteFile: ((NSItemProvider) -> Bool)?
+    /// A drop on the field that carries a file or an image: every item goes to the host,
+    /// which stages the files and types the text in at `textOffset` (UTF-16). `perform`
+    /// false only asks whether anything would be taken. Nil, or a drop of text alone,
+    /// keeps UIKit's own text drop (insert at the drop point, moves within the field).
+    var onDropItems: ((_ providers: [NSItemProvider], _ textOffset: Int?, _ perform: Bool) -> Bool)?
     /// The pull-to-expand editor's height; nil lets the field size itself to its text,
     /// up to `ComposerStyle.visibleLines`.
     var fixedHeight: CGFloat?
@@ -5351,6 +5367,7 @@ struct ComposerTextField: UIViewRepresentable {
         view.onPasteFile = onPasteFile
         view.onCommandReturn = onCommandReturn
         view.delegate = context.coordinator
+        view.textDropDelegate = context.coordinator
         view.backgroundColor = .clear
         view.textColor = UIColor(Palette.text)
         view.tintColor = UIColor(Palette.text)
@@ -5408,7 +5425,7 @@ struct ComposerTextField: UIViewRepresentable {
             height: min(max(natural, uiView.minimumHeight), uiView.maximumHeight))
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UITextDropDelegate {
         var parent: ComposerTextField
         /// A native tap reaches UIKit before SwiftUI commits the FocusState update.
         /// Keep that responder alive through text-binding renders until the true state arrives.
@@ -5487,6 +5504,36 @@ struct ComposerTextField: UIViewRepresentable {
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             reportSelection(of: textView)
+        }
+
+        /// The host's drop handler when this drop is the host's: from elsewhere, and
+        /// carrying at least one file or image. Otherwise the text view performs it.
+        private func hostDrop(_ drop: UITextDropRequest)
+            -> ((_ providers: [NSItemProvider], _ textOffset: Int?, _ perform: Bool) -> Bool)? {
+            guard !drop.isSameView, let onDropItems = parent.onDropItems,
+                  drop.dropSession.items.contains(where: { PastedFile.kind(of: $0.itemProvider) == .file })
+            else { return nil }
+            return onDropItems
+        }
+
+        // A file dropped on the text used to land as its path or link: the text view read
+        // its `public.url`. Such a drop is now the host's, decided before it is accepted.
+        func textDroppableView(_ textDroppableView: UIView & UITextDroppable,
+                               proposalForDrop drop: UITextDropRequest) -> UITextDropProposal {
+            guard let onDropItems = hostDrop(drop) else { return drop.suggestedProposal }
+            let takes = onDropItems(drop.dropSession.items.map(\.itemProvider), nil, false)
+            let proposal = UITextDropProposal(operation: takes ? .copy : .forbidden)
+            proposal.dropPerformer = .delegate
+            return proposal
+        }
+
+        func textDroppableView(_ textDroppableView: UIView & UITextDroppable,
+                               willPerformDrop drop: UITextDropRequest) {
+            guard let onDropItems = hostDrop(drop) else { return }
+            let offset = textDroppableView.offset(from: textDroppableView.beginningOfDocument,
+                                                  to: drop.dropPosition)
+            // Inside the drop callback: every load starts before it returns.
+            _ = onDropItems(drop.dropSession.items.map(\.itemProvider), offset, true)
         }
 
         /// The last caret offset and text length reported, so an unchanged pair is not
@@ -6942,7 +6989,7 @@ struct TerminalPaneContent: View {
                 },
                 onReturn: { currentText in
                     if agentVoiceLive { submitAfterVoice(); return }
-                    guard !sending, !replyDictating,
+                    guard !sending, !replyDictating, !loadingReplyAttachment,
                           !replyAttachments.isEmpty
                             || !currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     else { return }
@@ -6950,6 +6997,7 @@ struct TerminalPaneContent: View {
                     sendTapped(currentText)
                 },
                 onPasteFile: pasteReplyAttachment,
+                onDropItems: takeReplyItems,
                 fixedHeight: editorHeight
             )
             .frame(minWidth: 0, maxWidth: .infinity)
@@ -7024,10 +7072,10 @@ struct TerminalPaneContent: View {
         // whole bar is the target, not just the field: a dragged file is aimed at the
         // composer, and a 40-point text view is a cruel thing to hit with a trackpad.
         // `.item` covers everything a Finder or Files drag vends, and each provider goes
-        // through the SAME staging path as a paste, so the cap, the type rule and the
-        // named-agent guard are shared rather than re-stated.
+        // through the SAME staging path as a paste and a drop on the field, so the cap,
+        // the type rule and the named-agent guard are shared rather than re-stated.
         .onDrop(of: [.item], isTargeted: $replyDropTargeted) { providers in
-            acceptDroppedFiles(providers)
+            takeReplyItems(providers, textAt: nil, perform: true)
         }
         // THE PAPERCLIP, the same sheet and pickers as the Gram page and the guest pane.
         // Picks land in the same chip strip and send through the same
@@ -7054,47 +7102,115 @@ struct TerminalPaneContent: View {
             }
         }
     }
-    /// Stages every DROPPED file, one after another.
+    /// Stages a pasted FILE of any kind — a photo, a PDF, a log, a zip — as the reply's
+    /// attachment, through the same path as a drop. Returns false when this composer
+    /// cannot take it (a send in flight, the cap, a pane with no named intent agent, or an
+    /// item that is not a file), so the caller pastes normally instead of swallowing the
+    /// gesture.
+    @discardableResult
+    private func pasteReplyAttachment(_ provider: NSItemProvider) -> Bool {
+        guard PastedFile.kind(of: provider) == .file else { return false }
+        return takeReplyItems([provider], textAt: nil, perform: true)
+    }
+
+    /// Takes what a drop or a file paste carries, deciding PER ITEM before accepting:
+    /// files and images go to staging (eligibility and free slots first), text is typed
+    /// in at `offset` (the end when nil), and the rest is named in one note. Every load
+    /// starts here, inside the caller's drop callback — a drag's items are only readable
+    /// until it returns. The composer stays busy (`loadingReplyAttachment`: no send, no
+    /// other import) until the whole batch has landed.
     ///
-    /// A drop hands over the whole selection at once, and staging is serialised by
-    /// `loadingReplyAttachment`: calling the paste handler for all of them in a loop
-    /// staged the first and dropped the rest on that guard — silently, because it is the
-    /// one bail-out with no note — while SwiftUI played the accept animation for the
-    /// whole drag. So each provider waits for the previous one to land.
-    ///
-    /// Returns true when at least one provider is worth staging, which is what tells
-    /// SwiftUI the drop was accepted.
-    private func acceptDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
-        guard !providers.isEmpty else { return false }
-        Task { @MainActor in
-            for provider in providers {
-                // Up to five seconds per file: a staged copy of a large document off a
-                // network volume is slow, and abandoning the rest of the drag is worse
-                // than waiting.
-                for _ in 0..<100 where loadingReplyAttachment {
-                    try? await Task.sleep(nanoseconds: 50_000_000)
+    /// `perform` false only answers whether anything would be taken (a drop proposal);
+    /// when nothing would, it shows why.
+    @discardableResult
+    private func takeReplyItems(_ providers: [NSItemProvider], textAt offset: Int?, perform: Bool) -> Bool {
+        // One batch at a time: a second one would end the first's busy state early.
+        guard !loadingReplyAttachment else {
+            actionNote = "Still adding the last attachments."
+            return false
+        }
+        let plan = ComposerDrop.plan(
+            providers.map(PastedFile.kind(of:)),
+            room: ComposerStaging.maxAttachments - replyAttachments.count,
+            limit: ComposerStaging.maxAttachments,
+            fileRefusal: replyAttachmentRefusal(),
+            takesText: replyFieldEditable)
+        guard plan.takesAnything else {
+            if let note = ComposerDrop.note(refusal: plan.refusal, skipped: plan.skipped) { actionNote = note }
+            return false
+        }
+        guard perform else { return true }
+        loadingReplyAttachment = true
+        ctrlArmed = false
+        // ponytail: up to `maxAttachments` files load and copy at once (each size-checked
+        // before its copy); serialise the loads if that disk burst ever matters.
+        let batch = ReplyBatch(count: providers.count)
+        let group = DispatchGroup()
+        func collect(_ index: Int) -> (ReplyItem?) -> Void {
+            group.enter()
+            return { item in
+                DispatchQueue.main.async {
+                    batch.items[index] = item
+                    group.leave()
                 }
-                guard !loadingReplyAttachment else { break }
-                // A decline is either the cap or a pane that cannot take attachments;
-                // both have set their note, and both apply to every remaining file.
-                guard pasteReplyAttachment(provider) else { break }
             }
+        }
+        for index in plan.files { Self.stageReplyFile(providers[index], done: collect(index)) }
+        for index in plan.texts { Self.loadReplyText(providers[index], done: collect(index)) }
+        group.notify(queue: .main) {
+            finishReplyItems(batch.items.compactMap { $0 }, plan: plan, textAt: offset)
         }
         return true
     }
 
-    /// Stages a pasted FILE of any kind — a photo, a PDF, a log, a zip — as the reply's
-    /// attachment. Returns false when this composer cannot take it (a send in flight, a
-    /// pane with no named intent agent, or an item that vends no file type), so the caller
-    /// pastes normally instead of swallowing the gesture.
-    ///
-    /// Only IMAGES used to be accepted, which made "paste a photo" work and "paste the log
-    /// you just copied" silently do nothing. The delivery path never cared: staging, the
-    /// Gram upload channel and the prompt reference are all byte-agnostic, so the image
-    /// restriction was in the type filter alone.
-    @discardableResult
-    private func pasteReplyAttachment(_ provider: NSItemProvider) -> Bool {
-        guard !sending, !loadingReplyAttachment, replyTakesAttachment() else { return false }
+    /// A drop's loaded items by position; touched on the main queue only.
+    private final class ReplyBatch {
+        var items: [ReplyItem?]
+        init(count: Int) { items = Array(repeating: nil, count: count) }
+    }
+
+    /// One loaded item of a drop or paste.
+    private enum ReplyItem {
+        case file(ComposerAttachment)
+        case text(String)
+        /// A file that could not be staged, by name.
+        case failed(String)
+        /// A file refused for a reason of its own (a folder, an iCloud placeholder).
+        case refused(String)
+    }
+
+    /// Why the reply takes no file right now, nil when it does: the gate every way in shares.
+    /// Uploading to Gram does not require a ready prompt; the host separately decides
+    /// whether to accept the prompt.
+    private func replyAttachmentRefusal() -> String? {
+        if sending { return "Wait for the send to finish to attach files." }
+        if replyAttachments.count >= ComposerStaging.maxAttachments {
+            return "Up to \(ComposerStaging.maxAttachments) attachments at a time."
+        }
+        if agent?.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            return "Choose a named agent to attach files."
+        }
+        return nil
+    }
+
+    /// The field takes typed or dropped text: not while dictation owns it.
+    private var replyFieldEditable: Bool { !replyDictating || agentVoice != nil }
+
+    private static func loadReplyText(_ provider: NSItemProvider, done: @escaping (ReplyItem?) -> Void) {
+        if provider.canLoadObject(ofClass: NSString.self) {
+            _ = provider.loadObject(ofClass: NSString.self) { text, _ in
+                done((text as? String).map(ReplyItem.text) ?? .failed(provider.suggestedName ?? "text"))
+            }
+        } else {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                done(url.map { .text($0.absoluteString) } ?? .failed(provider.suggestedName ?? "link"))
+            }
+        }
+    }
+
+    /// Loads and stages one file item, copying inside the provider's callback (its file is
+    /// gone after it returns). The size is checked before the copy (`GramStaging.stageCopy`).
+    private static func stageReplyFile(_ provider: NSItemProvider, done: @escaping (ReplyItem?) -> Void) {
         let types = provider.registeredTypeIdentifiers.lazy.compactMap { UTType($0) }
         // A FILE URL WINS when the item carries one. A Finder copy of a document vends
         // the file url AND the document's ICON (com.apple.icns, which conforms to
@@ -7105,68 +7221,69 @@ struct TerminalPaneContent: View {
         //
         // Without a file url the item is in-memory: a screenshot, an image copied out of
         // Safari, a PDF put on the pasteboard as data. Then an image wins over any other
-        // concrete type, as before.
-        guard let type = types.first(where: { $0.conforms(to: .fileURL) })
-                ?? types.first(where: { $0.conforms(to: .image) })
-                ?? types.first(where: { PastedFile.isAttachment($0) })
-        else {
-            return false
+        // concrete type.
+        // Never a Finder document's icon (see above), even when its file cannot be read.
+        let concrete = types.first(where: { $0.conforms(to: .image) && $0 != .icns })
+            ?? types.first(where: { PastedFile.isAttachment($0) && $0 != .icns })
+        guard types.contains(where: { $0.conforms(to: .fileURL) }) else {
+            guard let concrete else {
+                done(.failed(provider.suggestedName ?? "1 item"))
+                return
+            }
+            stageReplyBytes(provider, type: concrete, done: done)
+            return
         }
 
         // A file url is a REFERENCE, not bytes: loading it as a file representation
         // yields a temp file containing the path text. Resolve it to the real file and
         // copy from there, inside a security scope, because a document picked outside the
         // app's container is only readable while that scope is open.
-        if type.conforms(to: .fileURL) {
-            loadingReplyAttachment = true
-            ctrlArmed = false
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                var refusal: String?
-                let attachment: ComposerAttachment? = url.flatMap { source in
-                    let scoped = source.startAccessingSecurityScopedResource()
-                    defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-                    let keys: Set<URLResourceKey> = [
-                        .isDirectoryKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
-                    ]
-                    let values = try? source.resourceValues(forKeys: keys)
-                    // A DIRECTORY, refused before the copy. `stageCopy` would happily
-                    // recurse a whole folder into tmp and only then fail its size check,
-                    // which is an unbounded copy for a message that cannot carry it.
-                    if values?.isDirectory == true {
-                        refusal = "Folders can't be attached — pick the files inside."
-                        return nil
-                    }
-                    // An iCloud placeholder has no bytes yet. Ask for the download and say
-                    // so, instead of reporting the generic "couldn't add" for a file the
-                    // reader can plainly see in Files.
-                    if values?.isUbiquitousItem == true,
-                       values?.ubiquitousItemDownloadingStatus != .current {
-                        try? FileManager.default.startDownloadingUbiquitousItem(at: source)
-                        refusal = "\(source.lastPathComponent) isn't downloaded yet — "
-                            + "opening it in Files once will fetch it."
-                        return nil
-                    }
-                    let name = GramStaging.safeFileName(source.lastPathComponent)
-                    guard !name.isEmpty,
-                          let staged = ComposerStaging.copy(of: source, named: name)
-                    else { return nil }
-                    let fileType = UTType(filenameExtension: source.pathExtension)
-                    return ComposerAttachment(
-                        name: name,
-                        mime: fileType?.preferredMIMEType ?? "application/octet-stream",
-                        isImage: fileType?.conforms(to: .image) ?? false,
-                        staged: staged)
-                }
-                Task { @MainActor in
-                    finishReplyAttachmentPaste(attachment)
-                    if let refusal { actionNote = refusal }
-                }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            // No readable file behind the url (a browser's image vends one it cannot
+            // resolve): its bytes, when it carries them.
+            guard let source = url, source.isFileURL else {
+                if let concrete { stageReplyBytes(provider, type: concrete, done: done) }
+                else { done(.failed(provider.suggestedName ?? "1 file")) }
+                return
             }
-            return true
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let keys: Set<URLResourceKey> = [
+                .isDirectoryKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
+            ]
+            let values = try? source.resourceValues(forKeys: keys)
+            // A DIRECTORY, refused with its own reason (`stageCopy` refuses it too).
+            if values?.isDirectory == true {
+                done(.refused("\(source.lastPathComponent) (folders can't be attached, pick the files inside)"))
+                return
+            }
+            // An iCloud placeholder has no bytes yet. Ask for the download and say
+            // so, instead of reporting the generic "unreadable" for a file the
+            // reader can plainly see in Files.
+            if values?.isUbiquitousItem == true,
+               values?.ubiquitousItemDownloadingStatus != .current {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: source)
+                done(.refused("\(source.lastPathComponent) (not downloaded yet, opening it in Files once fetches it)"))
+                return
+            }
+            let name = GramStaging.safeFileName(source.lastPathComponent)
+            guard !name.isEmpty, let staged = ComposerStaging.copy(of: source, named: name) else {
+                done(.failed(source.lastPathComponent))
+                return
+            }
+            let fileType = UTType(filenameExtension: source.pathExtension)
+            done(.file(ComposerAttachment(
+                name: name,
+                mime: fileType?.preferredMIMEType ?? "application/octet-stream",
+                isImage: fileType?.conforms(to: .image) ?? false,
+                staged: staged)))
         }
+    }
 
-        loadingReplyAttachment = true
-        ctrlArmed = false
+    /// Stages an item's concrete bytes of `type`: its file representation, or for an
+    /// in-memory item with none, its data.
+    private static func stageReplyBytes(_ provider: NSItemProvider, type: UTType,
+                                        done: @escaping (ReplyItem?) -> Void) {
         let typeIdentifier = type.identifier
         let isImage = type.conforms(to: .image)
         let ext = type.preferredFilenameExtension ?? (isImage ? "jpg" : "dat")
@@ -7182,70 +7299,74 @@ struct TerminalPaneContent: View {
         let mime = type.preferredMIMEType ?? (isImage ? "image/jpeg" : "application/octet-stream")
 
         provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { source, _ in
-            let fileAttachment: ComposerAttachment? = source.flatMap { url in
-                guard let staged = ComposerStaging.copy(of: url, named: name) else { return nil }
-                return ComposerAttachment(name: name, mime: mime, isImage: isImage, staged: staged)
-            }
-            if let fileAttachment {
-                Task { @MainActor in finishReplyAttachmentPaste(fileAttachment) }
+            // A file that came but is too large or unreadable is refused as it is: only an
+            // item with NO file representation (an in-memory pasteboard) falls back to bytes.
+            if let source {
+                done(ComposerStaging.copy(of: source, named: name).map {
+                    .file(ComposerAttachment(name: name, mime: mime, isImage: isImage, staged: $0))
+                } ?? .failed(name))
                 return
             }
-
-            // In-memory pasteboards can vend encoded bytes but no file URL.
             provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
-                let dataAttachment: ComposerAttachment? = data.flatMap {
-                    guard let staged = GramStaging.stageData(
-                        $0, named: name, in: ComposerStaging.session,
-                        maxBytes: ComposerStaging.maxFileBytes)
-                    else { return nil }
-                    return ComposerAttachment(name: name, mime: mime, isImage: isImage, staged: staged)
-                }
-                Task { @MainActor in finishReplyAttachmentPaste(dataAttachment) }
+                done(data.flatMap {
+                    GramStaging.stageData($0, named: name, in: ComposerStaging.session,
+                                          maxBytes: ComposerStaging.maxFileBytes)
+                }.map {
+                    .file(ComposerAttachment(name: name, mime: mime, isImage: isImage, staged: $0))
+                } ?? .failed(name))
             }
         }
-        return true
     }
 
-    /// Whether the reply can take one more attachment, the gate every way in shares:
-    /// under the count cap and addressed to a named agent. Uploading to Gram does not
-    /// require a ready prompt; the host separately decides whether to accept the prompt.
+    /// Publishes a whole drop or paste at once, in drop order, with one note for all of it.
+    private func finishReplyItems(_ items: [ReplyItem], plan: ComposerDrop.Plan, textAt offset: Int?) {
+        loadingReplyAttachment = false
+        var skipped = plan.skipped
+        var failed: [String] = []
+        var added: [ComposerAttachment] = []
+        var texts: [String] = []
+        for item in items {
+            switch item {
+            case .file(let attachment):
+                // Belt and braces: slots were reserved by the plan and imports are serialised.
+                guard replyAttachments.count + added.count < ComposerStaging.maxAttachments else {
+                    try? FileManager.default.removeItem(at: attachment.staged.dir)
+                    failed.append(attachment.name)
+                    continue
+                }
+                added.append(attachment)
+            case .text(let text): texts.append(text)
+            case .failed(let name): failed.append(name)
+            case .refused(let reason): skipped.append(reason)
+            }
+        }
+        if !failed.isEmpty { skipped.append("too large or unreadable: " + failed.joined(separator: ", ")) }
+        replyAttachments += added
+        startReplyUploads(added)
+        if !texts.isEmpty {
+            if replyFieldEditable {
+                let current = reply as NSString
+                let at = min(max(0, offset ?? current.length), current.length)
+                reply = current.replacingCharacters(in: NSRange(location: at, length: 0),
+                                                    with: texts.joined(separator: " "))
+            } else {
+                skipped.append("\(texts.count) text item\(texts.count == 1 ? "" : "s") during dictation")
+            }
+        }
+        actionNote = ComposerDrop.note(refusal: plan.refusal, skipped: skipped)
+    }
+
+    /// Whether the reply can take one more attachment; says why not in the note.
     private func replyTakesAttachment() -> Bool {
-        guard replyAttachments.count < ComposerStaging.maxAttachments else {
-            actionNote = "Up to \(ComposerStaging.maxAttachments) attachments at a time."
-            return false
-        }
-        guard agent?.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        else {
-            actionNote = "Choose a named agent to attach files."
-            return false
-        }
-        return true
+        guard let refusal = replyAttachmentRefusal() else { return true }
+        actionNote = refusal
+        return false
     }
 
     private func openReplyAttachSheet() {
         guard !sending, !loadingReplyAttachment, replyTakesAttachment() else { return }
         ctrlArmed = false
         showReplyAttachSheet = true
-    }
-
-    private func finishReplyAttachmentPaste(_ attachment: ComposerAttachment?) {
-        loadingReplyAttachment = false
-        guard let attachment else {
-            actionNote = "Couldn't add that attachment."
-            return
-        }
-        // Belt and braces: `loadingReplyAttachment` already serialises pastes, so this
-        // cannot currently fire. It stays because it is the only place that knows the
-        // staged bytes exist, and a future concurrent paste path would otherwise append
-        // past the cap and leak the temp file.
-        guard replyAttachments.count < ComposerStaging.maxAttachments else {
-            try? FileManager.default.removeItem(at: attachment.staged.dir)
-            actionNote = "Up to \(ComposerStaging.maxAttachments) attachments at a time."
-            return
-        }
-        replyAttachments.append(attachment)
-        startReplyUploads([attachment])
-        actionNote = nil
     }
 
     /// Starts uploading newly staged files at once, so Send only has to post them.
