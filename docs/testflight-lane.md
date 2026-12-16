@@ -34,7 +34,7 @@ run cannot read them): `DIST_CERT_P12_BASE64`, `DIST_CERT_PASSWORD`,
 ## The Mac build
 
 `PLATFORM=mac TESTFLIGHT_UPLOAD=1 scripts/testflight.sh` archives the same scheme for Mac
-Catalyst and uploads a `.pkg` through the Mac's signed-in Xcode account. The app record needs
+Catalyst and uploads a `.pkg` through the guarded release command. The app record needs
 its macOS platform in App Store Connect, and the team needs one registered Mac for the Mac
 Catalyst profile (`REGISTER_DEVICE=1` once registers the Mac the script runs on, through a
 signed Debug build for it). The Mac build signs with `App/HerdrMac.entitlements`
@@ -82,13 +82,17 @@ should be read as a specialist opinion. The declaration value is unchanged.
 The CI verifier still fails loudly on `MISSING_EXPORT_COMPLIANCE` as a backstop. See
 Apple's [export-compliance guidance](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations).
 
-## Fallback — run on a Mac by hand
+## Local Mac releases
 
-`scripts/testflight.sh` archives the **`Release`** config with **automatic** signing via
-a Mac's signed-in Xcode account (`-allowProvisioningUpdates`) and exports/uploads through
-that same account (no API key). Use it only when building on a Mac without the CI; it is
-independent of the CI's `Distribution` config. `TESTFLIGHT_UPLOAD=1 scripts/testflight.sh`
-uploads; a plain run is a signing dry-run.
+Use `scripts/testflight.sh` for an automatic Release archive and local export.
+Set `TESTFLIGHT_UPLOAD=1` only for an authorized upload. Hosted CI is independent.
+
+Set `MAC_RELEASE_TOOL` to the absolute path of the shared `mac-release`
+executable. The release workspace resolves it from
+`$BASECO_ROOT/knowledge-graph/skills/mac-app-release/scripts/mac-release` by default.
+Configure its Team key for the team in the export plist. A locked or unknown
+console or keychain state stops the release. After an interruption check App
+Store Connect for the build number before retrying. Never retry with a bare export.
 
 ## What the owner set up (one-time)
 
