@@ -626,7 +626,7 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         static let maxStdout = 32 * 1024 * 1024
         static let maxStderr = 64 * 1024
         private var stdout = Data()
-        private var stderr = ""
+        private var stderr = Data()
         private(set) var overflowed = false
         /// False once the output passed `maxStdout`: nothing more is kept.
         func append(_ chunk: ExecCommandOutput) -> Bool {
@@ -640,7 +640,7 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
                 }
                 stdout.append(contentsOf: bytes.readableBytesView)
             case .stderr(let bytes):
-                if stderr.utf8.count < Self.maxStderr { stderr += String(buffer: bytes) }
+                stderr.append(contentsOf: bytes.readableBytesView.prefix(max(0, Self.maxStderr - stderr.count)))
             }
             return true
         }
@@ -653,7 +653,9 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         var text: String { String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
         var bytes: Data { stdout }
         /// The transcriber's own words when it failed (curl prints the service's reply), else stderr.
-        var note: String { text.isEmpty ? stderr.trimmingCharacters(in: .whitespacesAndNewlines) : text }
+        var note: String {
+            text.isEmpty ? String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : text
+        }
     }
 
     /// The herdr sessions on this machine (`herdr session list --json`, herdr >= 0.5.3), #347.

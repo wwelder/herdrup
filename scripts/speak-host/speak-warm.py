@@ -37,6 +37,7 @@ starting = threading.Lock()
 active = 0  # requests being answered; changed under `starting`
 attempts = 0  # loads finished so far, and whether the last one worked: a caller that waited
 last_ok = True  # on someone else's attempt takes its outcome instead of trying again
+stale = False  # a failed load left the container running under another request: stopped when that ends
 
 
 def docker(*args):
@@ -70,7 +71,7 @@ def load(before=None, own=0):
     joined, not followed by a second. A failed attempt stops the container, so the next
     caller starts afresh, but never under another request: `own` is the caller's own count
     in `active`."""
-    global used, attempts, last_ok
+    global used, attempts, last_ok, stale
     used = time.monotonic()
     if before is None:
         before = attempts
@@ -80,8 +81,12 @@ def load(before=None, own=0):
         if attempts != before:
             return last_ok and healthy()
         last_ok = attempt()
-        if not last_ok and active <= own and running():
-            docker("stop", "-t", "30", CONTAINER)
+        stale = False
+        if not last_ok and running():
+            if active <= own:
+                docker("stop", "-t", "30", CONTAINER)
+            else:
+                stale = True
         attempts += 1  # counted once it is over, so who waited on it sees it changed
         return last_ok
 
@@ -113,10 +118,16 @@ def admit():
 
 
 def leave():
-    global active, used
+    """Counts a request out. The last one out stops a container a failed load left running under
+    it, unless the model answers by now."""
+    global active, used, stale
     with starting:
         active -= 1
         used = time.monotonic()
+        if stale and active == 0:
+            stale = False
+            if not healthy() and running():
+                docker("stop", "-t", "30", CONTAINER)
 
 
 def stop_when_idle():
@@ -276,6 +287,7 @@ def demo():
     assert not load(own=0)
     assert box["stops"] == stops, "stopped under a request"
     leave()
+    assert box["stops"] == stops + 1 and not box["running"], "a hung container outlived the request"
     server.shutdown()
     upstream.shutdown()
     print("ok")

@@ -46,10 +46,10 @@ def load():
     global model
     if model is None:
         try:
-            model = WhisperModel(MODEL, device="cuda", compute_type="float16")
+            model = WhisperModel(model_path, device="cuda", compute_type="float16")
         except Exception as error:  # no GPU, or it is full
             print(f"GPU unavailable ({error}); transcribing on the CPU", file=sys.stderr, flush=True)
-            model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+            model = WhisperModel(model_path, device="cpu", compute_type="int8")
     return model
 
 
@@ -59,12 +59,15 @@ def load():
 fetched = threading.Event()
 fetch_error = None
 fetching = threading.Lock()
+# What the model is loaded from: HERDRUP_STT_MODEL itself when it is a folder of a converted
+# model on this machine, else the folder its download went to.
+model_path = MODEL
 
 
 def fetch():
-    global fetch_error
+    global fetch_error, model_path
     try:
-        download_model(MODEL)
+        model_path = MODEL if os.path.isdir(MODEL) else download_model(MODEL)
         fetch_error = None
     except Exception as error:  # offline, or no such model
         fetch_error = str(error) or type(error).__name__
@@ -246,11 +249,12 @@ def check_download(server) -> None:
     global download_model
     real, outcomes = download_model, ["offline", None]
 
-    def stand_in(_):
+    def stand_in(name):
         time.sleep(0.5)
         outcome = outcomes.pop(0)
         if outcome:
             raise OSError(outcome)
+        return real(name)  # the real model's folder, for the rest of the check
 
     download_model = stand_in
     try:
