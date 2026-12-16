@@ -450,9 +450,7 @@ public actor HerdrClient {
         while data.count < Int(image.size) {
             let chunk: FeedImageChunk
             do {
-                // herdr keeps a card's images with its question: a kept answer's id is
-                // `<question>/<answer>`, its question's own is `question.id`.
-                let params = FeedImageParams(source: entry.source, id: entry.question?.id ?? entry.cardID,
+                let params = FeedImageParams(source: entry.source, id: entry.questionID,
                                              sha256: image.sha256, offset: UInt64(data.count))
                 chunk = try await call("feed.image", params, as: FeedImageChunk.self)
             } catch let error as APIError where Self.isUnknownMethod(error, "feed.image") {
@@ -463,7 +461,7 @@ public actor HerdrClient {
             guard chunk.size == image.size, chunk.offset == UInt64(data.count),
                   chunk.dataBase64.utf8.count <= maxEncoded,
                   let bytes = Data(base64Encoded: chunk.dataBase64), !bytes.isEmpty,
-                  bytes.count <= Int(image.size) - data.count else { throw FeedImageError.invalid }
+                  bytes.count <= Self.gramMaxChunkBytes, bytes.count <= Int(image.size) - data.count else { throw FeedImageError.invalid }
             data.append(bytes)
         }
         guard AgentAvatarImage.sha256(of: data) == image.sha256 else { throw FeedImageError.invalid }

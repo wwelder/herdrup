@@ -244,9 +244,11 @@ public struct FeedImage: Codable, Sendable, Hashable {
     /// A card's `images`, as far as they are well formed: a sha256, an image type herdr
     /// stores, a size within its limit.
     static func valid(_ listed: [FeedImage]) -> [FeedImage] {
-        listed.filter {
+        var seen = Set<String>()
+        // Each image once: its hash is what a row and the cache know it by.
+        return listed.filter {
             AgentAvatarImage.isValidSHA256($0.sha256) && extensions[$0.mime] != nil
-                && $0.size > 0 && $0.size <= maxBytes
+                && $0.size > 0 && $0.size <= maxBytes && seen.insert($0.sha256).inserted
         }.prefix(maxPerCard).map {
             FeedImage(sha256: $0.sha256, mime: $0.mime, size: $0.size,
                       name: String($0.name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last ?? ""))
@@ -287,6 +289,12 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// Where the card stands (`FeedCardFile.state`). Nil from a herdr without receipts.
     public var state: FeedState? = nil
     public var question: FeedQuestion? = nil
+
+    /// The id of the question this card asks or answered: herdr lists a kept answer as
+    /// `<question>/<answer>`, and keeps a card's images under the question's id.
+    public var questionID: String {
+        question?.id ?? String(cardID.split(separator: "/", maxSplits: 1).first ?? Substring(cardID))
+    }
     public var receipt: FeedReceipt? = nil
     public var wake: FeedWake? = nil
     /// What the machine says is wrong with a card it still serves whole (`FeedCardFile.error`):

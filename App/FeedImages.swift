@@ -36,10 +36,13 @@ struct FeedImageThumb: View {
     let height: CGFloat
     let onOpen: ((URL) -> Void)?
     @State private var state: Loading = .loading
+    /// Bumped by a tap on a failed image: loads it again.
+    @State private var attempt = 0
 
+    /// Only the thumbnail is kept: the full bytes are read from the cache when tapped.
     enum Loading {
         case loading
-        case shown(UIImage, Data)
+        case shown(UIImage)
         case failed(String)
     }
 
@@ -50,7 +53,10 @@ struct FeedImageThumb: View {
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairlineQuiet))
             .accessibilityLabel(Text(verbatim: image.name.isEmpty ? "Image" : image.name))
             .accessibilityIdentifier("feed-image-\(image.sha256.prefix(12))")
-            .task(id: image.sha256) { state = await FeedImageLoader.load(image, for: entry) }
+            .task(id: "\(image.sha256)#\(attempt)") {
+                state = .loading
+                state = await FeedImageLoader.load(image, for: entry)
+            }
     }
 
     @ViewBuilder private var content: some View {
@@ -59,24 +65,31 @@ struct FeedImageThumb: View {
             Palette.surface
                 .frame(width: height * 1.4)
                 .overlay(ProgressView())
-        case .shown(let picture, let data):
+        case .shown(let picture):
             let thumb = Image(uiImage: picture).resizable().scaledToFill()
                 .frame(width: min(max(height * picture.size.width / max(picture.size.height, 1), height * 0.6), height * 2.4))
             if let onOpen {
-                Button { if let url = FeedImageLoader.previewFile(data, image) { onOpen(url) } } label: { thumb }
+                Button {
+                    Task { if let url = await FeedImageLoader.previewFile(image) { onOpen(url) } }
+                } label: { thumb }
                     .buttonStyle(.plain)
             } else {
                 thumb
             }
         case .failed(let note):
-            Text(verbatim: note)
-                .font(Typography.app(12))
-                .foregroundStyle(Palette.textFaint)
-                .multilineTextAlignment(.center)
-                .padding(8)
-                .frame(width: height * 2)
-                .frame(maxHeight: .infinity)
-                .background(Palette.surface)
+            // A tap tries again: the machine may be back, or its connection found since.
+            Button { attempt += 1 } label: {
+                Text(verbatim: note)
+                    .font(Typography.app(12))
+                    .foregroundStyle(Palette.textFaint)
+                    .multilineTextAlignment(.center)
+                    .padding(8)
+                    .frame(width: height * 2)
+                    .frame(maxHeight: .infinity)
+                    .background(Palette.surface)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(Text("Tries again"))
         }
     }
 }
@@ -91,14 +104,19 @@ enum FeedImageLoader {
     static func load(_ image: FeedImage, for entry: FeedEntry) async -> FeedImageThumb.Loading {
         let machine = FeedStore.shared.machineLabel(entry) ?? "its machine"
         // Reading and hashing up to 5 MiB stays off the main thread.
+        // A cached copy is the listed size too, so a warm device shows what a cold one would.
         var data = await Task.detached { cache.data(for: image.sha256) }.value
+            .flatMap { $0.count == Int(image.size) ? $0 : nil }
         if data == nil {
             guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
                 return .failed("\(machine) is not saved on this device")
             }
             do {
                 let fetched = try await client.feedImage(image, of: entry)
-                await Task.detached { cache.store(fetched, sha256: image.sha256) }.value
+                await Task.detached {
+                    cache.store(fetched, sha256: image.sha256)
+                    trimDisk()
+                }.value
                 data = fetched
             } catch HerdrClient.FeedImageError.unsupported {
                 return .failed("Update herdr on \(machine) to see images")
@@ -118,15 +136,37 @@ enum FeedImageLoader {
         let scale = min(1, 600 / max(full.size.width, full.size.height))
         let size = CGSize(width: full.size.width * scale, height: full.size.height * scale)
         let picture = await full.byPreparingThumbnail(ofSize: size) ?? full
-        return .shown(picture, data)
+        return .shown(picture)
     }
 
-    /// The image as a file Quick Look can open: it tells a type by the extension.
-    static func previewFile(_ data: Data, _ image: FeedImage) -> URL? {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("feed-images", isDirectory: true)
-        let url = folder.appendingPathComponent("\(image.sha256).\(image.fileExtension)")
-        if FileManager.default.fileExists(atPath: url.path) { return url }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return (try? data.write(to: url, options: [.atomic])) == nil ? nil : url
+    /// Keeps the disk cache within `diskLimit`, the least recently written first out. An
+    /// image trimmed away is fetched again from its machine when shown.
+    nonisolated static func trimDisk(diskLimit: Int = 200 * 1024 * 1024) {
+        guard let folder = cache.directory,
+              let files = try? FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
+        let sized = files.compactMap { url -> (URL, Int, Date)? in
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            else { return nil }
+            return (url, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
+        }.sorted { $0.2 < $1.2 }
+        var total = sized.reduce(0) { $0 + $1.1 }
+        for (url, size, _) in sized where total > diskLimit {
+            try? FileManager.default.removeItem(at: url)
+            total -= size
+        }
+    }
+
+    /// The image as a file Quick Look can open (it tells a type by the extension), read from
+    /// the cache. One at a time: the one shown before is removed.
+    static func previewFile(_ image: FeedImage) async -> URL? {
+        await Task.detached { () -> URL? in
+            guard let data = cache.data(for: image.sha256) else { return nil }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("feed-images", isDirectory: true)
+            try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("\(image.sha256).\(image.fileExtension)")
+            return (try? data.write(to: url, options: [.atomic])) == nil ? nil : url
+        }.value
     }
 }

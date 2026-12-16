@@ -27,8 +27,10 @@ final class FeedImageTests: XCTestCase {
         XCTAssertNil(card.images)
         XCTAssertEqual(card.title, "Which?")
         XCTAssertNil(try entry(images: #""nope""#).images)
-        let many = Array(repeating: #"{"sha256":"\#(sha)","mime":"image/jpeg","size":5,"name":"x"}"#, count: 6)
+        let many = (0..<6).map { #"{"sha256":"\#(String(repeating: "a\($0)", count: 32))","mime":"image/jpeg","size":5,"name":"x"}"# }
         XCTAssertEqual(try entry(images: "[" + many.joined(separator: ",") + "]").images?.count, FeedImage.maxPerCard)
+        let twice = Array(repeating: #"{"sha256":"\#(sha)","mime":"image/jpeg","size":5,"name":"x"}"#, count: 2)
+        XCTAssertEqual(try entry(images: "[" + twice.joined(separator: ",") + "]").images?.count, 1, "each image once")
     }
 
     func testHistorySavedBeforeImagesStillReadsAndCompares() throws {
@@ -40,5 +42,13 @@ final class FeedImageTests: XCTestCase {
         XCTAssertEqual(old.shown, plain.shown)
         let pictured = try entry(images: #"[{"sha256":"\#(sha)","mime":"image/png","size":10,"name":"a"}]"#)
         XCTAssertNotEqual(pictured.shown, try entry(images: "[]").shown, "another image is another card")
+    }
+
+    func testAKeptAnswerAsksForItsQuestionsImages() throws {
+        var answer = try FeedCards.entry(FeedCardFile(source: "kg", id: "q/1111-aa", card: #"{"title":"T"}"#))
+        XCTAssertEqual(answer.questionID, "q")
+        answer.question = FeedQuestion(id: "q2", generation: "g")
+        XCTAssertEqual(answer.questionID, "q2")
+        XCTAssertEqual(try FeedCards.entry(FeedCardFile(source: "kg", id: "ask-1", card: #"{"title":"T"}"#)).questionID, "ask-1")
     }
 }
