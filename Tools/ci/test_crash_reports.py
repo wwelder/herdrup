@@ -28,6 +28,12 @@ cases = {
     report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
     report("logd-1.ips", ips("logd", 7)): "listed",
     report("logd-host.ips", ips("logd", 1)): "red",
+    report("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309"}) + "\n{}\n"): "listed",
+    report("ExcUserFault_Herdr-1.ips", json.dumps({"app_name": "Herdr", "platform": 7, "bug_type": "309"}) + "\n{}\n"): "red",
+    report("ExcUserFault_x-2.ips", json.dumps({"is_simulated": True, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",
+    report("JetsamEvent-1.ips", json.dumps({"bug_type": "298", "os_version": "macOS 27.0.1"}) + "\n{}\n"): "listed",
+    report("JetsamEvent-2.ips", json.dumps({"bug_type": "309", "app_name": "Herdr"}) + "\n{}\n"): "red",
+    report("Herdr-JetsamEvent-1.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",
     report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
     report("Herdr-1.ips", ips("Herdr", 7)): "red",                     # our app
     report("HerdrUITests-Runner-1.ips", ips("HerdrUITests-Runner", 7)): "red",

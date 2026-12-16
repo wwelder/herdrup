@@ -8,11 +8,15 @@ Fail-closed: a file is only listed when it is
     (main run 49833715993) whatever the app does; or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
-    was left running; not a crash.
+    was left running; not a crash; or
+  - a host ExcUserFault_*.ips whose header says is_simulated 1 (a fault report: the
+    process was not terminated), or a host JetsamEvent-*.ips with bug_type 298 (the
+    host's memory-pressure snapshot; a kill that matters shows as a failed result).
 Anything else, an unreadable file or one this cannot parse, is red. A new daemon is
 red until named here in a PR.
 """
 import json
+import os
 import sys
 
 SIMULATOR_DAEMONS = {
@@ -50,6 +54,11 @@ def classify(path):
         name = header.get("app_name") or header.get("name")
         if not isinstance(name, str):
             name = repr(name)
+        base = os.path.basename(path)
+        if base.startswith("ExcUserFault_") and type(header.get("is_simulated")) is int and header["is_simulated"] == 1:
+            return "listed", f"host fault report, process not terminated: {name}"
+        if base.startswith("JetsamEvent-") and header.get("bug_type") == "298":
+            return "listed", "host memory-pressure report (JetsamEvent)"
         if header.get("platform") == IOS_SIMULATOR and name in SIMULATOR_DAEMONS:
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
