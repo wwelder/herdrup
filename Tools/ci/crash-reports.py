@@ -24,6 +24,11 @@ SIMULATOR_DAEMONS = {
     "intelligencetasksd",
     "searchd",
     "webbookmarksd",
+    # Killed when the job's stop step shuts the simulator down and they miss the SIGTERM
+    # timeout (EXC_CRASH SIGKILL, XPC_EXIT_REASON_SIGTERM_TIMEOUT; main run 49858196360).
+    "dtdeviceinfod",
+    "logd",
+    "nsurlsessiond",
 }
 IOS_SIMULATOR = 7
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}

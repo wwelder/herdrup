@@ -26,6 +26,8 @@ diag = "Date/Time:        2026-12-16 15:36:53.803 +0000\nCommand:          SimRe
 cases = {
     report("intelligencetasksd-1.ips", ips("intelligencetasksd", 7)): "listed",
     report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
+    report("logd-1.ips", ips("logd", 7)): "listed",
+    report("logd-host.ips", ips("logd", 1)): "red",
     report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
     report("Herdr-1.ips", ips("Herdr", 7)): "red",                     # our app
     report("HerdrUITests-Runner-1.ips", ips("HerdrUITests-Runner", 7)): "red",
