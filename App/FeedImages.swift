@@ -53,7 +53,7 @@ struct FeedImageThumb: View {
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairlineQuiet))
             .accessibilityLabel(Text(verbatim: image.name.isEmpty ? "Image" : image.name))
             .accessibilityIdentifier("feed-image-\(image.sha256.prefix(12))")
-            .task(id: "\(image.sha256)#\(attempt)") {
+            .task(id: "\(image.sha256)#\(image.size)#\(attempt)") {
                 state = .loading
                 state = await FeedImageLoader.load(image, for: entry)
             }
@@ -70,7 +70,10 @@ struct FeedImageThumb: View {
                 .frame(width: min(max(height * picture.size.width / max(picture.size.height, 1), height * 0.6), height * 2.4))
             if let onOpen {
                 Button {
-                    Task { if let url = await FeedImageLoader.previewFile(image) { onOpen(url) } }
+                    // Gone from the cache since: loaded again from its machine.
+                    Task {
+                        if let url = await FeedImageLoader.previewFile(image) { onOpen(url) } else { attempt += 1 }
+                    }
                 } label: { thumb }
                     .buttonStyle(.plain)
             } else {
@@ -135,7 +138,10 @@ enum FeedImageLoader {
         }
         let scale = min(1, 600 / max(full.size.width, full.size.height))
         let size = CGSize(width: full.size.width * scale, height: full.size.height * scale)
-        let picture = await full.byPreparingThumbnail(ofSize: size) ?? full
+        // Never the full-size image in a row: a thumbnail or nothing.
+        guard let picture = await full.byPreparingThumbnail(ofSize: size) else {
+            return .failed("Couldn't show the image")
+        }
         return .shown(picture)
     }
 
@@ -161,7 +167,7 @@ enum FeedImageLoader {
     /// the cache. One at a time: the one shown before is removed.
     static func previewFile(_ image: FeedImage) async -> URL? {
         await Task.detached { () -> URL? in
-            guard let data = cache.data(for: image.sha256) else { return nil }
+            guard let data = cache.data(for: image.sha256), data.count == Int(image.size) else { return nil }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("feed-images", isDirectory: true)
             try? FileManager.default.removeItem(at: folder)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
