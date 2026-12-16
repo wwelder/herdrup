@@ -7858,22 +7858,24 @@ struct TerminalPaneContent: View {
     }
 
     /// While the chat is in front, every transcript fetch first samples the agent's newest
-    /// completion (`TranscriptStore.completionBeforeFetch`); a page applied live then reports
+    /// completion (`TranscriptStore.sampleCompletions`); a page applied live then reports
     /// it (`shownCompletions`). The sample is nil for an unreachable agent or one no longer
     /// named `transcriptSeenAgent`, the name the page asked for (a renamed pane must not mark
     /// that name's destination); an agent with no completed turn samples 0.
-    // ponytail: one agent listing per transcript fetch while the chat is in front; sample from
-    // the turn-completed event instead if that listing ever matters.
+    // ponytail: two agent listings per transcript fetch while the chat is in front (before,
+    // and after a live page); sample from the turn-completed event if that ever matters.
     private func followTranscriptSeen() async {
         guard reportsTranscriptSeen, let name = transcriptSeenAgent else { return }
         let client = client, paneID = paneID
-        chatModel.store.completionBeforeFetch = {
+        let store = chatModel.store
+        let owner = store.sampleCompletions {
             guard let listed = try? await client.agentList().first(where: { $0.paneID == paneID }),
                   !listed.isUnreachable, listed.name == name
             else { return nil }
             return listed.lastCompletedTurn?.completedUnixMs ?? 0
         }
-        defer { chatModel.store.completionBeforeFetch = nil }
+        // Only its own: a follower cancelled after its replacement started leaves that one's.
+        defer { store.stopSampling(owner) }
         await chatModel.refresh(client: client)   // one now; the chat's own polls follow
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }

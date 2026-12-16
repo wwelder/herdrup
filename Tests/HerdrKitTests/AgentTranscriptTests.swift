@@ -424,17 +424,63 @@ final class TranscriptStoreTests: XCTestCase {
             return round == 2 ? #"{"id":"x","error":{"code":"unavailable","message":"no"}}"# : Self.page([])
         }
         let store = TranscriptStore(target: "agent")
-        var sampled: Int64 = 0
-        store.completionBeforeFetch = { sampled += 10; return sampled }
+        var completed: Int64 = 10
+        let owner = store.sampleCompletions { completed }
         var shown: [Int64] = []
         store.onLiveFetch = { shown.append($0) }
-        await store.refresh(client: client)   // newest page, sampled 10
-        await store.refresh(client: client)   // after page, unchanged, sampled 20
-        await store.refresh(client: client)   // refused, sampled 30: not shown
+        await store.refresh(client: client)   // newest page
+        completed = 20
+        await store.refresh(client: client)   // after page, unchanged
+        completed = 30
+        await store.refresh(client: client)   // refused: not shown
         XCTAssertEqual(shown, [10, 20])
-        store.completionBeforeFetch = nil
+        store.stopSampling(owner)
         await store.refresh(client: client)
         XCTAssertEqual(shown, [10, 20], "no sample, nothing to report")
+    }
+
+    /// A turn that completes between the sample and the fetch may be missing from that page:
+    /// the store samples again once the page is shown and fetches once more at once, instead
+    /// of leaving the completion unreported until the next poll (#49 review).
+    func testATurnCompletingDuringTheFetchIsReportedByAnImmediateRefetch() async throws {
+        var completed: Int64 = 10
+        var requests = 0
+        let (client, _) = scripted { _ in
+            defer { requests += 1 }
+            if requests == 1 { completed = 20 }   // the turn ends while the after fetch is served
+            return Self.page([])
+        }
+        let store = TranscriptStore(target: "agent")
+        store.sampleCompletions { completed }
+        var shown: [Int64] = []
+        store.onLiveFetch = { shown.append($0) }
+        await store.refresh(client: client)
+        await store.refresh(client: client)
+        XCTAssertEqual(shown, [10, 10, 20], "the moved completion was not fetched again")
+        XCTAssertEqual(requests, 3)
+        // An agent ending turns faster than a fetch: one extra round per refresh, not a loop.
+        let busy = TranscriptStore(target: "agent")
+        var moving: Int64 = 0
+        busy.sampleCompletions { moving += 1; return moving }
+        requests = 0
+        await busy.refresh(client: client)
+        XCTAssertEqual(requests, 2, "a refresh must return while completions keep moving")
+    }
+
+    /// A follower cancelled after its replacement installed a sampler removes only its own.
+    func testOnlyTheOwnerRemovesTheSampler() async throws {
+        let (client, _) = scripted { _ in Self.page([]) }
+        let store = TranscriptStore(target: "agent")
+        var shown: [Int64] = []
+        store.onLiveFetch = { shown.append($0) }
+        let first = store.sampleCompletions { 1 }
+        let second = store.sampleCompletions { 2 }
+        store.stopSampling(first)
+        await store.refresh(client: client)
+        XCTAssertEqual(shown, [2], "the replaced follower cleared its replacement's sampler")
+        store.stopSampling(second)
+        await store.refresh(client: client)
+        XCTAssertEqual(shown, [2])
     }
 
     /// A reload that lands while an after fetch waits for its completion sample replaces the
@@ -453,7 +499,7 @@ final class TranscriptStoreTests: XCTestCase {
         var reloaded = false
         var shown: [Int64] = []
         store.onLiveFetch = { shown.append($0) }
-        store.completionBeforeFetch = { [unowned store] in
+        store.sampleCompletions { [unowned store] in
             if !reloaded {
                 reloaded = true
                 await store.reload(client: client)   // lands during the after fetch's sample

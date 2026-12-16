@@ -241,9 +241,11 @@ public final class TranscriptStore {
     public var onChange: (() -> Void)?
     /// Asked just before each newest or after fetch starts: the agent's newest turn
     /// completion at that moment (herdr's clock), or nil when unknown. The fetch that follows
-    /// carries every turn completed by then.
-    public var completionBeforeFetch: (() async -> Int64?)?
-    /// Called with what `completionBeforeFetch` answered for a fetch whenever that fetch's
+    /// carries every turn completed by then. Asked again once a page is applied live: a
+    /// completion that moved meanwhile may be missing from that page, so one more fetch
+    /// follows at once instead of at the next poll. Installed by `sampleCompletions`.
+    private var sampler: (owner: UUID, sample: () async -> Int64?)?
+    /// Called with what the sampler answered for a fetch whenever that fetch's
     /// page is applied live, changed or not: the chat now shows that completion. A fetch
     /// that failed, was cancelled or was superseded calls nothing.
     public var onLiveFetch: ((Int64) -> Void)?
@@ -255,6 +257,8 @@ public final class TranscriptStore {
     private var generation = 0
     private var refreshing = false
     private var refreshAgain = false
+    /// Set by a live page whose completion moved during its fetch (`shown`); `refresh` reads it.
+    private var completionMoved = false
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var hasSnapshot = false
     /// Answers sent from this device that the server has not reported yet, so the card
@@ -277,9 +281,34 @@ public final class TranscriptStore {
 
     public var isWorking: Bool { working != nil }
 
+    /// Installs `sample` (see `sampler`) and returns its owner token. Only that owner removes
+    /// it (`stopSampling`): a cancelled follower must not clear its replacement's sampler.
+    @discardableResult
+    public func sampleCompletions(_ sample: @escaping () async -> Int64?) -> UUID {
+        let owner = UUID()
+        sampler = (owner, sample)
+        return owner
+    }
+
+    public func stopSampling(_ owner: UUID) {
+        if sampler?.owner == owner { sampler = nil }
+    }
+
+    /// Reports `completion` for a page just applied live, then samples again: a turn that
+    /// completed between the sample and the fetch asks for one more round now.
+    // ponytail: a second agent listing per live fetch; herdr serving the completion with the
+    // page (read after the session file) would drop both listings.
+    private func shown(_ completion: Int64?) async {
+        guard let completion else { return }
+        onLiveFetch?(completion)
+        if let later = await sampler?.sample(), later != completion { completionMoved = true }
+    }
+
     /// Brings the conversation up to date: the newest page on first use (or after the
     /// server forgot the cursor), otherwise only what was appended since. Concurrent calls
-    /// coalesce into one more round after the one in flight.
+    /// coalesce into one more round after the one in flight; a completion that moved during
+    /// a fetch adds one round, once per call (an agent ending turns faster than a fetch
+    /// leaves the rest to the next poll instead of holding every waiter).
     public func refresh(client: HerdrClient) async {
         if refreshing {
             refreshAgain = true
@@ -292,9 +321,15 @@ public final class TranscriptStore {
             for waiter in refreshWaiters { waiter.resume() }
             refreshWaiters.removeAll(keepingCapacity: true)
         }
+        var followedCompletion = false
         repeat {
             refreshAgain = false
+            completionMoved = false
             await refreshOnce(client: client)
+            if completionMoved, !followedCompletion {
+                followedCompletion = true
+                refreshAgain = true
+            }
         } while refreshAgain
         // Never pending forever: a send the transcript still lacks a minute after its
         // request returned stops reading as pending, even while refreshes fail.
@@ -309,7 +344,7 @@ public final class TranscriptStore {
         // The generation is read BEFORE the sample's await: a reload landing during it
         // replaces the history, and this fetch's cursor belongs to the replaced list.
         let version = generation
-        let completion = await completionBeforeFetch?()
+        let completion = await sampler?.sample()
         guard version == generation else { return }
         do {
             let page = try await client.agentTranscript(target: target, after: after, subagent: subagent)
@@ -321,7 +356,7 @@ public final class TranscriptStore {
                 return
             }
             mergeAfter(page)
-            if let completion { onLiveFetch?(completion) }
+            await shown(completion)
         } catch AgentTranscriptError.cursorExpired {
             guard version == generation else { return }
             await reload(client: client)
@@ -339,13 +374,13 @@ public final class TranscriptStore {
     public func reload(client: HerdrClient) async {
         generation += 1
         let version = generation
-        let completion = await completionBeforeFetch?()
+        let completion = await sampler?.sample()
         guard version == generation else { return }   // a newer reload started meanwhile
         do {
             let page = try await client.agentTranscript(target: target, limit: newestPageTurns, subagent: subagent)
             guard version == generation else { return }
             applyNewest(page)
-            if let completion { onLiveFetch?(completion) }
+            await shown(completion)
         } catch is CancellationError {
             return
         } catch {
