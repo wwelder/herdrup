@@ -239,13 +239,14 @@ public final class TranscriptStore {
     /// answered yet (`showCached`). A loaded page or a failed refresh ends it.
     public private(set) var isShowingCached = false
     public var onChange: (() -> Void)?
-    /// Transcript fetches started so far: each newest or after fetch takes the next number
-    /// as it starts.
-    public private(set) var fetchesStarted = 0
-    /// Called with a fetch's number whenever its page is applied live, changed or not: proof
-    /// that the chat shows the server's transcript as of a moment after that fetch started.
-    /// A refresh that only joined another, or failed, or was cancelled, calls nothing.
-    public var onLiveFetch: ((Int) -> Void)?
+    /// Asked just before each newest or after fetch starts: the agent's newest turn
+    /// completion at that moment (herdr's clock), or nil when unknown. The fetch that follows
+    /// carries every turn completed by then.
+    public var completionBeforeFetch: (() async -> Int64?)?
+    /// Called with what `completionBeforeFetch` answered for a fetch whenever that fetch's
+    /// page is applied live, changed or not: the chat now shows that completion. A fetch
+    /// that failed, was cancelled or was superseded calls nothing.
+    public var onLiveFetch: ((Int64) -> Void)?
 
     private var afterCursor: String?
     private var beforeCursor: String?
@@ -305,9 +306,8 @@ public final class TranscriptStore {
             await reload(client: client)
             return
         }
+        let completion = await completionBeforeFetch?()
         let version = generation
-        fetchesStarted += 1
-        let fetch = fetchesStarted
         do {
             let page = try await client.agentTranscript(target: target, after: after, subagent: subagent)
             guard version == generation else { return }
@@ -318,7 +318,7 @@ public final class TranscriptStore {
                 return
             }
             mergeAfter(page)
-            onLiveFetch?(fetch)
+            if let completion { onLiveFetch?(completion) }
         } catch AgentTranscriptError.cursorExpired {
             guard version == generation else { return }
             await reload(client: client)
@@ -335,14 +335,13 @@ public final class TranscriptStore {
     /// Replaces everything with the newest page.
     public func reload(client: HerdrClient) async {
         generation += 1
+        let completion = await completionBeforeFetch?()
         let version = generation
-        fetchesStarted += 1
-        let fetch = fetchesStarted
         do {
             let page = try await client.agentTranscript(target: target, limit: newestPageTurns, subagent: subagent)
             guard version == generation else { return }
             applyNewest(page)
-            onLiveFetch?(fetch)
+            if let completion { onLiveFetch?(completion) }
         } catch is CancellationError {
             return
         } catch {

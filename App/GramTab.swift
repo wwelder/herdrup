@@ -432,6 +432,7 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true,
+                                    transcriptSeenAgent: agentName,
                                     onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
             } else {

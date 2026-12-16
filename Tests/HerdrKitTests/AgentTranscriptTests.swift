@@ -415,22 +415,26 @@ final class TranscriptStoreTests: XCTestCase {
         XCTAssertTrue(store.currentPlan.isEmpty, "an explicit empty snapshot must not revive an older plan")
     }
 
-    /// Gram's unread mark trusts only a fetch that started after its sample and was applied
-    /// live: every applied page reports its own fetch's number, a failed one reports nothing.
-    func testEachLivePageReportsTheFetchItCameFrom() async throws {
+    /// Gram's unread mark: each fetch carries the completion sampled just before it starts,
+    /// and only a page applied live reports it; a refused fetch reports nothing.
+    func testEachLivePageReportsTheCompletionSampledBeforeItsFetch() async throws {
         var round = 0
         let (client, _) = scripted { _ in
             defer { round += 1 }
             return round == 2 ? #"{"id":"x","error":{"code":"unavailable","message":"no"}}"# : Self.page([])
         }
         let store = TranscriptStore(target: "agent")
-        var live: [Int] = []
-        store.onLiveFetch = { live.append($0) }
-        await store.refresh(client: client)   // newest page: fetch 1
-        await store.refresh(client: client)   // after page, unchanged: fetch 2
-        await store.refresh(client: client)   // refused: fetch 3, not live
-        XCTAssertEqual(store.fetchesStarted, 3)
-        XCTAssertEqual(live, [1, 2])
+        var sampled: Int64 = 0
+        store.completionBeforeFetch = { sampled += 10; return sampled }
+        var shown: [Int64] = []
+        store.onLiveFetch = { shown.append($0) }
+        await store.refresh(client: client)   // newest page, sampled 10
+        await store.refresh(client: client)   // after page, unchanged, sampled 20
+        await store.refresh(client: client)   // refused, sampled 30: not shown
+        XCTAssertEqual(shown, [10, 20])
+        store.completionBeforeFetch = nil
+        await store.refresh(client: client)
+        XCTAssertEqual(shown, [10, 20], "no sample, nothing to report")
     }
 
     func testSubagentsAreLiveMetadataThatOlderPagesNeverRollBack() async throws {

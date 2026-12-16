@@ -84,12 +84,12 @@ final class ChatModel: ObservableObject {
         store = TranscriptStore(target: target, subagent: subagent)
         presentation = ChatPresentation()
         store.onChange = { [weak self] in self?.sync() }
-        store.onLiveFetch = { [weak self] in self?.liveFetches.send($0) }
+        store.onLiveFetch = { [weak self] in self?.shownCompletions.send($0) }
     }
 
-    /// Each fetch whose page was applied live (`TranscriptStore.onLiveFetch`). A subject, not
-    /// a published value: a poll that changes nothing must not redraw the chat.
-    let liveFetches = PassthroughSubject<Int, Never>()
+    /// Each completion a live page has shown (`TranscriptStore.onLiveFetch`). A subject, not a
+    /// published value: a poll that changes nothing must not redraw the chat.
+    let shownCompletions = PassthroughSubject<Int64, Never>()
 
     var target: String { store.target }
 
