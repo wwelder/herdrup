@@ -367,11 +367,15 @@ final class ChatUXSmokeTests: XCTestCase {
         let elements = [("bold lead", lead), ("text", paragraph), ("list item", item), ("inline code", code)]
         var frames: [CGRect] = []
         var shot = UIImage()
-        for _ in 0..<5 {
+        var still = false
+        for _ in 0..<5 where !still {
             lead.waitForSettledFrame()
             frames = elements.map { $0.1.frame }
             shot = XCUIScreen.main.screenshot().image
-            if elements.map({ $0.1.frame }) == frames { break }
+            still = elements.map { $0.1.frame } == frames
+        }
+        guard still else {
+            return XCTFail("The thought's lines kept moving across 5 screenshots: \(frames)")
         }
         for ((name, _), frame) in zip(elements, frames) {
             let value = Self.brightest(frame, in: shot, app: app)
