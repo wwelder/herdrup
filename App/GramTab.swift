@@ -136,7 +136,15 @@ final class OrchestratorTabsStore: ObservableObject {
     }
 
     /// The tabs `machine` listed last; none for a machine that has not answered here.
-    func tabs(for machine: String) -> [OrchestratorTab] { read?.machine == machine ? read!.tabs : [] }
+    func tabs(for machine: String) -> [OrchestratorTab] {
+        #if DEBUG
+        // UI tests: a list without a machine to read it from.
+        if let json = ProcessInfo.processInfo.environment["HERDR_DEBUG_GRAM_TABS"] {
+            return (try? OrchestratorTab.parse(Data(json.utf8))) ?? []
+        }
+        #endif
+        return read?.machine == machine ? read!.tabs : []
+    }
 
     /// Why `machine`'s list could not be read, while it could not.
     func problem(for machine: String) -> String? { read?.machine == machine ? read?.problem : nil }
@@ -184,6 +192,9 @@ final class OrchestratorTabsStore: ObservableObject {
 struct GramTab: View {
     /// Whether the tab is on screen: the page holds the keyboard and the pane's width only then.
     let isActive: Bool
+    /// The phone picks an orchestrator with pills; a wide layout lists them in its sidebar
+    /// (`GramOrchestratorList`).
+    var showsPills = true
     @ObservedObject private var saved = SavedHostsStore.shared
     @ObservedObject private var store = OrchestratorTabsStore.shared
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
@@ -233,7 +244,7 @@ struct GramTab: View {
     var body: some View {
         VStack(spacing: 0) {
             // Even one: its pill names the orchestrator the file put in place of Settings' one.
-            if machine != nil, !tabs.isEmpty {
+            if showsPills, machine != nil, !tabs.isEmpty {
                 pills.padding(.vertical, 8)
             }
             if let problem = store.problem(for: machine?.connectionKey ?? "") {
@@ -312,6 +323,82 @@ struct GramTab: View {
     }
 }
 
+/// What each orchestrator's conversation has shown, for Gram's unread marks: by destination
+/// (`SavedHost.connectionKey + "/" + agent name`), the newest turn completion (herdr's clock,
+/// ms) on screen. The conversation page records it, in either layout; the sidebar reads it.
+@MainActor
+final class OrchestratorReadMarks: ObservableObject {
+    static let shared = OrchestratorReadMarks()
+    private static let key = "gram.orchestratorReadTurn"
+    @Published private(set) var marks: [String: Int64]
+
+    init() { marks = UserDefaults.standard.dictionary(forKey: Self.key) as? [String: Int64] ?? [:] }
+
+    /// The conversation showed every turn completed up to `done`.
+    func mark(_ destination: String, _ done: Int64) {
+        guard done > marks[destination] ?? -1 else { return }
+        marks[destination] = done
+        UserDefaults.standard.set(marks, forKey: Self.key)
+    }
+
+    /// A destination met for the first time starts read: what it did before is not news.
+    func adopt(_ destination: String, _ done: Int64) {
+        if marks[destination] == nil { mark(destination, done) }
+    }
+
+    func isUnread(_ destination: String, _ done: Int64?) -> Bool {
+        guard let done, let read = marks[destination] else { return false }
+        return done > read
+    }
+}
+
+/// Finds an orchestrator's agent on its machine, for its page and for Gram's sidebar.
+enum OrchestratorLookup {
+    /// The session it was found in last first, then every other running one (the default
+    /// first). Agent names are the machine's, so the first live match is the agent. A session
+    /// that could not be asked makes the search fail rather than say the agent is gone, so
+    /// the page in use stays.
+    // ponytail: a miss costs a session listing and one agent list per running session.
+    static func locate(_ agentName: String, on client: HerdrClient, last: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+        // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
+        // belong to the machine open in Agents, which may not be this one, under pane ids
+        // that can repeat across machines, so the page does not offer them.
+        func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+            guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
+            return try await sessionClient.agentList()
+                .first { $0.name == agentName && $0.archived == nil && !$0.paneID.isEmpty }
+                .map { (sessionClient, $0.inSession(session)) }
+        }
+        var failure: Error?
+        do {
+            if let hit = try await look(last) { return hit }
+        } catch {
+            failure = error
+        }
+        let sessions: [HerdrSession]
+        do {
+            sessions = try await client.listSessions()
+        } catch TransportError.machineCommandFailed where last == "default" {
+            // A herdr from before sessions: the default one is all there is.
+            if let failure { throw failure }
+            return nil
+        }
+        // The session it was in last has stopped: its failed look said nothing about the agent.
+        if !sessions.contains(where: { $0.running && ($0.default ? "default" : $0.name) == last }) { failure = nil }
+        for session in sessions where session.running {
+            let name = session.default ? "default" : session.name
+            guard name != last else { continue }
+            do {
+                if let hit = try await look(name) { return hit }
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if let failure { throw failure }
+        return nil
+    }
+}
+
 /// One orchestrator's page: its agent found by name in any running herdr session of its
 /// machine, and found again when it comes back in another pane or session.
 private struct OrchestratorPage: View {
@@ -322,8 +409,11 @@ private struct OrchestratorPage: View {
     /// Settings' one orchestrator, not a listed tab's.
     let picksMachine: Bool
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var found: (client: HerdrClient, agent: AgentInfo)?
     @State private var problem: String?
+
+    private var destination: String { machine.connectionKey + "/" + agentName }
 
     var body: some View {
         Group {
@@ -339,6 +429,20 @@ private struct OrchestratorPage: View {
             }
         }
         .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
+        // Left: the replies on screen up to now were seen. One more look finds the last.
+        // ponytail: a turn that completes during that look counts as seen too.
+        .onChange(of: isActive) { was, now in
+            guard was, !now, scenePhase == .active, let client = FleetClients.shared.client(for: machine) else { return }
+            let last = found?.agent.session ?? "default"
+            Task { markSeen(try? await OrchestratorLookup.locate(agentName, on: client, last: last)?.agent) }
+        }
+    }
+
+    /// Records the turns the page has on screen as seen: only while it is the one showing, the
+    /// app is in front and the agent's machine answers.
+    private func markSeen(_ agent: AgentInfo?) {
+        guard let agent, !agent.isUnreachable else { return }
+        OrchestratorReadMarks.shared.mark(destination, agent.lastCompletedTurn?.completedUnixMs ?? 0)
     }
 
     /// Finds the orchestrator's pane by its agent name, and keeps finding it: an orchestrator
@@ -351,59 +455,18 @@ private struct OrchestratorPage: View {
         }
         while !Task.isCancelled {
             do {
-                let match = try await locate(on: client)
+                let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
                 if match?.agent.paneID != found?.agent.paneID || match?.agent.session != found?.agent.session {
                     found = match
                 }
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
+                if scenePhase == .active { markSeen(match?.agent) }
             } catch {
                 if found == nil { problem = error.localizedDescription }
             }
-            try? await Task.sleep(nanoseconds: (found == nil ? 5 : 30) * 1_000_000_000)
+            // Every 15 s once found, so a reply read here is marked read soon after.
+            try? await Task.sleep(nanoseconds: (found == nil ? 5 : 15) * 1_000_000_000)
         }
-    }
-
-    /// The session it was found in last first, then every other running one (the default
-    /// first). Agent names are the machine's, so the first live match is the agent. A session
-    /// that could not be asked makes the search fail rather than say the agent is gone, so
-    /// the page in use stays.
-    // ponytail: a miss costs a session listing and one agent list per running session.
-    private func locate(on client: HerdrClient) async throws -> (client: HerdrClient, agent: AgentInfo)? {
-        // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
-        // belong to the machine open in Agents, which may not be this one, under pane ids
-        // that can repeat across machines, so the page does not offer them.
-        func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
-            guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
-            return try await sessionClient.agentList()
-                .first { $0.name == agentName && $0.archived == nil && !$0.paneID.isEmpty }
-                .map { (sessionClient, $0.inSession(session)) }
-        }
-        let last = found?.agent.session ?? "default"
-        var failure: Error?
-        do {
-            if let hit = try await look(last) { return hit }
-        } catch {
-            failure = error
-        }
-        let sessions: [HerdrSession]
-        do {
-            sessions = try await client.listSessions()
-        } catch TransportError.machineCommandFailed where last == "default" {
-            // A herdr from before sessions: the default one is all there is.
-            if let failure { throw failure }
-            return nil
-        }
-        for session in sessions where session.running {
-            let name = session.default ? "default" : session.name
-            guard name != last else { continue }
-            do {
-                if let hit = try await look(name) { return hit }
-            } catch {
-                failure = failure ?? error
-            }
-        }
-        if let failure { throw failure }
-        return nil
     }
 
     private var looking: some View {
@@ -433,6 +496,8 @@ private struct OrchestratorPage: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("gram-page-\(agentName)")
     }
 }
 
@@ -484,5 +549,175 @@ struct GramMachinePicker: View {
         }
         .frame(maxWidth: 520, alignment: .leading)
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Gram's sidebar on a wide layout (regular width: iPad, Mac): one row per orchestrator, with its
+/// machine, what it is doing and for how long, and a dot when it finished a turn since you last
+/// had it open. The row picked is the conversation in the detail column (`GramTab`, no pills).
+struct GramOrchestratorList: View {
+    @ObservedObject private var saved = SavedHostsStore.shared
+    @ObservedObject private var store = OrchestratorTabsStore.shared
+    @ObservedObject private var reads = OrchestratorReadMarks.shared
+    @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
+    @AppStorage(OrchestratorPreference.agentKey) private var agentName = OrchestratorPreference.defaultAgent
+    @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
+    /// The last look at each destination (`Row.key`).
+    @State private var looks: [String: Look] = [:]
+    @State private var now = Date()
+    private enum Look {
+        case found(AgentInfo)
+        case absent
+        case failed
+    }
+
+    private struct Row: Identifiable {
+        let name: String
+        let host: SavedHost?
+        let agent: String
+        /// What the tab names as its machine, for a row whose machine is not saved here.
+        let machineName: String?
+        var id: String { name }
+        /// The destination: saved machine and agent. Nil when the machine is not saved here.
+        var key: String? { host.map { $0.connectionKey + "/" + agent } }
+    }
+
+    private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
+
+    private var rows: [Row] {
+        guard let machine else { return [] }
+        let tabs = store.tabs(for: machine.connectionKey)
+        guard !tabs.isEmpty else { return [Row(name: agentName, host: machine, agent: agentName, machineName: nil)] }
+        return tabs.map { tab in
+            Row(name: tab.name, host: OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts),
+                agent: tab.agentName, machineName: tab.machine)
+        }
+    }
+
+    /// The row on show, as `GramTab` picks it: the one named, else the first.
+    private var selected: Row? { rows.first { $0.name == selectedName } ?? rows.first }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 2) {
+                if machine == nil {
+                    Text("Pick the machine your orchestrator runs on.")
+                        .font(Typography.app(13))
+                        .foregroundStyle(Palette.textDim)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 4)
+                }
+                ForEach(rows) { row in item(row) }
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+        }
+        .accessibilityIdentifier("gram-orchestrators")
+        .task(id: rows.map { "\($0.name)=\($0.key ?? "")" }.joined(separator: ",")) { await follow() }
+    }
+
+    private func item(_ row: Row) -> some View {
+        let on = row.name == selected?.name
+        let look = row.key.flatMap { looks[$0] }
+        let (word, needsYou) = state(look)
+        return Button {
+            selectedName = row.name
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: row.name)
+                        .font(Typography.app(15, .semibold))
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(1)
+                    Text(verbatim: row.host?.label ?? "“\(row.machineName ?? "")” not saved here")
+                        .font(Typography.app(12))
+                        .foregroundStyle(Palette.textDim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(verbatim: row.host == nil ? "" : word)
+                        .font(Typography.app(12, .medium))
+                        .foregroundStyle(needsYou ? Palette.waiting : Palette.textDim)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    if !on, let key = row.key, reads.isUnread(key, completed(row)) {
+                        Circle().fill(Palette.brand).frame(width: 8, height: 8)
+                            .accessibilityLabel("unread")
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(on ? Palette.surfaceRaised : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityIdentifier("gram-row-\(row.name)")
+    }
+
+    /// The Agents list's words for the state ("needs you", "working", "offline"…) and its age;
+    /// "?" after a state the agent's machine could not confirm. Amber only for a confirmed
+    /// "needs you".
+    private func state(_ look: Look?) -> (String, Bool) {
+        switch look {
+        case nil: return ("", false)
+        case .absent?: return ("not running", false)
+        case .failed?: return ("can't reach", false)
+        case .found(let info)?:
+            let row = AgentRow(info: info)
+            let unconfirmed = row.showsUnconfirmedMarker
+            let word = info.isUnreachable ? "offline" : row.group.label + (unconfirmed ? "?" : "")
+            let age = compactTimeInState(sinceUnixMs: info.statusSinceUnixMs, nowUnixMs: UInt64(now.timeIntervalSince1970 * 1000))
+            return (age.map { "\(word) \($0)" } ?? word, row.group == .needsYou && !unconfirmed && !info.isUnreachable)
+        }
+    }
+
+    private func completed(_ row: Row) -> Int64? {
+        guard let key = row.key, case .found(let info)? = looks[key] else { return nil }
+        return info.lastCompletedTurn?.completedUnixMs
+    }
+
+    /// Looks up every row's agent now, then each again 15 s after its answer, so a machine
+    /// that is slow to answer holds back only its own rows. A destination met for the first
+    /// time starts read.
+    // ponytail: the open page looks its own agent up too; share one lookup if the extra
+    // listing ever matters.
+    private func follow() async {
+        var sessions: [String: String] = [:]
+        await withTaskGroup(of: (String, Look?, String?).self) { group in
+            @MainActor func schedule(_ row: Row, after seconds: UInt64) {
+                guard let key = row.key, let host = row.host else { return }
+                let client = FleetClients.shared.client(for: host)
+                if client == nil { looks[key] = .failed }
+                let last = sessions[key] ?? "default", agent = row.agent
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                    // Without a client (no key here yet) only the wait: then it is asked again.
+                    guard !Task.isCancelled, let client else { return (key, nil, nil) }
+                    do {
+                        guard let hit = try await OrchestratorLookup.locate(agent, on: client, last: last) else {
+                            return (key, .absent, nil)
+                        }
+                        return (key, .found(hit.agent), hit.agent.session)
+                    } catch {
+                        return (key, .failed, nil)
+                    }
+                }
+            }
+            for row in rows { schedule(row, after: 0) }
+            for await (key, look, session) in group {
+                // A replaced loop's answers may belong to a list that changed.
+                guard !Task.isCancelled else { return }
+                now = Date()
+                if let look { looks[key] = look }
+                if let session { sessions[key] = session }
+                guard let row = rows.first(where: { $0.key == key }) else { continue }
+                if case .found(let info)? = look { reads.adopt(key, info.lastCompletedTurn?.completedUnixMs ?? 0) }
+                schedule(row, after: 15)
+            }
+        }
     }
 }

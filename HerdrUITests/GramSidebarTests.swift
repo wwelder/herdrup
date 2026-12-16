@@ -1,42 +1,45 @@
 import XCTest
 
-/// On a wide window (iPad, and the Mac build, which uses the same split layout) Gram is one
-/// conversation: its sidebar column would hold a title and empty space. So the column gives
-/// way to the icon rail while Gram is open, and comes back on the way out.
+/// On a wide window (iPad, and the Mac build, which uses the same split layout) Gram's sidebar
+/// column lists the orchestrators, so it stays like every other section's; the rail stays the
+/// owner's choice.
 final class GramSidebarTests: XCTestCase {
-    func testTheSidebarGivesWayToTheRailWhileGramIsOpen() throws {
+    func testGramKeepsTheSidebarColumnAndListsTheOrchestrators() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else {
             throw XCTSkip("Exercises the split layout")
         }
         let app = XCUIApplication()
         app.launchEnvironment["HERDR_SCREENSHOT_MOCK"] = "list"
+        // A Gram machine (never reached: any readable file stands in for its key) and its list.
+        app.launchEnvironment["HERDR_DEBUG_SEED_HOST"] = "ci-gram|ci|127.0.0.1:9|/etc/hosts"
+        app.launchEnvironment["HERDR_DEBUG_GRAM_TABS"] = #"[{"name":"one"},{"name":"two"}]"#
         // The simulator may remember a minimised sidebar from another test.
         app.launchArguments += ["-ui.sidebarMinimized", "NO"]
         app.launch()
         let minimise = app.buttons["Minimise sidebar"].firstMatch
-        let expand = app.buttons["Expand sidebar"].firstMatch
         XCTAssertTrue(minimise.waitForExistence(timeout: 15), "the home opens with its sidebar")
-        attach(app, "1-agents-with-sidebar")
 
         app.buttons["Gram"].firstMatch.tap()
-        XCTAssertTrue(expand.waitForExistence(timeout: 5), "on Gram the column has given way to the rail")
-        XCTAssertFalse(minimise.exists, "and is not also on screen")
-        attach(app, "2-gram-with-rail")
+        let machine = app.buttons["gram-machine-ci-gram"].firstMatch
+        if machine.waitForExistence(timeout: 5) { machine.tap() }
+        let one = app.buttons["gram-row-one"].firstMatch, two = app.buttons["gram-row-two"].firstMatch
+        XCTAssertTrue(one.waitForExistence(timeout: 10), "a row per orchestrator")
+        XCTAssertTrue(two.exists)
+        XCTAssertTrue(minimise.exists, "Gram keeps the column")
+        XCTAssertFalse(app.buttons["gram-tab-one"].exists, "no pills beside the list")
+        one.tap()   // an earlier run may have left "two" picked
+        XCTAssertTrue(app.descendants(matching: .any)["gram-page-one"].waitForExistence(timeout: 5), "the first row's conversation")
 
-        // The rail's Gram icon selects Gram and does not open the column.
-        app.buttons["Gram"].firstMatch.tap()
-        XCTAssertTrue(expand.exists, "the rail stays on Gram")
+        two.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["gram-page-two"].waitForExistence(timeout: 5), "the picked row's conversation")
+        // The other page stays mounted (kept warm), out of reach.
+        XCTAssertFalse(app.descendants(matching: .any)["gram-page-one"].isHittable, "in place of the other")
+        XCTAssertTrue(two.isSelected)
+        attach(app, "1-gram-sidebar-rows")
 
-        app.buttons["Feed"].firstMatch.tap()
-        XCTAssertTrue(minimise.waitForExistence(timeout: 5), "leaving Gram brings the column back")
-        attach(app, "3-feed-with-sidebar")
-
-        // The chevron still opens the column on Gram for whoever asks.
-        app.buttons["Gram"].firstMatch.tap()
-        XCTAssertTrue(expand.waitForExistence(timeout: 5), "back on Gram, the rail again")
-        expand.tap()
-        XCTAssertTrue(minimise.waitForExistence(timeout: 5), "the chevron opens the column on Gram")
-        attach(app, "4-gram-column-opened-by-hand")
+        // Hidden column: the pills pick the orchestrator instead.
+        minimise.tap()
+        XCTAssertTrue(app.buttons["gram-tab-one"].waitForExistence(timeout: 5), "pills while the column is hidden")
     }
 
     /// With the sidebar minimised as a preference, one tap on the chevron opens the column on
@@ -56,6 +59,8 @@ final class GramSidebarTests: XCTestCase {
         expand.tap()
         XCTAssertTrue(app.buttons["Minimise sidebar"].firstMatch.waitForExistence(timeout: 5),
                       "one tap opens the column")
+        XCTAssertTrue(app.descendants(matching: .any)["gram-orchestrators"].waitForExistence(timeout: 5),
+                      "and it is Gram's")
         XCTAssertFalse(expand.exists, "and the rail is gone")
     }
 }

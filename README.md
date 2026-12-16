@@ -55,8 +55,10 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   With several orchestrators, list them in `~/.config/herdr/gram-tabs.json` on that machine,
   e.g. `[{"name":"fleet","agent":"orchestrator"},{"name":"safety","machine":"r2"}]`
   (`machine`: a saved machine's label or host, default the Gram machine; `agent`: its herdr
-  name, default `name`). Gram then shows one pill per orchestrator; each finds its agent by
-  name in any running session of its machine, so a restarted pane keeps its tab. Before a
+  name, default `name`). In a narrow window (iPhone) Gram shows one pill per orchestrator; in a
+  wide one (iPad, Mac) its sidebar lists them, each with its machine, what it is doing and for how long, and a
+  dot when it finished a turn since you last had it open. Each finds its agent by name in any
+  running session of its machine, so a restarted pane keeps its tab. Before a
   message goes to an agy agent the app reads its screen and does not send while someone's text
   sits in its input box; text typed in the moment between that read and the send is not caught.
 - **Feed** — cards scripts and agents write on your machines (`~/.config/herdr/feeds/<source>/<id>.json`):
@@ -325,9 +327,8 @@ agents' sit on the left under their name, machine (“vetrina · mac-studio”) 
 time separators, an amber unread rule and green/grey Grabbed/Delivered lines. Long reports
 fold to eight lines with Read more; fenced code sits in a monospaced box with its own Copy;
 images and files are cards that open on a tap (Save to Files is in the long-press / right-click
-menu), pictures show inline, and a download draws the composer's ring. On iPad and Mac the
-sidebar holds Gram's search field (⌘F; no mic, the composer keeps dictation) and its two
-conversations, Gram and Saved, as Messages rows, with Read all and Refresh in the bar.
+menu), pictures show inline, and a download draws the composer's ring. (The Gram tab no
+longer shows this inbox; on a wide window its sidebar lists the orchestrators, see Gram above.)
 Unread-count updates redraw the badge and sidebar readers, not the whole tab host, so they
 do not interrupt a message's open context menu.
 Saved reads like the feed: oldest at the top, opening at the newest, older ones drawn as you scroll up.
