@@ -44,8 +44,7 @@ loginctl show-user "$USER" -p Linger   # must say yes, or: sudo loginctl enable-
 
 It installs `~/.local/share/herdrup-stt/` (the server and its venv),
 `~/.local/bin/herdrup-transcribe` and `~/.config/systemd/user/herdrup-stt.service`, enabled,
-so it starts at boot. The first clip downloads the model (1.6 GB) into
-`~/.cache/huggingface`. With an NVIDIA GPU it takes about 2.3 GB of it while loaded; without
+so it starts at boot. It downloads the model (1.6 GB) into `~/.cache/huggingface`. With an NVIDIA GPU it takes about 2.3 GB of it while loaded; without
 one, or when the GPU is full, it runs on the CPU.
 
 Check it:
@@ -86,7 +85,9 @@ old machine answers "not here" and the search runs again.
 The speaker over Gram's conversation reads each reply the orchestrator on screen finishes,
 from the moment it is switched on: the prose of the final answer, without code, tables or
 links, up to about two minutes. While it is on, a dictation is sent as soon as the mic stops,
-so a conversation needs no tap but the mic. Replies play through the device's speaker or
+so a conversation needs no tap but the mic. (Not with Claude's own voice, above: its words
+go into Claude's prompt, where Return sends them. A stop that is not a tap on the mic, such as
+leaving the page or the time limit, leaves the words in the field.) Replies play through the device's speaker or
 headphones; switching it off stops the one playing.
 
 The speech is made on a **speaking host**, found the way the voice host is: the app asks
@@ -112,14 +113,15 @@ in `scripts/speak-host/install.sh`), as a user in the `docker` group:
 ```sh
 sh herdrup/scripts/speak-host/install.sh   # also sets the container to not start at boot
 echo "Hello" | herdrup-speak > /tmp/hello.wav
+python3 ~/.local/share/herdrup-speak/speak-warm.py --check   # the load/stop rules, without Docker
 curl -s http://127.0.0.1:8094/             # ok loaded|loading|stopped
 journalctl --user -u herdrup-speak -n 20
 ```
 
 Tune it with `Environment=` lines in `herdrup-speak.service`: `HERDRUP_TTS_IDLE` (seconds,
 default 1800), `HERDRUP_TTS_VOICE` (default `serena`; also vivian, ryan, aiden, …),
-`HERDRUP_TTS_CONTAINER`, `HERDRUP_TTS_UPSTREAM`. To keep the model loaded instead, remove the
-service and give the container back `docker update --restart=unless-stopped qwen-tts`.
+`HERDRUP_TTS_CONTAINER`, `HERDRUP_TTS_UPSTREAM`. To keep the model loaded instead, set
+`HERDRUP_TTS_IDLE=31536000` (a year); the first request after a reboot still loads it.
 
 ## When the mic says something
 

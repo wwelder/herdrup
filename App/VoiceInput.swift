@@ -550,6 +550,9 @@ struct MicButton: View {
     var recording: Binding<Bool>?
     /// Called when a dictation session begins — e.g. to disarm a pending ctrl chord.
     var onStart: () -> Void = {}
+    /// Called when the owner taps the mic to stop, the one stop that means "I'm done":
+    /// not leaving the page, the scene going inactive, the parent's stop or the time limit.
+    var onStopTapped: () -> Void = {}
     /// Set for an agent with its own voice mode: the mic streams to it and the agent
     /// transcribes into its prompt (`SpeechDictator.start(agent:)`); the field is untouched.
     var agentVoice: (@MainActor (AsyncStream<Data>) async throws -> Void)?
@@ -576,6 +579,7 @@ struct MicButton: View {
         Button {
             if dictator.isRecording {
                 dictator.stop()
+                onStopTapped()
             } else if dictator.state == .finishing {
                 dictator.cancelFinishing()   // the way out of a machine that never answers
             } else {

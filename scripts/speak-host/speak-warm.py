@@ -31,11 +31,17 @@ LOAD_LIMIT = 600  # seconds a load may take (measured: about 215 s on penthouse'
 MAX_CHARS = 2000
 
 used = time.monotonic()
+# Held while the container starts or stops, so a stop never cuts into a start or a request.
 starting = threading.Lock()
+active = 0  # requests being answered; changed under `starting`
+deadline = 0.0  # when the load under way is given up; shared by everyone waiting on it
 
 
 def docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120)
+    try:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
 
 
 def running():
@@ -56,8 +62,8 @@ def state():
 
 def load():
     """Starts the container if it is stopped and waits until the model answers. False when
-    it did not within LOAD_LIMIT."""
-    global used
+    the container stopped, or the model did not answer within LOAD_LIMIT of the start."""
+    global used, deadline
     used = time.monotonic()
     with starting:
         if healthy():
@@ -67,20 +73,46 @@ def load():
             if started.returncode != 0:
                 print(f"docker start failed: {started.stderr.strip()}", file=sys.stderr, flush=True)
                 return False
-        deadline = time.monotonic() + LOAD_LIMIT
+            deadline = time.monotonic() + LOAD_LIMIT
+        elif not deadline:  # started before this service was
+            deadline = time.monotonic() + LOAD_LIMIT
         while time.monotonic() < deadline:
             if healthy():
                 return True
+            if not running():
+                print("the container stopped while loading", file=sys.stderr, flush=True)
+                return False
             time.sleep(1)
         return False
 
 
+def admit():
+    """Counts a request in; with the model loaded, it is not stopped until `leave`."""
+    global active
+    with starting:
+        active += 1
+
+
+def leave():
+    global active, used
+    with starting:
+        active -= 1
+        used = time.monotonic()
+
+
 def stop_when_idle():
+    global deadline
     while True:
         time.sleep(min(60, IDLE))
-        if time.monotonic() - used >= IDLE and not starting.locked() and running():
-            docker("stop", "-t", "30", CONTAINER)
+        with starting:
+            if active or time.monotonic() - used < IDLE or not running():
+                continue
+            stopped = docker("stop", "-t", "30", CONTAINER)
+            deadline = 0.0
+        if stopped.returncode == 0:
             print("stopped after idle", file=sys.stderr, flush=True)
+        else:
+            print(f"docker stop failed, trying again: {stopped.stderr.strip()}", file=sys.stderr, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -97,9 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, f"ok {state()}\n")
 
     def do_POST(self):
-        global used
         if self.path == "/warm":
-            used = time.monotonic()
             threading.Thread(target=load, daemon=True).start()
             self.reply(202, f"ok {state()}\n")
             return
@@ -111,8 +141,15 @@ class Handler(BaseHTTPRequestHandler):
         if not text:
             self.reply(400, "Nothing to say.\n")
             return
+        admit()
+        try:
+            self.speak(text)
+        finally:
+            leave()
+
+    def speak(self, text):
         if not load():
-            self.reply(503, "The voice model did not start. Check: docker logs qwen-tts\n")
+            self.reply(503, f"The voice model did not start. Check: docker logs {CONTAINER}\n")
             return
         request = urllib.request.Request(
             UPSTREAM + "/v1/audio/speech", method="POST",
@@ -124,8 +161,6 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, urllib.error.URLError) as error:
             self.reply(502, f"Speech failed: {error}\n")
             return
-        finally:
-            used = time.monotonic()
         try:
             self.reply(200, audio, "audio/wav")
         except OSError:  # the caller went away
@@ -135,6 +170,39 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def demo():
+    """`speak-warm.py --check`, with a stand-in for Docker: a request in flight is never
+    stopped under it, an idle model is, and a container that dies while loading fails the
+    wait at once instead of after LOAD_LIMIT."""
+    global IDLE, docker, healthy
+    box = {"running": False, "stops": 0, "dies": False}
+
+    def fake(*args):
+        if args[0] == "start":
+            box["running"] = not box["dies"]
+        elif args[0] == "stop":
+            box["running"] = False
+            box["stops"] += 1
+        return subprocess.CompletedProcess(args, 0, "true" if box["running"] else "false", "")
+
+    docker, healthy, IDLE = fake, lambda: box["running"], 1
+    threading.Thread(target=stop_when_idle, daemon=True).start()
+    admit()
+    assert load(), "the model did not load"
+    time.sleep(2.5)
+    assert box["running"], "stopped under a request"
+    leave()
+    time.sleep(2.5)
+    assert not box["running"] and box["stops"] == 1, "not stopped when idle"
+    box["dies"] = True
+    began = time.monotonic()
+    assert not load() and time.monotonic() - began < 2, "waited on a container that died"
+    print("ok")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check"]:
+        demo()
+        sys.exit()
     threading.Thread(target=stop_when_idle, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

@@ -18,6 +18,22 @@ final class SpeakableTextTests: XCTestCase {
                        "Done\nPR #40 is merged: see the PR.\nMac 20261215185724 uploaded\n已经合并， 可以看。")
     }
 
+    func testTablesWithoutOuterPipesAndCodeInOtherFencesAreNotRead() {
+        let reply = """
+        Status | Result
+        --- | ---
+        build | green
+
+        ~~~
+        ```swift
+        let secret = 1
+        ```
+        ~~~
+        Done.
+        """
+        XCTAssertEqual(SpeakableText.from(reply), "Done.")
+    }
+
     func testALongReplyIsCutAtASentenceEnd() {
         let reply = String(repeating: "This sentence is ten. ", count: 100)
         let spoken = SpeakableText.from(reply, limit: 100)

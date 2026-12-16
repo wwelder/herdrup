@@ -5835,6 +5835,8 @@ struct TerminalPaneContent: View {
     @State private var replyDictating = false
     /// The field when the mic started, so a dictation that added nothing sends nothing.
     @State private var replyBeforeDictation = ""
+    /// The owner stopped the mic while Gram's speaker was on: send the words when they land.
+    @State private var sendWhenWordsLand = false
     /// Gram's speaker (`GramReadAloud`): on, dictated words go out without a tap on Send.
     @AppStorage(GramReadAloud.onKey) private var readAloud = false
     /// Bumped to stop the mic (`MicButton.stopToken`).
@@ -6961,18 +6963,27 @@ struct TerminalPaneContent: View {
                     .accessibilityIdentifier("terminal-attach-button")
                 MicButton(text: $reply,
                           isActive: isForeground && !autoDelivering, recording: $replyDictating,
-                          onStart: { ctrlArmed = false }, agentVoice: agentVoice,
+                          onStart: { ctrlArmed = false },
+                          // Only Gram (`embedded`), and only for words written into the field:
+                          // Claude's own voice writes into its prompt, where Return sends them.
+                          onStopTapped: { sendWhenWordsLand = embedded && readAloud && agentVoice == nil },
+                          agentVoice: agentVoice,
                           transcribe: voiceTranscription,
                           stopToken: voiceStopToken, finishing: voiceFinishing)
                     .fixedSize()
                     .disabled(sending || autoDelivering)
-                    .onChange(of: replyDictating) { was, now in
+                    .onChange(of: replyDictating) { _, now in
+                        GramReadAloud.shared.micBusy = now
                         if now {
                             replyBeforeDictation = reply
-                        } else if was, embedded, readAloud, agentVoice == nil,
-                                  reply != replyBeforeDictation, canSend {
+                            sendWhenWordsLand = false
+                        } else if sendWhenWordsLand {
+                            sendWhenWordsLand = false
                             // A spoken conversation with the orchestrator: the words land, then go.
-                            sendTapped()
+                            // Read on the next turn, after the transcript's own update.
+                            Task { @MainActor in
+                                if isForeground, readAloud, reply != replyBeforeDictation, canSend { sendTapped() }
+                            }
                         }
                     }
                 if !hasReplyContent && !agentVoiceLive {

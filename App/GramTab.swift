@@ -454,25 +454,34 @@ private struct OrchestratorPage: View {
         }
     }
 
-    /// While the speaker is on and the page is shown: every 3 s, whether the agent finished a
-    /// turn, and if so its final reply goes to `GramReadAloud`. What it finished before is
-    /// not read.
+    /// While the speaker is on and the page is shown, every 3 s: the turns the agent finished
+    /// since the last look, whose final answers go to `GramReadAloud`. What the conversation
+    /// held when this began is not read.
     private func readReplies() async {
         guard readAloud, isActive, let found else { return }
-        var heard = found.agent.lastCompletedTurn?.completedUnixMs ?? 0
+        let target = found.agent.paneID
+        GramReadAloud.shared.listen(to: destination)
+        var replies: FinishedReplies?
+        var cursor: String?
         while !Task.isCancelled {
+            do {
+                if let after = cursor, var known = replies {
+                    let page = try await found.client.agentTranscript(target: target, after: after)
+                    for reply in known.take(page.entries) { GramReadAloud.shared.say(reply, for: destination) }
+                    replies = known
+                    cursor = page.after ?? after
+                } else {
+                    let page = try await found.client.agentTranscript(target: target, limit: 1, cache: false)
+                    replies = FinishedReplies(baseline: page.entries)
+                    cursor = page.after
+                }
+            } catch AgentTranscriptError.cursorExpired {
+                // ponytail: starts over from now, so a turn that ended in the gap is not read.
+                cursor = nil
+            } catch {
+                // Tried again at the next look, from the same cursor.
+            }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard let agent = try? await found.client.agentList().first(where: { $0.paneID == found.agent.paneID }),
-                  let done = agent.lastCompletedTurn?.completedUnixMs, done > heard else { continue }
-            heard = done
-            guard let page = try? await found.client.agentTranscript(target: found.agent.paneID, limit: 1) else { continue }
-            let replies = page.entries.compactMap { entry -> (String, Bool)? in
-                if case .reply(let text, let final) = entry.kind { return (text, final) }
-                return nil
-            }
-            if let reply = replies.last(where: { $0.1 })?.0 ?? replies.last?.0 {
-                GramReadAloud.shared.say(reply)
-            }
         }
     }
 
