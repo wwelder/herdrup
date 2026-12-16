@@ -5349,13 +5349,6 @@ struct ComposerTextField: UIViewRepresentable {
     func makeUIView(context: Context) -> ReplyTextView {
         let view = ReplyTextView()
         view.onPasteFile = onPasteFile
-        // A composer that takes files leaves drops to the composer's own drop target: the text
-        // view takes every drop it can read as text, so a file or an image dropped on the
-        // text landed as its link or path. (Text dropped there is still typed in: the
-        // target's `acceptDroppedFiles` does it.)
-        if onPasteFile != nil, let drop = view.textDropInteraction {
-            view.removeInteraction(drop)
-        }
         view.onCommandReturn = onCommandReturn
         view.delegate = context.coordinator
         view.backgroundColor = .clear
@@ -7075,16 +7068,6 @@ struct TerminalPaneContent: View {
         guard !providers.isEmpty else { return false }
         Task { @MainActor in
             for provider in providers {
-                // Text: the field's own drop handling is off (`ComposerTextField`), so dropped
-                // words are typed in here.
-                let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-                if !types.contains(where: { $0.conforms(to: .image) || PastedFile.isAttachment($0) }),
-                   provider.canLoadObject(ofClass: NSString.self) {
-                    if let words = await Self.droppedText(provider), !words.isEmpty {
-                        reply += reply.isEmpty || reply.hasSuffix(" ") || reply.hasSuffix("\n") ? words : " " + words
-                    }
-                    continue
-                }
                 // Up to five seconds per file: a staged copy of a large document off a
                 // network volume is slow, and abandoning the rest of the drag is worse
                 // than waiting.
@@ -7098,12 +7081,6 @@ struct TerminalPaneContent: View {
             }
         }
         return true
-    }
-
-    private static func droppedText(_ provider: NSItemProvider) async -> String? {
-        await withCheckedContinuation { done in
-            _ = provider.loadObject(ofClass: NSString.self) { text, _ in done.resume(returning: text as? String) }
-        }
     }
 
     /// Stages a pasted FILE of any kind — a photo, a PDF, a log, a zip — as the reply's

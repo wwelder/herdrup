@@ -18,5 +18,10 @@ final class PastedTextTests: XCTestCase {
         XCTAssertFalse(PastedText.isOnlyALink("http://[not:an:ip]"))
         XCTAssertFalse(PastedText.isOnlyALink("https://example.org:65536"))
         XCTAssertTrue(PastedText.isOnlyALink("https://cdn.example.org:8443/x.png"))
+        XCTAssertFalse(PastedText.isOnlyALink("https://example.org:9223372036854775808"))
+        XCTAssertFalse(PastedText.isOnlyALink("https://256.0.0.1/a.png"))
+        XCTAssertFalse(PastedText.isOnlyALink("https://" + String(repeating: "a", count: 64) + ".com"))
+        XCTAssertTrue(PastedText.isOnlyALink("https://192.168.1.20/a.png"))
+        XCTAssertTrue(PastedText.isOnlyALink("https://xn--bcher-kva.de/a"))
     }
 }
