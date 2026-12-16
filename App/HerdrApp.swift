@@ -5293,7 +5293,7 @@ private enum PastedFile {
         if type.conforms(to: .fileURL) { return true }
         guard type.conforms(to: .data) || type.conforms(to: .package) else { return false }
         return !type.conforms(to: .text) && !type.conforms(to: .url)
-            && !type.conforms(to: .vCard) && type != .rtf && type != .flatRTFD
+            && !type.conforms(to: .vCard) && type != .rtf && type != .flatRTFD && type != .webArchive
     }
 
     /// The first attachable type on the general pasteboard, read from TYPE METADATA ONLY.
@@ -5318,20 +5318,30 @@ private enum PastedFile {
     }
 
     /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
-    /// drop): a file url, an image or a document (PDF, audio, video) is a file, even beside
-    /// its link, its path or its text; otherwise an item that loads as a string or a link
-    /// is text (a page's selection, which also carries HTML and a web archive); otherwise
-    /// other concrete bytes are a file.
+    /// drop): any file url, image or document bytes make it a file, even beside its link,
+    /// its path or its text; otherwise an item that loads as a string or a link is text (a
+    /// page's selection: text, HTML, RTF, a web archive); otherwise it is neither.
     static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
-        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-        if types.contains(where: {
-            $0.conforms(to: .fileURL) || $0.conforms(to: .image)
-                || $0.conforms(to: .pdf) || $0.conforms(to: .audiovisualContent)
-        }) { return .file }
+        if provider.registeredTypeIdentifiers.contains(where: { UTType($0).map(isAttachment) ?? false }) {
+            return .file
+        }
         if provider.canLoadObject(ofClass: NSString.self) || provider.canLoadObject(ofClass: URL.self) {
             return .text
         }
-        return types.contains(where: isAttachment) ? .file : .other
+        return .other
+    }
+
+    /// The one representation of a file item to stage, in the provider's own order
+    /// (highest fidelity first): a file url wins (a reference to the real file, whatever
+    /// else is offered beside it); then the first document type (a PDF, a ZIP, a movie),
+    /// over the previews and artwork registered as images beside it; then the first image,
+    /// a Finder icon (ICNS) only when nothing else is offered.
+    static func primaryFileType(of provider: NSItemProvider) -> UTType? {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter(isAttachment)
+        return types.first { $0.conforms(to: .fileURL) }
+            ?? types.first { !$0.conforms(to: .image) }
+            ?? types.first { $0 != .icns }
+            ?? types.first
     }
 }
 
@@ -7136,9 +7146,13 @@ struct TerminalPaneContent: View {
     private func takeReplyItems(_ providers: [NSItemProvider], textAt offset: Int?, perform: Bool,
                                 pasted: Bool = false) -> Bool {
         // One batch at a time: a second one would end the first's busy state early. Nor
-        // during a pre-filled task's delivery, which sends and clears the draft on its own.
-        guard !loadingReplyAttachment, !autoDelivering else {
-            if perform { actionNote = loadingReplyAttachment ? "Still adding the last attachments." : "Wait for the task to be sent." }
+        // while a pre-filled task waits to be delivered or a spoken message is being
+        // submitted: each sends and clears the draft on its own.
+        guard !loadingReplyAttachment, !autoDelivering, !pendingPrefill, !voiceFinishing else {
+            if perform {
+                actionNote = loadingReplyAttachment ? "Still adding the last attachments."
+                    : voiceFinishing ? "Wait for the message to be sent." : "Wait for the task to be sent."
+            }
             return false
         }
         let plan = ComposerDrop.plan(
@@ -7156,6 +7170,7 @@ struct TerminalPaneContent: View {
         loadingReplyAttachment = true
         ctrlArmed = false
         let draft = reply
+        let noteBefore = actionNote
         // ponytail: up to `maxAttachments` files load and copy at once (each size-checked
         // before its copy); serialise the loads if that disk burst ever matters.
         let batch = ReplyBatch(count: providers.count)
@@ -7174,7 +7189,8 @@ struct TerminalPaneContent: View {
         for index in plan.files { Self.stageReplyFile(providers[index], lateFallback: pasted, done: collect(index)) }
         for index in plan.texts { Self.loadReplyText(providers[index], done: collect(index)) }
         group.notify(queue: .main) {
-            finishReplyItems(batch.items.compactMap { $0 }, plan: plan, textAt: offset, in: draft)
+            finishReplyItems(batch.items.compactMap { $0 }, plan: plan, textAt: offset, in: draft,
+                             noteBefore: noteBefore)
         }
         return true
     }
@@ -7230,34 +7246,22 @@ struct TerminalPaneContent: View {
     /// in-memory item with no file representation be read as data afterwards.
     private static func stageReplyFile(_ provider: NSItemProvider, lateFallback: Bool,
                                        done: @escaping (ReplyItem?) -> Void) {
-        let types = provider.registeredTypeIdentifiers.lazy.compactMap { UTType($0) }
-        // A FILE URL WINS when the item carries one. A Finder copy of a document vends
-        // the file url AND the document's ICON (com.apple.icns, which conforms to
-        // public.image), so preferring the image staged a 288 KB icon called
-        // "photo-31ec1fb2.icns" instead of the PDF the reader copied. Any image beside a
-        // file url is derived from that file — an icon, a thumbnail, or, when the file IS
-        // an image, the same bytes under a worse name.
-        //
-        // Without a file url the item is in-memory: a screenshot, an image copied out of
-        // Safari, a PDF put on the pasteboard as data. Then an image wins over any other
-        // concrete type.
-        guard types.contains(where: { $0.conforms(to: .fileURL) }) else {
-            guard let concrete = types.first(where: { $0.conforms(to: .image) })
-                    ?? types.first(where: { PastedFile.isAttachment($0) })
-            else {
-                done(.failed(provider.suggestedName ?? "1 item"))
-                return
-            }
-            stageReplyBytes(provider, type: concrete, lateFallback: lateFallback, done: done)
+        guard let type = PastedFile.primaryFileType(of: provider) else {
+            done(.failed(provider.suggestedName ?? "1 item"))
+            return
+        }
+        guard type.conforms(to: .fileURL) else {
+            stageReplyBytes(provider, type: type, lateFallback: lateFallback, done: done)
             return
         }
 
-        // A file url is a REFERENCE, not bytes: loading it as a file representation
-        // yields a temp file containing the path text. Resolve it to the real file and
-        // copy from there, inside a security scope, because a document picked outside the
-        // app's container is only readable while that scope is open.
+        // A file url is a REFERENCE, not bytes: copy from the real file, inside a security
+        // scope, because a document from outside the app's container is only readable while
+        // that scope is open. Loaded as a URL object, the path proven on the Mac: the
+        // exact-type loaders (`loadItem`, data of public.file-url) do not resolve a
+        // pasteboard's file url. Should the load answer with a web link offered beside
+        // the file, that is refused (named in the note), never staged as text.
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            // Only a file is staged from here, never a link's or a path's text.
             guard let source = url, source.isFileURL else {
                 done(.failed(provider.suggestedName ?? "1 file"))
                 return
@@ -7340,7 +7344,7 @@ struct TerminalPaneContent: View {
 
     /// Publishes a whole drop or paste at once, in drop order, with one note for all of it.
     private func finishReplyItems(_ items: [ReplyItem], plan: ComposerDrop.Plan, textAt offset: Int?,
-                                  in draft: String) {
+                                  in draft: String, noteBefore: String?) {
         loadingReplyAttachment = false
         var skipped = plan.skipped
         var failed: [String] = []
@@ -7369,7 +7373,7 @@ struct TerminalPaneContent: View {
                 // At the drop point only in the draft it was taken from, and only between
                 // whole characters; a draft edited while the files loaded gets it at the end.
                 let utf16 = reply.utf16
-                let at = reply == draft
+                let at = utf16.elementsEqual(draft.utf16)
                     ? offset.flatMap { utf16.index(utf16.startIndex, offsetBy: $0, limitedBy: utf16.endIndex) }?
                         .samePosition(in: reply)
                     : nil
@@ -7378,7 +7382,14 @@ struct TerminalPaneContent: View {
                 skipped.append("\(texts.count) text item\(texts.count == 1 ? "" : "s") during dictation")
             }
         }
-        actionNote = ComposerDrop.note(refusal: plan.refusal, skipped: skipped)
+        // A note set while the batch loaded (a send's receipt) is newer: it stays, and
+        // this batch's note goes beside it.
+        let note = ComposerDrop.note(refusal: plan.refusal, skipped: skipped)
+        if actionNote == noteBefore {
+            actionNote = note
+        } else if let note {
+            actionNote = [actionNote, note].compactMap { $0 }.joined(separator: " ")
+        }
     }
 
     /// Whether the reply can take one more attachment; says why not in the note.
