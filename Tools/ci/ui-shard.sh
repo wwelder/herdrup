@@ -79,9 +79,9 @@ cold_booted=" "
 # readiness check of an iPad that had just been reported ready hung its whole 5m in three
 # focused iPad runs in a row (40828227115, 40834877074 with empty logs; 40839462725, whose
 # stamped log shows the hang is the first command, `simctl list devices`, and a 60 s
-# bounded `simctl list` before it timed out too). Only `simctl shutdown` takes a device
-# out of this set (settings-gram, before its iPhone round); xcodebuild reports a device
-# that died some other way.
+# bounded `simctl list` before it timed out too). A later round therefore asks only the
+# bounded service probe below, and boots again a device that it does not list as Booted
+# (a shutdown, or a CoreSimulator that restarted).
 ready_devices=" "
 # After bootstatus reports a device ready (and the screen recorder starts), CoreSimulator
 # can stop answering every simctl request for minutes on Xcode 27: the ipad shard of
@@ -91,13 +91,15 @@ ready_devices=" "
 # So an install first waits until the service answers a cheap query. Each probe is
 # bounded so a wedged one is abandoned, and the busiest processes are logged while the
 # service is silent, as the receipt of what it is busy with. Free when it answers.
+# The answer is kept in `service_devices`.
 service_settle_budget=900
+service_devices=
 wait_for_simulator_service() {
   local log="$1" start probe=0
   start=$(date +%s)
   while :; do
     probe=$((probe + 1))
-    if "$TIMEOUT_BIN" --signal=TERM --kill-after=5s 30s xcrun simctl list devices >/dev/null 2>&1; then
+    if service_devices=$("$TIMEOUT_BIN" --signal=TERM --kill-after=5s 30s xcrun simctl list devices 2>/dev/null); then
       echo "$(date -u +%FT%TZ) CoreSimulator answered after $(( $(date +%s) - start )) s ($probe probes)" | tee -a "$log"
       return 0
     fi
@@ -114,8 +116,13 @@ wait_for_simulator_service() {
 boot_simulator() {
   local udid="$1" log="$2" status=0 budget=10m
   case "$ready_devices" in *" $udid "*)
-    echo "$(date -u +%FT%TZ) $udid was ready earlier in this job: no boot, no bootstatus" | tee "$log"
-    return 0
+    echo "$(date -u +%FT%TZ) $udid was ready earlier in this job: bounded probe, no bootstatus" | tee "$log"
+    wait_for_simulator_service "$log" || return 1
+    if printf '%s\n' "$service_devices" | grep -F "($udid)" | grep -qF "(Booted)"; then
+      return 0
+    fi
+    echo "$(date -u +%FT%TZ) $udid is no longer Booted: booting it again" | tee -a "$log"
+    ready_devices="${ready_devices/ $udid / }"
     ;;
   esac
   case "$cold_booted" in *" $udid "*) budget=5m ;; esac
@@ -137,7 +144,7 @@ boot_simulator() {
     fi
     echo "$(date -u +%FT%TZ) simctl bootstatus $1 -b"
     exec xcrun simctl bootstatus "$1" -b
-  ' _ "$udid" 2>&1 | tee "$log" || status=$?
+  ' _ "$udid" 2>&1 | tee -a "$log" || status=$?
   if [ "$status" -ne 0 ]; then
     echo "::error::simulator $udid failed to become ready within $budget (exit $status); see $log"
     return 1
