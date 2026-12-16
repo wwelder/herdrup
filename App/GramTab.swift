@@ -333,7 +333,8 @@ struct GramTab: View {
 
 /// What each orchestrator's conversation has shown, for Gram's unread marks: by destination
 /// (`SavedHost.connectionKey + "/" + agent name`), the newest turn completion (herdr's clock,
-/// ms) on screen. The conversation page records it, in either layout; the sidebar reads it.
+/// ms) its chat transcript displayed (`TerminalPaneContent.onTranscriptSeen`), in either
+/// layout; the sidebar reads it.
 @MainActor
 final class OrchestratorReadMarks: ObservableObject {
     static let shared = OrchestratorReadMarks()
@@ -417,7 +418,6 @@ private struct OrchestratorPage: View {
     /// Settings' one orchestrator, not a listed tab's.
     let picksMachine: Bool
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
-    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(GramReadAloud.onKey) private var readAloud = false
     @State private var found: (client: HerdrClient, agent: AgentInfo)?
     @State private var problem: String?
@@ -431,7 +431,8 @@ private struct OrchestratorPage: View {
                                     title: found.agent.name ?? agentName,
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
-                                    onClose: { self.found = nil }, embedded: true)
+                                    onClose: { self.found = nil }, embedded: true,
+                                    onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
             } else {
                 looking
@@ -440,13 +441,6 @@ private struct OrchestratorPage: View {
         .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
         .task(id: "\(destination)/\(isActive)/\(readAloud)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
             await readReplies()
-        }
-        // Left: the replies on screen up to now were seen. One more look finds the last.
-        // ponytail: a turn that completes during that look counts as seen too.
-        .onChange(of: isActive) { was, now in
-            guard was, !now, scenePhase == .active, let client = FleetClients.shared.client(for: machine) else { return }
-            let last = found?.agent.session ?? "default"
-            Task { markSeen(try? await OrchestratorLookup.locate(agentName, on: client, last: last)?.agent) }
         }
     }
 
@@ -485,13 +479,6 @@ private struct OrchestratorPage: View {
         }
     }
 
-    /// Records the turns the page has on screen as seen: only while it is the one showing, the
-    /// app is in front and the agent's machine answers.
-    private func markSeen(_ agent: AgentInfo?) {
-        guard let agent, !agent.isUnreachable else { return }
-        OrchestratorReadMarks.shared.mark(destination, agent.lastCompletedTurn?.completedUnixMs ?? 0)
-    }
-
     /// Finds the orchestrator's pane by its agent name, and keeps finding it: an orchestrator
     /// that was restarted comes back in another pane, maybe in another session.
     private func follow() async {
@@ -507,11 +494,9 @@ private struct OrchestratorPage: View {
                     found = match
                 }
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
-                if scenePhase == .active { markSeen(match?.agent) }
             } catch {
                 if found == nil { problem = error.localizedDescription }
             }
-            // Every 15 s once found, so a reply read here is marked read soon after.
             try? await Task.sleep(nanoseconds: (found == nil ? 5 : 15) * 1_000_000_000)
         }
     }

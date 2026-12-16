@@ -5731,6 +5731,10 @@ struct TerminalPaneContent: View {
     /// is no list to go back to, so it has no back button or edge swipe, and it does not
     /// offer to close the agent.
     let embedded: Bool
+    /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
+    /// the chat is in front, the app is active and the transcript on screen is live (see
+    /// `reportTranscriptSeen`). Gram's unread marks advance from this alone.
+    let onTranscriptSeen: ((Int64) -> Void)?
     /// The page was opened with a `draft` in its reply field (see `init`).
     private let opensWithDraft: Bool
     /// The draft starts a side question to Claude (`ClaudeSideAnswer`). Its answer shows only
@@ -5930,8 +5934,9 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false) {
+         embedded: Bool = false, onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
+        self.onTranscriptSeen = onTranscriptSeen
         self.client = client
         self.paneID = paneID
         self.title = title
@@ -6321,6 +6326,11 @@ struct TerminalPaneContent: View {
             await deliverPrefillIfNeeded()
         }
         .task(id: paneID) { await adoptVirtualMic() }
+        // Gram's unread mark. Restarted whenever what is on screen changes, so the loop
+        // never reads a stale front, chat or scene state.
+        .task(id: [isForeground ? "front" : "", showingChat ? "chat" : "", scenePhase == .active ? "active" : ""]) {
+            await reportTranscriptSeen()
+        }
         // An answer that came back mid-recording is taken up when the recording ends.
         .onChange(of: replyDictating) { _, live in if !live { Task { await adoptVirtualMic() } } }
         .task(id: paneID) {
@@ -7673,6 +7683,27 @@ struct TerminalPaneContent: View {
         // The list names no session; the pane keeps the one it was opened with, so what is
         // withheld from another session's agent (`fromOtherSession`) stays withheld.
         agent = agent?.session.map(live.inSession) ?? live
+    }
+
+    /// Reports to `onTranscriptSeen` what the chat has shown, every 15 s while it is shown.
+    /// A completion herdr listed BEFORE the transcript was read is in that transcript, so
+    /// once the read lands live (not the page kept from the last launch, not a failure)
+    /// that completion has been on screen. Nothing is reported for an unreachable agent,
+    /// and nothing when the page is left: only what was shown counts.
+    // ponytail: "shown" is the chat's page, not the reader's scroll position.
+    private func reportTranscriptSeen() async {
+        guard let onTranscriptSeen, isForeground, showingChat, scenePhase == .active else { return }
+        while !Task.isCancelled {
+            if let listed = try? await client.agentList().first(where: { $0.paneID == paneID }),
+               !listed.isUnreachable, let done = listed.lastCompletedTurn?.completedUnixMs {
+                await chatModel.refresh(client: client)
+                let store = chatModel.store
+                if !Task.isCancelled, store.loaded, !store.isShowingCached, store.lastError == nil {
+                    onTranscriptSeen(done)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
     }
 
     /// One prompt-only delivery attempt for a pending pre-fill. The tested
