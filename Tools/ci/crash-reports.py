@@ -32,7 +32,7 @@ RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 def classify(path):
     try:
         with open(path, "rb") as f:
-            head = f.read(65536).decode("utf-8", "replace")
+            head = f.read().decode("utf-8", "replace")  # whole file: a .diag's every line counts
     except OSError as e:
         return "red", f"unreadable: {e.strerror}"
     if path.endswith(".ips"):

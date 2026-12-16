@@ -43,6 +43,7 @@ cases = {
     report("object-name.ips", json.dumps({"app_name": {"a": 1}, "platform": 7}) + "\n{}\n"): "red",
     report("two-actions.diag", "Command: Herdr\nEvent: cpu usage\nAction taken: none\nAction taken: Process killed\n"): "red",
     report("two-events.diag", "Command: x\nEvent: disk writes\nEvent: something new\nAction taken: none\n"): "red",
+    report("late-action.diag", "Command: Herdr\nEvent: cpu usage\nAction taken: none\n" + "x" * 70000 + "\nAction taken: Process killed\n"): "red",
     report("Herdr-1.crash", "Process: Herdr\n"): "red",
     report("something.txt", "x"): "red",
     os.path.join(d, "missing.ips"): "red",
