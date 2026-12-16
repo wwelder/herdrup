@@ -326,6 +326,7 @@ final class ChatUXSmokeTests: XCTestCase {
             chat.swipeUp(velocity: .slow)
         }
         XCTAssertTrue(reply.isHittable, "\(reply.frame)")
+        reply.waitForSettledFrame()
         let replyInk = Self.brightest(reply.frame, in: XCUIScreen.main.screenshot().image, app: app)
         let replyHeight = reply.frame.height
         XCTAssertGreaterThan(replyInk, 0.85, "A reply line is drawn in the primary ink")
@@ -360,9 +361,20 @@ final class ChatUXSmokeTests: XCTestCase {
         }
         record(app, "Expanded thought box")
 
-        let shot = XCUIScreen.main.screenshot().image
-        for (name, element) in [("bold lead", lead), ("text", paragraph), ("list item", item), ("inline code", code)] {
-            let value = Self.brightest(element.frame, in: shot, app: app)
+        // The drag leaves the chat decelerating for a moment: frames read while it still moves
+        // do not match a screenshot taken a moment later (main run 49833715993 measured a blank
+        // band, 0.068, under the paragraph). Measure once the frames hold still across the shot.
+        let elements = [("bold lead", lead), ("text", paragraph), ("list item", item), ("inline code", code)]
+        var frames: [CGRect] = []
+        var shot = UIImage()
+        for _ in 0..<5 {
+            lead.waitForSettledFrame()
+            frames = elements.map { $0.1.frame }
+            shot = XCUIScreen.main.screenshot().image
+            if elements.map({ $0.1.frame }) == frames { break }
+        }
+        for ((name, _), frame) in zip(elements, frames) {
+            let value = Self.brightest(frame, in: shot, app: app)
             XCTAssertLessThan(value, 0.75, "A thought's \(name) must be in the secondary ink, not white (\(value))")
             XCTAssertGreaterThan(value, 0.5, "A thought's \(name) must stay readable (\(value))")
         }
