@@ -154,6 +154,9 @@ jobs:
 
       - name: Record native runner capacity
         run: |
+          # The job's start, for the crash-report check at the end: any report newer than this
+          # was written during the job.
+          touch "$RUNNER_TEMP/job-start"
           printf 'Runner: %s; environment: %s; OS: %s\n' "${RUNNER_NAME:-unknown}" "${RUNNER_ENVIRONMENT:-unknown}" "${RUNNER_OS:-unknown}"
           df -Pk "$GITHUB_WORKSPACE"
 
@@ -332,6 +335,33 @@ jobs:
             xcrun xcresulttool export attachments --path "$bundle" \
               --output-path "${bundle%.xcresult}-attachments"
           done
+
+      - name: Fail on any crash report
+        # ANY CRASH REPORT MAKES THE JOB RED, whatever xcodebuild returned: XCTest can
+        # relaunch a crashed app and still pass the test. Counts every .ips or .crash attached
+        # to a result bundle (exported above) and every one written on this Mac during the
+        # job, of any process; copies the Mac's into TestReceipts/crash-reports for upload.
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/job-start" ]; then
+            echo "::error::no job-start marker; cannot tell which crash reports are this job's"
+            exit 1
+          fi
+          mkdir -p TestReceipts/crash-reports
+          reports="$HOME/Library/Logs/DiagnosticReports"
+          if [ -d "$reports" ]; then
+            find "$reports" -type f \( -name '*.ips' -o -name '*.crash' \) -newer "$RUNNER_TEMP/job-start" \
+              -exec cp {} TestReceipts/crash-reports/ \;
+          fi
+          found=$(find TestReceipts -type f \( -name '*.ips' -o -name '*.crash' \) | sort)
+          if [ -n "$found" ]; then
+            echo "$found" | while read -r report; do echo "::error::crash report: $report"; done
+            { echo "### Crash reports (the job fails on any)"; echo "$found" | sed 's/^/- /'; } \
+              >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "no crash reports"
 
       - name: Upload terminal receipts and first-failure diagnostics
         if: always()

@@ -73,6 +73,11 @@ struct ScreenPixels {
 
     /// How many pixels inside `rect` (in points) are within `tolerance` per channel of `hex`.
     func count(_ hex: UInt32, in rect: CGRect, tolerance: Int = 14) -> Int {
+        // A null rect (an element's frame intersected with a window it is outside of) has
+        // infinite coordinates; converting them to Int traps and takes the whole test runner
+        // down (iPad ChatUX, CI 49737973027). It holds no pixels.
+        guard !rect.isNull, rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite,
+              rect.maxY.isFinite else { return 0 }
         let r = Int((hex >> 16) & 0xFF), g = Int((hex >> 8) & 0xFF), b = Int(hex & 0xFF)
         let x0 = max(0, Int(rect.minX * scale)), x1 = min(width, Int(rect.maxX * scale))
         let y0 = max(0, Int(rect.minY * scale)), y1 = min(height, Int(rect.maxY * scale))

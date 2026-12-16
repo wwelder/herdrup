@@ -206,6 +206,25 @@ install_app_under_test() {
   echo "$(date -u +%FT%TZ) installed in $(( $(date +%s) - start )) s" | tee -a "$log"
 }
 
+# require_passed_result BUNDLE: an exit 0 counts only with a readable result that records at
+# least one passed test and no failed one; a missing or unreadable bundle fails the round.
+require_passed_result() {
+  local summary
+  if ! summary=$("$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
+      xcrun xcresulttool get test-results summary --path "$1" 2>/dev/null); then
+    echo "::error::no readable result in $1"
+    return 1
+  fi
+  python3 -c '
+import json, sys
+data = json.loads(sys.argv[2])
+if data.get("result") != "Passed" or data.get("failedTests") != 0 or not data.get("passedTests"):
+    print("::error::%s: result %r, %r passed, %r failed" % (sys.argv[1], data.get("result"),
+          data.get("passedTests"), data.get("failedTests")))
+    sys.exit(1)
+' "$1" "$summary"
+}
+
 # Prints one -only-testing argument per failed test case in an .xcresult. A runner that
 # crashes while bootstrapping is recorded as a failed "Test Case" named like
 # "HerdrUITests-Runner (21391) encountered an error" (run 40728450580, iPhoneStatusMotion);
@@ -253,7 +272,7 @@ run_suite() {
   # The first case's result and time is the first real XCTest launch after install.
   grep -m1 -E "^Test Case '.*' (passed|failed|skipped) \(" "TestReceipts/$label-first.log" \
     | sed 's/^/first test after install: /' >>"TestReceipts/$label-install.log" || true
-  [ "$status" -eq 0 ] && return 0
+  [ "$status" -eq 0 ] && { require_passed_result "TestReceipts/$label-first.xcresult"; return; }
   stop_recording
   if [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; then
     # A timeout is a failure on its own evidence; a rerun would spend the budget again.
@@ -389,6 +408,7 @@ PY
           CODE_SIGNING_ALLOWED=NO 2>&1 | tee "../../TestReceipts/$label-diagnostic.log" >/dev/null || true
       exit 1
     fi
+    require_passed_result "../../TestReceipts/$label-first.xcresult"
   )
 }
 
