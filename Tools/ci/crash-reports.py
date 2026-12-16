@@ -8,11 +8,17 @@ Fail-closed: a file is only listed when it is
     (main run 49833715993) whatever the app does; or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
-    was left running; not a crash.
+    was left running; not a crash; or
+  - in the system's report folder (SYSTEM_REPORTS; simulator processes report to the
+    runner user's), a host ExcUserFault_*.ips whose header says platform 1 (macOS) and
+    is_simulated 1 (a fault report: the process was not terminated), or a host
+    JetsamEvent-*.ips with bug_type 298 and no platform other than macOS (the
+    host's memory-pressure snapshot; a kill that matters shows as a failed result).
 Anything else, an unreadable file or one this cannot parse, is red. A new daemon is
 red until named here in a PR.
 """
 import json
+import os
 import sys
 
 SIMULATOR_DAEMONS = {
@@ -24,9 +30,28 @@ SIMULATOR_DAEMONS = {
     "intelligencetasksd",
     "searchd",
     "webbookmarksd",
+    # Killed when the job's stop step shuts the simulator down and they miss the SIGTERM
+    # timeout (EXC_CRASH SIGKILL, XPC_EXIT_REASON_SIGTERM_TIMEOUT; main run 49858196360).
+    "dtdeviceinfod",
+    "logd",
+    "nsurlsessiond",
 }
 IOS_SIMULATOR = 7
+MACOS = 1
+SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
+
+
+def from_macos(header, need_platform):
+    """The header positively says macOS: an integer platform 1 (required, or if present)
+    and an os_version that starts with "macOS "."""
+    if "platform" in header:
+        if type(header["platform"]) is not int or header["platform"] != MACOS:
+            return False
+    elif need_platform:
+        return False
+    os_version = header.get("os_version")
+    return isinstance(os_version, str) and os_version.startswith("macOS ")
 
 
 def classify(path):
@@ -45,6 +70,14 @@ def classify(path):
         name = header.get("app_name") or header.get("name")
         if not isinstance(name, str):
             name = repr(name)
+        base = os.path.basename(path)
+        on_host = path.startswith(SYSTEM_REPORTS)
+        if (on_host and base.startswith("ExcUserFault_") and from_macos(header, need_platform=True)
+                and type(header.get("is_simulated")) is int and header["is_simulated"] == 1):
+            return "listed", f"host fault report, process not terminated: {name}"
+        if (on_host and base.startswith("JetsamEvent-") and header.get("bug_type") == "298"
+                and from_macos(header, need_platform=False)):
+            return "listed", "host memory-pressure report (JetsamEvent)"
         if header.get("platform") == IOS_SIMULATOR and name in SIMULATOR_DAEMONS:
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"

@@ -18,6 +18,18 @@ def report(name, text):
     return path
 
 
+# The system's report folder, as the sorter sees it: a separate temp folder here.
+sysdir = tempfile.mkdtemp()
+cr.SYSTEM_REPORTS = sysdir + "/"
+
+
+def host(name, text):
+    path = os.path.join(sysdir, name)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
 def ips(app, platform, bug="309"):
     return json.dumps({"app_name": app, "platform": platform, "bug_type": bug}) + "\n{\"procPath\":\"x\"}\n"
 
@@ -26,6 +38,25 @@ diag = "Date/Time:        2026-12-16 15:36:53.803 +0000\nCommand:          SimRe
 cases = {
     report("intelligencetasksd-1.ips", ips("intelligencetasksd", 7)): "listed",
     report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
+    report("logd-1.ips", ips("logd", 7)): "listed",
+    report("logd-host.ips", ips("logd", 1)): "red",
+    host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
+    host("ExcUserFault_Herdr-1.ips", json.dumps({"app_name": "Herdr", "platform": 7, "bug_type": "309"}) + "\n{}\n"): "red",
+    host("ExcUserFault_Herdr-2.ips", json.dumps({"is_simulated": 1, "app_name": "Herdr", "platform": 7}) + "\n{}\n"): "red",   # a simulator one
+    report("ExcUserFault_x-3.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",          # user folder
+    host("ExcUserFault_x-2.ips", json.dumps({"is_simulated": True, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",
+    host("JetsamEvent-1.ips", json.dumps({"bug_type": "298", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
+    host("JetsamEvent-3.ips", json.dumps({"bug_type": "298", "platform": 7}) + "\n{}\n"): "red",          # a simulator one
+    report("JetsamEvent-4.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",                       # user folder
+    host("ExcUserFault_x-4.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": True, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
+    host("ExcUserFault_x-5.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",                 # no os_version
+    host("JetsamEvent-5.ips", json.dumps({"bug_type": "298", "os_version": "iPhone OS 18.0"}) + "\n{}\n"): "red",
+    host("JetsamEvent-6.ips", json.dumps({"bug_type": "298", "platform": True, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
+    host("JetsamEvent-7.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",                                                    # no os_version
+    host("JetsamEvent-8.ips", json.dumps({"bug_type": "298", "platform": 1, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "listed",
+    host("JetsamEvent-9.ips", json.dumps({"bug_type": "298", "platform": None, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
+    host("JetsamEvent-2.ips", json.dumps({"bug_type": "309", "app_name": "Herdr"}) + "\n{}\n"): "red",
+    host("Herdr-JetsamEvent-1.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",
     report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
     report("Herdr-1.ips", ips("Herdr", 7)): "red",                     # our app
     report("HerdrUITests-Runner-1.ips", ips("HerdrUITests-Runner", 7)): "red",
