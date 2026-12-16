@@ -42,6 +42,18 @@ SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 
 
+def from_macos(header, need_platform):
+    """The header positively says macOS: an integer platform 1 (required, or if present)
+    and an os_version that starts with "macOS "."""
+    platform = header.get("platform")
+    if platform is None and need_platform:
+        return False
+    if platform is not None and (type(platform) is not int or platform != MACOS):
+        return False
+    os_version = header.get("os_version")
+    return isinstance(os_version, str) and os_version.startswith("macOS ")
+
+
 def classify(path):
     try:
         with open(path, "rb") as f:
@@ -60,11 +72,11 @@ def classify(path):
             name = repr(name)
         base = os.path.basename(path)
         on_host = path.startswith(SYSTEM_REPORTS)
-        if (on_host and base.startswith("ExcUserFault_") and header.get("platform") == MACOS
+        if (on_host and base.startswith("ExcUserFault_") and from_macos(header, need_platform=True)
                 and type(header.get("is_simulated")) is int and header["is_simulated"] == 1):
             return "listed", f"host fault report, process not terminated: {name}"
         if (on_host and base.startswith("JetsamEvent-") and header.get("bug_type") == "298"
-                and header.get("platform", MACOS) == MACOS):
+                and from_macos(header, need_platform=False)):
             return "listed", "host memory-pressure report (JetsamEvent)"
         if header.get("platform") == IOS_SIMULATOR and name in SIMULATOR_DAEMONS:
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"

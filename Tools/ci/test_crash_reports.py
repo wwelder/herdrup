@@ -40,14 +40,20 @@ cases = {
     report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
     report("logd-1.ips", ips("logd", 7)): "listed",
     report("logd-host.ips", ips("logd", 1)): "red",
-    host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309"}) + "\n{}\n"): "listed",
+    host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
     host("ExcUserFault_Herdr-1.ips", json.dumps({"app_name": "Herdr", "platform": 7, "bug_type": "309"}) + "\n{}\n"): "red",
     host("ExcUserFault_Herdr-2.ips", json.dumps({"is_simulated": 1, "app_name": "Herdr", "platform": 7}) + "\n{}\n"): "red",   # a simulator one
     report("ExcUserFault_x-3.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",          # user folder
     host("ExcUserFault_x-2.ips", json.dumps({"is_simulated": True, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",
-    host("JetsamEvent-1.ips", json.dumps({"bug_type": "298", "os_version": "macOS 27.0.1"}) + "\n{}\n"): "listed",
+    host("JetsamEvent-1.ips", json.dumps({"bug_type": "298", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
     host("JetsamEvent-3.ips", json.dumps({"bug_type": "298", "platform": 7}) + "\n{}\n"): "red",          # a simulator one
     report("JetsamEvent-4.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",                       # user folder
+    host("ExcUserFault_x-4.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": True, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
+    host("ExcUserFault_x-5.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",                 # no os_version
+    host("JetsamEvent-5.ips", json.dumps({"bug_type": "298", "os_version": "iPhone OS 18.0"}) + "\n{}\n"): "red",
+    host("JetsamEvent-6.ips", json.dumps({"bug_type": "298", "platform": True, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",
+    host("JetsamEvent-7.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",                                                    # no os_version
+    host("JetsamEvent-8.ips", json.dumps({"bug_type": "298", "platform": 1, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "listed",
     host("JetsamEvent-2.ips", json.dumps({"bug_type": "309", "app_name": "Herdr"}) + "\n{}\n"): "red",
     host("Herdr-JetsamEvent-1.ips", json.dumps({"bug_type": "298"}) + "\n{}\n"): "red",
     report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
