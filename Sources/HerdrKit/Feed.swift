@@ -107,6 +107,11 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     public let question: FeedQuestion?
     public let receipt: FeedReceipt?
     public let wake: FeedWake?
+    /// The images herdr holds for the card's question (`feed.ask_images`), as `feed.list`
+    /// gives them, each read when well formed. A card's own `images` field is publisher data
+    /// and is never read: a herdr that does not list them shows none.
+    public var heldImages: [FeedImage] { images?.images ?? [] }
+    fileprivate let images: HeldImages?
 
     /// The file as a herdr without receipts lists it.
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
@@ -116,7 +121,7 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
 
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
                 read: Bool? = nil, state: FeedState?, question: FeedQuestion? = nil,
-                receipt: FeedReceipt? = nil, wake: FeedWake? = nil) {
+                receipt: FeedReceipt? = nil, wake: FeedWake? = nil, images: [FeedImage]? = nil) {
         self.source = source
         self.id = id
         self.card = card
@@ -127,6 +132,7 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
         self.question = question
         self.receipt = receipt
         self.wake = wake
+        self.images = images.map(HeldImages.init)
     }
 }
 
@@ -225,6 +231,20 @@ public struct FeedLinkMatch: Equatable, Sendable {
 /// An image a card shows (`herdr feed ask --image`), stored on the card's machine. The app
 /// fetches it from that machine alone (`HerdrClient.feedImage`), never from the web, and
 /// shows it only when its bytes hash to `sha256`.
+/// `feed.list`'s images of a card: the well-formed entries, the rest dropped, never failing
+/// the card.
+fileprivate struct HeldImages: Decodable, Sendable, Equatable {
+    let images: [FeedImage]
+    init(_ images: [FeedImage]) { self.images = images }
+    init(from decoder: Decoder) {
+        images = ((try? [Entry](from: decoder)) ?? []).compactMap(\.image)
+    }
+    private struct Entry: Decodable {
+        let image: FeedImage?
+        init(from decoder: Decoder) { image = try? FeedImage(from: decoder) }
+    }
+}
+
 public struct FeedImage: Codable, Sendable, Hashable {
     public let sha256: String
     public let mime: String
@@ -241,7 +261,7 @@ public struct FeedImage: Codable, Sendable, Hashable {
     /// For Quick Look, which tells a file's type by its extension.
     public var fileExtension: String { Self.extensions[mime] ?? "img" }
 
-    /// A card's `images`, as far as they are well formed: a sha256, an image type herdr
+    /// A card's images as herdr lists them, as far as they are well formed: a sha256, an image type herdr
     /// stores, a size within its limit.
     static func valid(_ listed: [FeedImage]) -> [FeedImage] {
         var seen = Set<String>()
@@ -388,7 +408,7 @@ public enum FeedCards {
             expires: card.expires.flatMap(parseDate), outcome: card.outcome, reply: reply, machine: machine,
             asker: card.asker?.value, read: file.read, state: file.state, question: file.question,
             receipt: file.receipt, wake: file.wake, problem: file.error)
-        let images = FeedImage.valid((card.images?.value ?? []).compactMap(\.value))
+        let images = FeedImage.valid(file.heldImages)
         entry.images = images.isEmpty ? nil : images
         return entry
     }
@@ -533,7 +553,6 @@ public enum FeedCards {
         let expires: String?
         let outcome: String?
         let asker: Lenient<FeedAsker>?
-        let images: Lenient<[Lenient<FeedImage>]>?
     }
 
     /// A field read when it is well formed and dropped when it is not, so that a card with
