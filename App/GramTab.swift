@@ -454,32 +454,36 @@ private struct OrchestratorPage: View {
         }
     }
 
-    /// While the speaker is on and the page is shown, every 3 s: the turns the agent finished
-    /// since the last look, whose final answers go to `GramReadAloud`. What the conversation
-    /// held when this began is not read.
+    /// While the speaker is on and the page is shown: each turn the agent finishes from now
+    /// on, its final answer read by `GramReadAloud`. Every 3 s it asks whether a turn ended,
+    /// and then reads the newest turns, so an answer is read whole, once. The page owns what
+    /// is read until this ends.
     private func readReplies() async {
         guard readAloud, isActive, let found else { return }
-        let target = found.agent.paneID
-        GramReadAloud.shared.listen(to: destination)
-        var replies: FinishedReplies?
-        var cursor: String?
+        let reader = GramReadAloud.shared
+        let owner = reader.listen()
+        defer { reader.release(owner) }
+        let since = UInt64(Date().timeIntervalSince1970 * 1000)
+        var read = Set<String>()
+        var looked: Int64?
         while !Task.isCancelled {
             do {
-                if let after = cursor, var known = replies {
-                    let page = try await found.client.agentTranscript(target: target, after: after)
-                    for reply in known.take(page.entries) { GramReadAloud.shared.say(reply, for: destination) }
-                    replies = known
-                    cursor = page.after ?? after
-                } else {
-                    let page = try await found.client.agentTranscript(target: target, limit: 1, cache: false)
-                    replies = FinishedReplies(baseline: page.entries)
-                    cursor = page.after
+                let agent = try await found.client.agentList().first { $0.paneID == found.agent.paneID }
+                let done = agent?.lastCompletedTurn?.completedUnixMs ?? 0
+                if done != looked {
+                    let page = try await found.client.agentTranscript(target: found.agent.paneID, limit: 3, cache: false)
+                    try Task.checkCancellation()
+                    for turn in FinishedReplies.turns(in: page.entries, since: since, excluding: read) {
+                        read.insert(turn.turnEnd)
+                        reader.say(turn.answer, owner: owner)
+                    }
+                    looked = done
                 }
-            } catch AgentTranscriptError.cursorExpired {
-                // ponytail: starts over from now, so a turn that ended in the gap is not read.
-                cursor = nil
+            } catch AgentTranscriptError.unsupported {
+                reader.unavailable(owner)
+                return
             } catch {
-                // Tried again at the next look, from the same cursor.
+                // Asked again at the next look; `looked` moves only after a read.
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }

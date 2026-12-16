@@ -238,6 +238,7 @@ final class SpeechDictator: ObservableObject {
             return
         }
 
+        takeMic()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: .duckOthers)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -332,6 +333,7 @@ final class SpeechDictator: ObservableObject {
 
     /// Starts the mic and hands `onChunk` its audio as 16 kHz mono s16le, on the audio thread.
     private func tapPCM(_ onChunk: @escaping @Sendable (Data) -> Void) throws {
+        takeMic()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: .duckOthers)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -383,6 +385,18 @@ final class SpeechDictator: ObservableObject {
         task?.cancel()
         task = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        Self.micHolders.remove(self)
+    }
+
+    /// The dictators that hold the mic, from taking the audio session to letting it go. Weak,
+    /// so one that goes away while recording does not hold it on.
+    private static let micHolders = NSHashTable<SpeechDictator>.weakObjects()
+    /// Some dictation has the mic: Gram's speaker does not play meanwhile.
+    static var micInUse: Bool { !micHolders.allObjects.isEmpty }
+
+    private func takeMic() {
+        Self.micHolders.add(self)
+        GramReadAloud.shared.micTaken()
     }
 
     private func teardown() {

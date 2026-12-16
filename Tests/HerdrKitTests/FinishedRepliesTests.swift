@@ -2,25 +2,28 @@ import XCTest
 @testable import HerdrKit
 
 final class FinishedRepliesTests: XCTestCase {
-    private func reply(_ id: String, _ text: String, final: Bool = true) -> TranscriptEntry {
-        TranscriptEntry(id: id, tsMs: 0, kind: .reply(text: text, final: final))
+    private func user(_ id: String, at ms: UInt64) -> TranscriptEntry {
+        TranscriptEntry(id: id, tsMs: ms, kind: .user(text: "go", author: .owner))
     }
-    private func end(_ id: String) -> TranscriptEntry {
-        TranscriptEntry(id: id, tsMs: 0, kind: .turnEnd(status: .done, error: nil))
+    private func reply(_ id: String, _ text: String, final: Bool = true, at ms: UInt64) -> TranscriptEntry {
+        TranscriptEntry(id: id, tsMs: ms, kind: .reply(text: text, final: final))
+    }
+    private func end(_ id: String, _ status: TranscriptTurnEndStatus = .done, at ms: UInt64) -> TranscriptEntry {
+        TranscriptEntry(id: id, tsMs: ms, kind: .turnEnd(status: status, error: nil))
     }
 
-    func testEachFinalAnswerIsReadOnceWhenItsTurnEnds() {
-        var replies = FinishedReplies(baseline: [reply("old", "Old answer."), end("e0")])
-        // What was there before listening, repeated, is not new.
-        XCTAssertEqual(replies.take([reply("old", "Old answer."), end("e0")]), [])
-        // A mid-task update is never read; the final answer waits for its turn's end.
-        XCTAssertEqual(replies.take([reply("u1", "Looking…", final: false), reply("a1", "Half")]), [])
-        XCTAssertEqual(replies.take([reply("a1", "Half done."), end("e1")]), ["Half done."])
-        XCTAssertEqual(replies.take([reply("a1", "Half done."), end("e1")]), [], "read twice")
-        // Two turns between two reads: both, in order.
-        XCTAssertEqual(replies.take([reply("a2", "Two."), end("e2"), reply("a3", "Three."), end("e3")]),
-                       ["Two.", "Three."])
-        // An old turn's end coming back does not cut a turn still running short.
-        XCTAssertEqual(replies.take([reply("a4", "Four"), end("e3")]), [])
+    func testTheTurnsThatEndedSinceListeningBeganEachOnce() {
+        let page = [
+            user("u0", at: 10), reply("a0", "Before.", at: 20), end("e0", at: 30),          // ended before
+            user("u1", at: 100), reply("m1", "Looking…", final: false, at: 110),
+            reply("a1", "One.", at: 120), end("e1", at: 130),
+            user("u2", at: 140), reply("a2", "Stopped.", at: 150), end("e2", .aborted, at: 160),
+            user("u3", at: 170), reply("m3", "Only an update", final: false, at: 180), end("e3", at: 190),
+            user("u4", at: 200), reply("a4", "Four.", at: 210), end("e4", at: 220),
+            user("u5", at: 230), reply("a5", "Still writing", at: 240),                      // not ended
+        ]
+        let turns = FinishedReplies.turns(in: page, since: 50, excluding: [])
+        XCTAssertEqual(turns.map(\.answer), ["One.", "Four."])
+        XCTAssertEqual(FinishedReplies.turns(in: page, since: 50, excluding: ["e1"]).map(\.answer), ["Four."])
     }
 }

@@ -34,7 +34,8 @@ used = time.monotonic()
 # Held while the container starts or stops, so a stop never cuts into a start or a request.
 starting = threading.Lock()
 active = 0  # requests being answered; changed under `starting`
-deadline = 0.0  # when the load under way is given up; shared by everyone waiting on it
+attempts = 0  # loads finished so far, and whether the last one worked: a caller that waited
+last_ok = True  # on someone else's attempt takes its outcome instead of trying again
 
 
 def docker(*args):
@@ -61,29 +62,41 @@ def state():
 
 
 def load():
-    """Starts the container if it is stopped and waits until the model answers. False when
-    the container stopped, or the model did not answer within LOAD_LIMIT of the start."""
-    global used, deadline
+    """Starts the container if it is stopped and waits until the model answers. One attempt
+    at a time: who waited on another's attempt takes its outcome, so no caller waits longer
+    than LOAD_LIMIT. A failed attempt stops the container, so the next caller starts afresh."""
+    global used, attempts, last_ok
     used = time.monotonic()
+    before = attempts
     with starting:
         if healthy():
             return True
+        if attempts != before:
+            return last_ok and healthy()
+        last_ok = attempt()
+        if not last_ok and running():
+            docker("stop", "-t", "30", CONTAINER)
+        attempts += 1  # counted once it is over, so who waited on it sees it changed
+        return last_ok
+
+
+def attempt():
+    """One load, under `starting`."""
+    if not running():
+        started = docker("start", CONTAINER)
+        if started.returncode != 0:
+            print(f"docker start failed: {started.stderr.strip()}", file=sys.stderr, flush=True)
+            return False
+    deadline = time.monotonic() + LOAD_LIMIT
+    while time.monotonic() < deadline:
+        if healthy():
+            return True
         if not running():
-            started = docker("start", CONTAINER)
-            if started.returncode != 0:
-                print(f"docker start failed: {started.stderr.strip()}", file=sys.stderr, flush=True)
-                return False
-            deadline = time.monotonic() + LOAD_LIMIT
-        elif not deadline:  # started before this service was
-            deadline = time.monotonic() + LOAD_LIMIT
-        while time.monotonic() < deadline:
-            if healthy():
-                return True
-            if not running():
-                print("the container stopped while loading", file=sys.stderr, flush=True)
-                return False
-            time.sleep(1)
-        return False
+            print("the container stopped while loading", file=sys.stderr, flush=True)
+            return False
+        time.sleep(1)
+    print(f"the model did not answer within {LOAD_LIMIT} s", file=sys.stderr, flush=True)
+    return False
 
 
 def admit():
@@ -101,14 +114,12 @@ def leave():
 
 
 def stop_when_idle():
-    global deadline
     while True:
         time.sleep(min(60, IDLE))
         with starting:
             if active or time.monotonic() - used < IDLE or not running():
                 continue
             stopped = docker("stop", "-t", "30", CONTAINER)
-            deadline = 0.0
         if stopped.returncode == 0:
             print("stopped after idle", file=sys.stderr, flush=True)
         else:
@@ -172,20 +183,22 @@ class Handler(BaseHTTPRequestHandler):
 
 def demo():
     """`speak-warm.py --check`, with a stand-in for Docker: a request in flight is never
-    stopped under it, an idle model is, and a container that dies while loading fails the
-    wait at once instead of after LOAD_LIMIT."""
-    global IDLE, docker, healthy
-    box = {"running": False, "stops": 0, "dies": False}
+    stopped under it, an idle model is, a container that dies while loading fails at once,
+    and one that never answers is stopped at LOAD_LIMIT, with whoever waited on that attempt
+    told at the same time instead of trying again."""
+    global IDLE, LOAD_LIMIT, docker, healthy
+    box = {"running": False, "stops": 0, "start": "works"}
 
     def fake(*args):
         if args[0] == "start":
-            box["running"] = not box["dies"]
+            box["running"] = box["start"] != "dies"
         elif args[0] == "stop":
             box["running"] = False
             box["stops"] += 1
         return subprocess.CompletedProcess(args, 0, "true" if box["running"] else "false", "")
 
-    docker, healthy, IDLE = fake, lambda: box["running"], 1
+    docker, IDLE, LOAD_LIMIT = fake, 1, 2
+    healthy = lambda: box["running"] and box["start"] == "works"
     threading.Thread(target=stop_when_idle, daemon=True).start()
     admit()
     assert load(), "the model did not load"
@@ -194,9 +207,21 @@ def demo():
     leave()
     time.sleep(2.5)
     assert not box["running"] and box["stops"] == 1, "not stopped when idle"
-    box["dies"] = True
+
+    box["start"] = "dies"
     began = time.monotonic()
-    assert not load() and time.monotonic() - began < 2, "waited on a container that died"
+    assert not load() and time.monotonic() - began < 1, "waited on a container that died"
+
+    box["start"] = "hangs"
+    first = threading.Thread(target=load)
+    first.start()
+    time.sleep(0.2)
+    began = time.monotonic()
+    assert not load(), "a load that never answered worked"
+    waited = time.monotonic() - began
+    first.join()
+    assert waited < LOAD_LIMIT + 0.5, f"waited {waited:.1f} s: tried again after the first attempt"
+    assert not box["running"], "a container that never answered was left running"
     print("ok")
 
 

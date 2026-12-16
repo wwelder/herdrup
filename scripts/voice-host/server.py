@@ -15,7 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
-from faster_whisper import WhisperModel
+from faster_whisper import WhisperModel, download_model
 
 PORT = int(os.environ.get("HERDRUP_STT_PORT", "8178"))
 MODEL = os.environ.get("HERDRUP_STT_MODEL", "large-v3-turbo")
@@ -50,6 +50,13 @@ def load():
             print(f"GPU unavailable ({error}); transcribing on the CPU", file=sys.stderr, flush=True)
             model = WhisperModel(MODEL, device="cpu", compute_type="int8")
     return model
+
+
+def fetch():
+    try:
+        download_model(MODEL)
+    except Exception as error:  # offline: the first clip tries again
+        print(f"model download failed: {error}", file=sys.stderr, flush=True)
 
 
 def unload_when_idle():
@@ -200,5 +207,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
         demo()
     else:
+        # The model is loaded at the first clip; its files are fetched now (the service's own
+        # HERDRUP_STT_MODEL), so that clip does not wait for a download.
+        threading.Thread(target=fetch, daemon=True).start()
         threading.Thread(target=unload_when_idle, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

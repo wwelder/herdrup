@@ -1,35 +1,29 @@
-/// Which final answers in an agent's transcript are new, for Gram's speaker: each one once,
-/// in order, when its turn ends. Fed the entries `agent.transcript` returns with an `after`
-/// cursor, which repeats an entry that changed (a reply still being written).
-public struct FinishedReplies: Sendable {
-    private var seen: Set<String>
-    private var pending: [(id: String, text: String)] = []
-
-    /// `baseline` is what the conversation held when listening began: none of it is new.
-    public init(baseline: [TranscriptEntry]) {
-        seen = Set(baseline.map(\.id))
-    }
-
-    /// The final answers of the turns that ended in `entries`.
-    public mutating func take(_ entries: [TranscriptEntry]) -> [String] {
-        var finished: [String] = []
-        for entry in entries where !seen.contains(entry.id) {
+/// The finished turns in a page of an agent's transcript, for Gram's speaker: each turn that
+/// ended `done` at or after `since` and is not in `read`, with its final answer. Read from a
+/// page fetched after the turn ended, so the answer is whole; an aborted or failed turn, or
+/// one without a final answer, is not read.
+public enum FinishedReplies {
+    // ponytail: `since` is the phone's clock against the machine's `ts_ms`; a turn that ends
+    // within the clocks' skew of the speaker being switched on may be read or not.
+    public static func turns(in entries: [TranscriptEntry], since: UInt64, excluding read: Set<String>)
+        -> [(turnEnd: String, answer: String)] {
+        var answer: String?
+        var turns: [(turnEnd: String, answer: String)] = []
+        for entry in entries {
             switch entry.kind {
+            case .user:
+                answer = nil
             case .reply(let text, true):
-                if let index = pending.firstIndex(where: { $0.id == entry.id }) {
-                    pending[index].text = text
-                } else {
-                    pending.append((entry.id, text))
+                answer = text
+            case .turnEnd(let status, _):
+                if status == .done, entry.tsMs >= since, !read.contains(entry.id), let answer {
+                    turns.append((entry.id, answer))
                 }
-            case .turnEnd:
-                seen.insert(entry.id)
-                seen.formUnion(pending.map(\.id))
-                finished += pending.map(\.text)
-                pending = []
+                answer = nil
             default:
                 continue
             }
         }
-        return finished
+        return turns
     }
 }

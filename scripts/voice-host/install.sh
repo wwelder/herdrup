@@ -9,8 +9,6 @@ mkdir -p "$dir" "$HOME/.local/bin" "$HOME/.config/systemd/user"
 cp "$here/server.py" "$dir/server.py"
 [ -x "$dir/.venv/bin/python" ] || uv venv --python 3.12 "$dir/.venv"
 uv pip install --python "$dir/.venv/bin/python" faster-whisper nvidia-cublas-cu12 'nvidia-cudnn-cu12>=9,<10'
-# The model is loaded at the first clip; download it now so that clip does not wait for it.
-"$dir/.venv/bin/python" -c "import sys; from faster_whisper import download_model; download_model(sys.argv[1])" "${HERDRUP_STT_MODEL:-large-v3-turbo}"
 install -m 755 "$here/herdrup-transcribe" "$HOME/.local/bin/herdrup-transcribe"
 cp "$here/herdrup-stt.service" "$HOME/.config/systemd/user/herdrup-stt.service"
 systemctl --user daemon-reload

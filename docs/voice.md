@@ -44,7 +44,8 @@ loginctl show-user "$USER" -p Linger   # must say yes, or: sudo loginctl enable-
 
 It installs `~/.local/share/herdrup-stt/` (the server and its venv),
 `~/.local/bin/herdrup-transcribe` and `~/.config/systemd/user/herdrup-stt.service`, enabled,
-so it starts at boot. It downloads the model (1.6 GB) into `~/.cache/huggingface`. With an NVIDIA GPU it takes about 2.3 GB of it while loaded; without
+so it starts at boot. At each start it fetches the model it is set to (1.6 GB) into
+`~/.cache/huggingface` if it is not there yet. With an NVIDIA GPU it takes about 2.3 GB of it while loaded; without
 one, or when the GPU is full, it runs on the CPU.
 
 Check it:

@@ -6973,7 +6973,6 @@ struct TerminalPaneContent: View {
                     .fixedSize()
                     .disabled(sending || autoDelivering)
                     .onChange(of: replyDictating) { _, now in
-                        GramReadAloud.shared.micBusy = now
                         if now {
                             replyBeforeDictation = reply
                             sendWhenWordsLand = false

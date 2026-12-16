@@ -6,6 +6,9 @@ import SwiftUI
 /// aloud, by the saved machine that speaks (`herdrup-speak` over SSH, docs/voice.md), and
 /// a dictation the owner stops is sent. Turning it on starts loading the voice, which takes
 /// minutes after a quiet half hour, so it is usually ready by the time a reply comes.
+///
+/// The page on screen owns what is read: `listen()` makes it the owner, and when its watcher
+/// ends (another page, Gram left, the speaker off) `release` drops its queue and playback.
 @MainActor
 final class GramReadAloud: ObservableObject {
     static let shared = GramReadAloud()
@@ -16,16 +19,12 @@ final class GramReadAloud: ObservableObject {
     /// Why the last reply was not read, until the next one is.
     @Published private(set) var note: String?
     @Published private(set) var speaking = false
-    /// A composer is recording: a reply waits for it, and playing stops so the mic has the
-    /// audio session to itself.
-    var micBusy = false {
-        didSet { if micBusy { player?.stop() } }
-    }
-    /// Bumped by `stop` and by another conversation: work from before ends at its next step.
+    private var owner: UUID?
+    /// Bumped whenever queued work is dropped: work from before ends at its next step.
     private var generation = 0
-    private var conversation: String?
     /// The replies queued, oldest first; each waits for the one before.
     private var queue: [Task<Void, Never>] = []
+    private var warming: Task<Void, Never>?
     private var player: AVAudioPlayer?
 
     var isOn: Bool { UserDefaults.standard.bool(forKey: Self.onKey) }
@@ -33,19 +32,40 @@ final class GramReadAloud: ObservableObject {
     func set(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.onKey)
         note = nil
-        if on { warm() } else { stop() }
+        warming?.cancel()
+        warming = nil
+        if on { warm() } else { drop() }
     }
 
-    /// The page for `conversation` reads replies from now on; another one's stop.
-    func listen(to conversation: String) {
-        if conversation != self.conversation { stop() }
-        self.conversation = conversation
+    /// The page calling this reads replies from now on; the owner before it is dropped.
+    func listen() -> UUID {
+        drop()
+        let token = UUID()
+        owner = token
+        return token
     }
 
-    /// Reads `reply` (Markdown) after anything already queued for the same conversation.
-    func say(_ reply: String, for conversation: String) {
+    /// The watcher of `token` ended: what it queued is dropped, unless another took over.
+    func release(_ token: UUID) {
+        guard owner == token else { return }
+        drop()
+        owner = nil
+    }
+
+    /// The conversation of `token` has no transcript to read replies from.
+    func unavailable(_ token: UUID) {
+        if owner == token { note = "This orchestrator's replies can't be read aloud: its agent has no transcript." }
+    }
+
+    /// A dictation took the mic: the reply playing stops, and the next waits for the mic.
+    func micTaken() {
+        player?.stop()
+    }
+
+    /// Reads `reply` (Markdown) after anything `token` already queued.
+    func say(_ reply: String, owner token: UUID) {
         let text = SpeakableText.from(reply)
-        guard isOn, conversation == self.conversation, !text.isEmpty else { return }
+        guard isOn, owner == token, !text.isEmpty else { return }
         let generation = self.generation
         let before = queue.last
         queue.append(Task {
@@ -55,11 +75,16 @@ final class GramReadAloud: ObservableObject {
             speaking = true
             defer { if self.generation == generation { speaking = false } }
             do {
-                let audio = try await speak(text)
+                guard let speaker = try await speaker() else {
+                    if self.generation == generation { note = Self.noSpeaker }
+                    return
+                }
+                // The text goes out only while this reply is still wanted.
                 guard self.generation == generation else { return }
-                guard let audio else { note = Self.noSpeaker; return }
+                let audio = try await speaker.speak(text)
+                guard self.generation == generation, let audio else { return }
                 note = nil
-                while micBusy {
+                while SpeechDictator.micInUse {
                     try await Task.sleep(nanoseconds: 300_000_000)
                 }
                 guard self.generation == generation else { return }
@@ -73,7 +98,8 @@ final class GramReadAloud: ObservableObject {
         })
     }
 
-    func stop() {
+    /// Drops every queued and playing reply.
+    private func drop() {
         generation += 1
         queue.forEach { $0.cancel() }
         queue = []
@@ -83,11 +109,10 @@ final class GramReadAloud: ObservableObject {
 
     /// Starts loading the voice on the machine that speaks.
     private func warm() {
-        let generation = self.generation
-        Task {
+        warming = Task {
             let found: Result<HerdrClient?, Error>
             do { found = .success(try await speaker()) } catch { found = .failure(error) }
-            guard self.generation == generation, isOn else { return }
+            guard !Task.isCancelled, isOn else { return }
             switch found {
             case .success(nil): note = Self.noSpeaker
             case .failure(let error): note = error.localizedDescription
@@ -98,15 +123,9 @@ final class GramReadAloud: ObservableObject {
 
     private static let noSpeaker = "None of your machines reads aloud yet. Set one up with scripts/speak-host/install.sh from the herdrup repo."
 
-    /// `text` as WAV from the machine that speaks, nil when none does. The text goes only to
-    /// a machine that has just answered as a speaker.
-    private func speak(_ text: String) async throws -> Data? {
-        guard let client = try await speaker() else { return nil }
-        return try await client.speak(text)
-    }
-
     /// The saved machine that speaks, found with `herdrup-speak --warm`, which carries no
     /// text and starts loading the voice: the one that spoke last first, then every other.
+    /// A reply's text goes only to the machine this returns.
     // ponytail: one after another, like VoiceTranscriber: a saved machine that is switched off
     // holds the first use up until its SSH timeout.
     private func speaker() async throws -> HerdrClient? {
@@ -140,7 +159,7 @@ final class GramReadAloud: ObservableObject {
         try? session.setCategory(.playback, mode: .spokenAudio)
         try? session.setActive(true)
         // The mic may have taken the session meanwhile; it is then the mic's to end.
-        defer { if !micBusy { try? session.setActive(false, options: .notifyOthersOnDeactivation) } }
+        defer { if !SpeechDictator.micInUse { try? session.setActive(false, options: .notifyOthersOnDeactivation) } }
         let player = try AVAudioPlayer(data: audio)
         self.player = player
         player.play()
