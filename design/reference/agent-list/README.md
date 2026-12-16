@@ -35,7 +35,7 @@ These are pixel-exact screenshots of herdrup's Agents home on iPad, in landscape
    gh run download <run-id> -R jerryfane/herdrup -n terminal-test-results-focused -D /tmp/refs
    ```
 
-   The PNGs and their `.json` conditions are in `/tmp/refs/TestReceipts/iPadDesktopReference-first-attachments/` and `/tmp/refs/TestReceipts/iPad11DesktopReference-first-attachments/`. Each folder's `manifest.json` (written by `xcresulttool`) maps an exported file to its attachment name, `ref-<device>-<state>.png` or `.json`. The status-bar override that was used is in `TestReceipts/iPad*DesktopReference-status-bar.txt`.
+   The PNGs and their `.json` conditions are in `/tmp/refs/TestReceipts/iPadDesktopReference-first-attachments/` and `/tmp/refs/TestReceipts/iPad11DesktopReference-first-attachments/`. A case that failed and passed on its one retry (listed in `TestReceipts/FLAKES.txt`) has its captures in the matching `*DesktopReference-retry-attachments/` instead; take each reference from the attempt that passed. Each folder's `manifest.json` (written by `xcresulttool`) maps an exported file to its attachment name, `ref-<device>-<state>.png` or `.json`. The status-bar override that was used is in `TestReceipts/iPad*DesktopReference-status-bar.txt`.
 
 3. Copy each `ref-*.png` here under its attachment name. Recompress losslessly with `zopflipng` (the `zopfli` Python package's `zopfli.png.optimize`), which keeps the decoded pixels identical and saves about 25%. Rebuild `manifest.json` from the `.json` conditions, the status-bar receipts and each PNG's `sha256sum`, and set `herdrupCommit` to the head the run built. Look at every picture before committing it.
 

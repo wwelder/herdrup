@@ -271,8 +271,8 @@ SIM_TMP=$(mktemp -d)
 # A FAILED TEST GETS ONE RETRY (orchestrator's decision for the fork, 2026-12-16, as upstream
 # 69b1c4d8 and 0ae60fd2 did; this rerun used to be diagnostics only, "the failure stands").
 # Exactly the round's failed Class/method cases run once more on the same device. The round
-# passes only if the first run's failure is nothing but those cases (no test-runner error
-# outside a Class/method case, no issue that mentions a crash, no crash report of the app)
+# passes only if the first run's failures are exactly those cases (no test-runner error, no
+# failed case the selection missed), no issue mentions a crash, no crash report may be the app's,
 # and the retry exits 0, records every one of them as passed and no other case as anything
 # else, and attaches no crash report of the app. Each such case is a flake: a `<label>
 # <Class/method>` line in TestReceipts/FLAKES.txt, a ::warning:: and a line in the job
@@ -314,8 +314,8 @@ retry_failed_tests() {
   if ! "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 xcrun xcresulttool get test-results tests \
       --path "TestReceipts/$label-first.xcresult" >"$first_tests" 2>>"$verdicts"; then
     verdict="cannot read the first run's result bundle"
-  elif ! python3 "$XCRESULT_TESTS" no-runner-error "$first_tests" >>"$verdicts" 2>&1; then
-    verdict="the first run's record does not show only test-case failures"
+  elif ! python3 "$XCRESULT_TESTS" failures-are "$first_tests" "${selectors[@]}" >>"$verdicts" 2>&1; then
+    verdict="the first run's failures are not exactly the retried test cases"
   elif ! python3 "$XCRESULT_TESTS" no-crash-issues "TestReceipts/$label-first.xcresult" >>"$verdicts" 2>&1; then
     verdict="the first run's issues mention a crash or cannot be read"
   elif [ -z "$bundle_id" ]; then

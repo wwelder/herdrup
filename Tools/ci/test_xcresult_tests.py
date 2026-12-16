@@ -154,12 +154,12 @@ class XcresultTests(unittest.TestCase):
             self.assertEqual(run("xcresult-tests.py", ["no-app-crash", directory, herdr])[0], 1)
             self.assertEqual(run("xcresult-tests.py", ["no-app-crash", directory + "/missing", herdr])[0], 1)
             self.assertEqual(run("xcresult-tests.py", ["no-app-crash", directory, ""])[0], 1)
-            # An exception: a header that is JSON but no object.
+            # A header that is JSON but no object names no bundle: it may be the app's.
             with open(os.path.join(directory, "c.ips"), "w") as report:
                 report.write("[1]\n")
             code, out, _ = run("xcresult-tests.py", ["no-app-crash", directory, herdr])
             self.assertEqual(code, 1)
-            self.assertIn("AttributeError", out)
+            self.assertIn("names no bundleID", out)
 
     def json_file(self, text):
         handle, path = tempfile.mkstemp(suffix=".json")
@@ -224,6 +224,45 @@ class XcresultTests(unittest.TestCase):
         self.assertEqual(all_passed('{"testNodes": [{"children": ["x"]}]}', one), 1)
 
 
+
+    def test_failures_are_needs_every_failure_retried_and_nothing_else(self):
+        def write(text):
+            handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            handle.write(text)
+            handle.close()
+            self.addCleanup(os.unlink, handle.name)
+            return handle.name
+        a, b = "-only-testing:HerdrUITests/A/testA", "-only-testing:HerdrUITests/B/testB"
+        two = write(bundle([("A", "testA", "Failed", ["x"]), ("B", "testB", "Failed", ["y"]),
+                            ("C", "testC", "Passed", [])]))
+        self.assertEqual(run("xcresult-tests.py", ["failures-are", two, a, b])[0], 0)
+        code, out, _ = run("xcresult-tests.py", ["failures-are", two, a])
+        self.assertEqual(code, 1)
+        self.assertIn("HerdrUITests/B/testB failed and is not retried", out)
+        self.assertEqual(run("xcresult-tests.py", ["failures-are", two, a, b,
+                                                   "-only-testing:HerdrUITests/C/testC"])[0], 1)
+        # Review of the fork's port: a failed case under a suite with no test bundle above it
+        # is not a selector failed-tests prints, and must keep the failure.
+        stray = json.loads(bundle([("A", "testA", "Failed", ["x"])]))
+        stray["testNodes"].append({"nodeType": "Test Suite", "name": "B", "children": [{
+            "nodeType": "Test Case", "name": "testB()", "nodeIdentifier": "B/testB()", "result": "Failed"}]})
+        code, out, _ = run("xcresult-tests.py", ["failures-are", write(json.dumps(stray)), a])
+        self.assertEqual(code, 1)
+        self.assertIn("None/B/testB failed and is not retried", out)
+        runner = write(bundle([("A", "testA", "Failed", ["x"]),
+                               ("HerdrUITests", "HerdrUITests-Runner (21391) encountered an error", "Failed", [])]))
+        self.assertEqual(run("xcresult-tests.py", ["failures-are", runner, a])[0], 1)
+        none = write(bundle([("A", "testA", "Passed", [])]))
+        self.assertEqual(run("xcresult-tests.py", ["failures-are", none, a])[0], 1)
+        self.assertEqual(run("xcresult-tests.py", ["failures-are", "/no/such.json", a])[0], 1)
+
+    def test_a_crash_report_naming_no_bundle_may_be_the_apps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "c.ips"), "w") as report:
+                report.write(json.dumps({"app_name": "Herdr"}) + "\n{}\n")
+            code, out, _ = run("xcresult-tests.py", ["no-app-crash", directory, "inc.simcast.herdrup"])
+            self.assertEqual(code, 1)
+            self.assertIn("names no bundleID", out)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,10 @@ read an unreadable bundle or a Python exception as clean.
       Exits 0 only when the bundle's database records failed test cases and no issue
       recorded against one of them mentions a crash.
 
+  xcresult-tests.py failures-are BUNDLE_JSON_FILE SELECTOR...
+      Exits 0 only when the bundle's failed test cases are exactly the SELECTORs: every
+      failure is a Bundle/Class/method case the retry runs, and nothing else is selected.
+
   xcresult-tests.py all-passed BUNDLE_JSON_FILE SELECTOR...
       Exits 0 only when every -only-testing:Bundle/Class/method SELECTOR is recorded as a
       passed test case and no test case has any other result.
@@ -209,7 +213,10 @@ def no_app_crash(directory, bundle_id):
             print("unreadable crash report %s (%s): it may be the app's" % (report, error))
             verdict = 1
             continue
-        if header.get("bundleID") == bundle_id:
+        if not isinstance(header, dict) or not header.get("bundleID"):
+            print("crash report %s names no bundleID: it may be the app's" % report)
+            verdict = 1
+        elif header.get("bundleID") == bundle_id:
             print("crash report of %s: %s" % (bundle_id, report))
             verdict = 1
     return verdict
@@ -260,6 +267,25 @@ def no_runner_error(path):
 
 
 CRASH = re.compile(r"crash", re.I)
+
+
+def failures_are(path, selectors):
+    """0 only when the failed cases in path are exactly the selected ones: a failure that the
+    retry would not run (a runner error, a case outside a test bundle) or a selector for a case
+    that did not fail keeps the failure."""
+    data = load_file(path)
+    if data is None:
+        return 1
+    failed = {case for case, result in test_cases(data) if result == "Failed"}
+    selected = {selector.removeprefix("-only-testing:") for selector in selectors}
+    if not failed:
+        print("%s records no failed test case" % path)
+        return 1
+    for case in sorted(failed - selected):
+        print("first run: %s failed and is not retried" % case)
+    for case in sorted(selected - failed):
+        print("retry selects %s, which did not fail" % case)
+    return 1 if failed != selected else 0
 
 
 def no_crash_issues(bundle):
@@ -317,6 +343,8 @@ def main(argv):
         return infra_only(argv[2])
     if command == "no-app-crash" and len(argv) == 4:
         return no_app_crash(argv[2], argv[3])
+    if command == "failures-are" and len(argv) >= 4:
+        return failures_are(argv[2], argv[3:])
     if command == "no-runner-error" and len(argv) == 3:
         return no_runner_error(argv[2])
     if command == "no-crash-issues" and len(argv) == 3:

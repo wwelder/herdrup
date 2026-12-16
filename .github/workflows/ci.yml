@@ -73,9 +73,6 @@ jobs:
       - name: Test vendored SwiftTerm core
         run: swift test --package-path Vendor/SwiftTerm
 
-      - name: Test the UI shards' retry gates (Tools/ci/xcresult-tests.py)
-        run: python3 Tools/ci/test_xcresult_tests.py
-
 
   # The shipped symbol font is a PRIVATE-USE-ONLY SUBSET of the upstream Nerd Fonts
   # artifact, because no cascade ordering can be right while the font also maps 14
@@ -110,6 +107,10 @@ jobs:
       # App/Generated/DesignTokens.swift is written from design/tokens.json (shared with
       # Herdrup Desktop) by Tools/tokens/generate.py. Regenerate it and fail if the
       # committed copy differs, so the JSON and the Swift the app builds cannot drift.
+      - name: Test the UI shards' retry gates (Tools/ci/xcresult-tests.py)
+        # Here, not in the Swift job: its swift container has no Python.
+        run: python3 Tools/ci/test_xcresult_tests.py
+
       - name: Verify the design tokens are generated
         run: |
           set -euo pipefail
