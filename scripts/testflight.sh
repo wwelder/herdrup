@@ -31,6 +31,38 @@
 # Upload requires the App Store Connect app record for inc.simcast.herdrup to exist.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Files the build writes take the caller's umask, and codesign writes
+# _CodeSignature/CodeResources with it. Under umask 077 the Mac .pkg then carried an
+# owner-only CodeResources and Apple rejected the build (ITMS-90255, build
+# 20261216211758): the installer installs it as root, so the app could not verify
+# its own signature.
+umask 022
+
+# Fails on any file or folder under $1 that other users cannot read or enter (ITMS-90255).
+# `awk 'NR<=20'` caps the listing but reads it all: `head` would end the pipe early
+# (SIGPIPE under pipefail) and the script would exit before printing anything.
+require_readable() {
+  local bad
+  bad=$(find "$1" \( -type f ! -perm -004 \) -o \( -type d ! -perm -005 \) | awk 'NR<=20')
+  [ -z "$bad" ] || { echo "error: not readable by other users (ITMS-90255):" >&2; echo "$bad" >&2; exit 1; }
+}
+
+# The same for a built .pkg: every path in its payload's bill of materials, folders
+# needing read AND enter. A package whose bill of materials cannot be read fails.
+require_readable_pkg() {
+  local tmp bom modes bad="" count=0
+  tmp=$(mktemp -d)
+  pkgutil --expand "$1" "$tmp/x" || { rm -rf "$tmp"; echo "error: cannot expand $1" >&2; exit 1; }
+  while IFS= read -r bom; do
+    modes=$(lsbom -p Mf "$bom" 2>/dev/null) || modes=""
+    [ -n "$modes" ] || { rm -rf "$tmp"; echo "error: cannot read the bill of materials $bom" >&2; exit 1; }
+    count=$((count + 1))
+    bad+=$(printf '%s\n' "$modes" | awk '/^d/ ? $1 !~ /^d......r.x/ : $1 !~ /^.......r/')$'\n'
+  done < <(find "$tmp/x" -name Bom)
+  rm -rf "$tmp"
+  [ "$count" -gt 0 ] || { echo "error: no bill of materials in $1" >&2; exit 1; }
+  [ -z "${bad//[$'\n']/}" ] || { echo "error: $1 installs files other users cannot read (ITMS-90255):" >&2; printf '%s' "$bad" | awk 'NF && ++n<=20' >&2; exit 1; }
+}
 
 SCHEME="${SCHEME:-Herdr}"
 CONFIG="${CONFIG:-Release}"
@@ -78,6 +110,11 @@ xcodebuild archive \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   -allowProvisioningUpdates
 
+# Export signs and packages from the archive: its products must be readable by all.
+# A file's mode is not part of its code signature, so this does not invalidate it.
+chmod -R u+rwX,go+rX "$ARCHIVE/Products"
+require_readable "$ARCHIVE/Products"
+
 if [ "$UPLOAD" = "1" ]; then
   echo "==> export + upload via the signed-in Xcode account"
   xcodebuild -exportArchive \
@@ -95,6 +132,7 @@ else
     -allowProvisioningUpdates
   IPA="$(find "$EXPORT_DIR" -maxdepth 1 \( -name '*.ipa' -o -name '*.pkg' \) 2>/dev/null | head -1 || true)"
   [ -n "$IPA" ] || { echo "error: no .ipa or .pkg produced in $EXPORT_DIR" >&2; exit 1; }
+  case "$IPA" in *.pkg) require_readable_pkg "$IPA" ;; esac
   echo "==> archived + exported: $IPA (build $BUILD_NUMBER)"
   echo "    Set TESTFLIGHT_UPLOAD=1 to upload. Upload needs the App Store Connect"
   echo "    app record for inc.simcast.herdrup."
