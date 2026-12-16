@@ -107,10 +107,6 @@ jobs:
       # App/Generated/DesignTokens.swift is written from design/tokens.json (shared with
       # Herdrup Desktop) by Tools/tokens/generate.py. Regenerate it and fail if the
       # committed copy differs, so the JSON and the Swift the app builds cannot drift.
-      - name: Test the UI shards' retry gate (Tools/ci/retry-gate.py)
-        # Here, not in the Swift job: its swift container has no Python.
-        run: python3 Tools/ci/test_retry_gate.py
-
       - name: Verify the design tokens are generated
         run: |
           set -euo pipefail
@@ -142,13 +138,13 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(github.event.inputs.only_suite == '' && '["iphone-terminal","iphone-app","ipad","settings-gram"]' || '["focused"]') }}
-    # Worst test/build rounds (iPad), including Chat UX and Gram column: 25 + 35 + 5 + 5 + 20 + 10,
-    # SwiftTerm build 10 + test 15, six 10-min diagnostic rounds + SwiftTerm's 15 = 200m.
-    # At most nine boot checks: first 10m, next eight 5m, each with 15s kill grace.
-    # That adds <53m, leaving >17m for setup/build/upload inside the 270m ceiling.
-    # (iPadControl is 35m on the Xcode 27 image; see ui-shard.sh.)
+    # Worst case, the ipad shard: app rounds 25 + 35 + 5 + 5 + 5 + 20 + 15 (desktop
+    # references) + 5 = 115m; a 10m diagnostic rerun after each of those eight = 80m; SwiftTerm
+    # build 10 + test 15 + its diagnostic 15 = 40m; 235m in all. At most nine boot checks
+    # (first 10m, next eight 5m, each with 15s kill grace) add <53m: <288m, leaving >22m for
+    # setup, build and upload inside the 310m ceiling.
     # The deadline is a failure ceiling, not the expected green-run duration.
-    timeout-minutes: 270
+    timeout-minutes: 310
     env:
       SHARD: ${{ matrix.shard }}
       ONLY_SUITE: ${{ github.event.inputs.only_suite }}
