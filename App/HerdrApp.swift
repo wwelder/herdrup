@@ -5833,6 +5833,10 @@ struct TerminalPaneContent: View {
     /// overwritten by the next partial) and suppresses the ctrl-chord interception (so a
     /// single-char dictation partial can't be misread as a control chord).
     @State private var replyDictating = false
+    /// The field when the mic started, so a dictation that added nothing sends nothing.
+    @State private var replyBeforeDictation = ""
+    /// Gram's speaker (`GramReadAloud`): on, dictated words go out without a tap on Send.
+    @AppStorage(GramReadAloud.onKey) private var readAloud = false
     /// Bumped to stop the mic (`MicButton.stopToken`).
     @State private var voiceStopToken = 0
     /// Between a send while Claude has the mic and the submit: the mic is a spinner while
@@ -6962,6 +6966,15 @@ struct TerminalPaneContent: View {
                           stopToken: voiceStopToken, finishing: voiceFinishing)
                     .fixedSize()
                     .disabled(sending || autoDelivering)
+                    .onChange(of: replyDictating) { was, now in
+                        if now {
+                            replyBeforeDictation = reply
+                        } else if was, embedded, readAloud, agentVoice == nil,
+                                  reply != replyBeforeDictation, canSend {
+                            // A spoken conversation with the orchestrator: the words land, then go.
+                            sendTapped()
+                        }
+                    }
                 if !hasReplyContent && !agentVoiceLive {
                     SavedPromptsMenu(onSelect: usePrompt)
                         .disabled(sending || autoDelivering || replyDictating)

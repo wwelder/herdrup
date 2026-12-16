@@ -730,6 +730,46 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return stdout
     }
 
+    /// Speaks `text` on this machine (`herdrup-speak`, docs/voice.md), or with nil text only
+    /// starts loading its voice model (`--warm`). The text rides in the command as base64.
+    static func speakCommand(_ text: String?) throws -> String {
+        var command = "/bin/sh -c '"
+            + #"PATH="$HOME/.local/bin:/usr/bin:/bin:$PATH"; command -v herdrup-speak >/dev/null || exit 127; "#
+        guard let text else { return command + "exec herdrup-speak --warm'" }
+        command += #"IFS=; printf %s "$*" | base64 -d | herdrup-speak' sh"#
+        appendPayloadWords(Data(text.utf8).base64EncodedString(), to: &command)
+        guard command.utf8.count <= maxCommandBytes else {
+            throw TransportError.requestTooLarge(bytes: command.utf8.count, max: maxCommandBytes)
+        }
+        return command
+    }
+
+    /// `text` spoken as WAV audio, or nil when this machine does not speak. With nil text the
+    /// voice model only starts loading, and the answer is empty. Waits while the model loads
+    /// (minutes after a quiet half hour); cancelling the task ends it.
+    public func speak(_ text: String?) async throws -> Data? {
+        let output = try await backend.execute(try Self.speakCommand(text))
+        var stdout = Data(), stderr = Data()
+        do {
+            for try await chunk in output {
+                switch chunk {
+                case .stdout(let bytes):
+                    stdout.append(contentsOf: bytes.readableBytesView)
+                    guard stdout.count <= 32 * 1024 * 1024 else {
+                        throw TransportError.machineCommandFailed(stderr: "The spoken reply is too long to play.")
+                    }
+                case .stderr(let bytes):
+                    if stderr.count < 4096 { stderr.append(contentsOf: bytes.readableBytesView) }
+                }
+            }
+        } catch let failure as RemoteExitError {
+            if failure.remoteExitCode == 127 { return nil }
+            let note = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw TransportError.machineCommandFailed(stderr: note.isEmpty ? "Speech failed (exit \(failure.remoteExitCode))." : note)
+        }
+        return stdout
+    }
+
     /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
     public func writeBoardOrder(_ order: Data) async throws {
         let output = try await backend.execute(try Self.boardOrderCommand(order))

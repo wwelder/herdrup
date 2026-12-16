@@ -680,6 +680,12 @@ public actor HerdrClient {
         try await (transport as? CitadelTransport)?.transcribe(pcm: pcm)
     }
 
+    /// `text` spoken on this machine as WAV audio, or nil when it does not speak
+    /// (`CitadelTransport.speakCommand`). Nil text only starts loading its voice model.
+    public func speak(_ text: String?) async throws -> Data? {
+        try await (transport as? CitadelTransport)?.speak(text)
+    }
+
     struct RegisterDeviceParams: Encodable {
         let deviceToken: String
         let platform: String

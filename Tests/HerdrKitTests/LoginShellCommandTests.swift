@@ -182,6 +182,26 @@ final class LoginShellCommandTests: XCTestCase {
         }
     }
 
+    func testSpeechIsAskedForUnderEveryInstalledLoginShell() throws {
+        let files = FileManager.default
+        let bin = home.appendingPathComponent(".local/bin")
+        let speaker = bin.appendingPathComponent("herdrup-speak")
+        // Stands in for the speaking host: says what it was asked, and how.
+        let fake = "#!/bin/sh\nif [ \"$1\" = --warm ]; then printf warm; else printf 'said:'; cat; fi\n"
+        let text = "It's \"done\" $(id) `id` \\ 好的，已经合并。\nSecond line."
+        for shell in Self.installedShells() {
+            try? files.removeItem(at: bin)
+            XCTAssertEqual(try run(shell, CitadelTransport.speakCommand(text), path: emptyPath).status, 127, shell.name)
+            try files.createDirectory(at: bin, withIntermediateDirectories: true)
+            try Data(fake.utf8).write(to: speaker)
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: speaker.path)
+            let said = try run(shell, CitadelTransport.speakCommand(text), path: emptyPath)
+            XCTAssertEqual(said.status, 0, "\(shell.name): \(said.stderr)")
+            XCTAssertEqual(said.stdout, "said:" + text, shell.name)
+            XCTAssertEqual(try run(shell, CitadelTransport.speakCommand(nil), path: emptyPath).stdout, "warm", shell.name)
+        }
+    }
+
     // MARK: - helpers
 
     private struct Shell { let name: String; let path: String }

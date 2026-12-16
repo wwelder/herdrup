@@ -4,6 +4,7 @@
 Listens on 127.0.0.1 only. The app reaches it through `herdrup-transcribe` over the SSH
 connection it already has, so nothing new is open on the network.
 """
+import gc
 import os
 import select
 import socket
@@ -29,14 +30,40 @@ VOCABULARY = os.environ.get(
 PROMPTS = {"zh": f"以下是普通话的句子，夹杂英文技术词汇，比如 {VOCABULARY}。"}
 DEFAULT_PROMPT = f"Notes for coding agents: {VOCABULARY}."
 MAX_BYTES = 32_000 * 600  # ten minutes of audio
+# Seconds the model stays in memory after its last job. It is loaded by the first job after
+# that (a few seconds), so the GPU is free while nobody dictates.
+IDLE = int(os.environ.get("HERDRUP_STT_IDLE", "1800"))
 
-try:
-    model = WhisperModel(MODEL, device="cuda", compute_type="float16")
-except Exception as error:  # no GPU, or it is full
-    print(f"GPU unavailable ({error}); transcribing on the CPU", file=sys.stderr, flush=True)
-    model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+model = None
+used = time.monotonic()
 # ponytail: one transcription at a time; one owner dictates one clip at a time.
 lock = threading.Lock()
+
+
+def load():
+    """The model, loaded if it is not. Called with `lock` held."""
+    global model
+    if model is None:
+        try:
+            model = WhisperModel(MODEL, device="cuda", compute_type="float16")
+        except Exception as error:  # no GPU, or it is full
+            print(f"GPU unavailable ({error}); transcribing on the CPU", file=sys.stderr, flush=True)
+            model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+    return model
+
+
+def unload_when_idle():
+    """Drops the model IDLE seconds after the last job, which frees its GPU memory."""
+    # ponytail: the process keeps its CUDA context (about 0.4 GB on r2's 4090) after the
+    # model goes. Run the model in a child process if that much ever matters.
+    global model
+    while True:
+        time.sleep(min(60, IDLE))
+        with lock:
+            if model is not None and time.monotonic() - used >= IDLE:
+                model = None
+                gc.collect()
+                print("unloaded after idle", file=sys.stderr, flush=True)
 
 
 def transcribe(pcm: bytes, gone=lambda: False):
@@ -54,9 +81,11 @@ def transcribe(pcm: bytes, gone=lambda: False):
     while not lock.acquire(timeout=0.2):
         if gone():
             return None
+    global used
     try:
         if gone():
             return None
+        model = load()
         language = None
         if LANGUAGES:
             _, _, scores = model.detect_language(audio)
@@ -75,6 +104,7 @@ def transcribe(pcm: bytes, gone=lambda: False):
                 return None
         return "".join(words).strip()
     finally:
+        used = time.monotonic()
         lock.release()
 
 
@@ -88,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self.reply(200, f"ok {MODEL}\n")
+        self.reply(200, f"ok {MODEL} {'loaded' if model is not None else 'unloaded'}\n")
 
     def gone(self) -> bool:
         """The client hung up. It sends nothing after its request, so anything to read on
@@ -170,4 +200,5 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
         demo()
     else:
+        threading.Thread(target=unload_when_idle, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

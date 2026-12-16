@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""herdrup's spoken replies: stdin is text, stdout is WAV audio.
+
+The app runs this over SSH on the machine that speaks (docs/voice.md). `--warm` starts
+loading the voice model and returns at once, so it is ready by the time a reply comes.
+The first reply after a quiet half hour waits for the model to load (about 3.5 minutes).
+"""
+import http.client
+import os
+import socket
+import sys
+
+PORT = int(os.environ.get("HERDRUP_TTS_PORT", "8094"))
+
+
+def fail(status, note):
+    print(note, file=sys.stderr)
+    sys.exit(status)
+
+
+def main():
+    warm = sys.argv[1:] == ["--warm"]
+    body = b"" if warm else sys.stdin.buffer.read()
+    service = http.client.HTTPConnection("127.0.0.1", PORT, timeout=900)
+    try:
+        service.request("POST", "/warm" if warm else "/speak", body=body,
+                        headers={"Content-Type": "text/plain; charset=utf-8"})
+        response = service.getresponse()
+        data = response.read()
+    except ConnectionRefusedError:
+        fail(7, f"The speech service is not running on {socket.gethostname()}. Start it with: systemctl --user start herdrup-speak")
+    except (OSError, http.client.HTTPException) as error:
+        fail(1, f"Speech failed on {socket.gethostname()}: {error}")
+    if response.status >= 300:
+        fail(22, data.decode("utf-8", "replace").strip())
+    sys.stdout.buffer.write(data)
+
+
+if __name__ == "__main__":
+    main()
