@@ -17,7 +17,8 @@ final class GramSidebarTests: XCTestCase {
         XCTAssertTrue(minimise.waitForExistence(timeout: 15), "the home opens with its sidebar")
 
         app.buttons["Gram"].firstMatch.tap()
-        sleep(1)
+        XCTAssertTrue(app.descendants(matching: .any)["gram-orchestrators"].waitForExistence(timeout: 5),
+                      "the column lists Gram's orchestrators")
         XCTAssertTrue(minimise.exists, "Gram keeps the column")
         XCTAssertFalse(app.buttons["Expand sidebar"].firstMatch.exists, "no rail")
         attach(app, "1-gram-with-sidebar")

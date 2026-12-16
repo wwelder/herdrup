@@ -492,24 +492,28 @@ struct GramMachinePicker: View {
     }
 }
 
-/// Gram's sidebar on a wide layout (iPad, Mac): one row per orchestrator, with its machine,
-/// what it is doing and for how long, and a dot when it finished a turn since you last had it
-/// open. The row picked is the conversation in the detail column (`GramTab`, without pills).
+/// Gram's sidebar on a wide layout (regular width: iPad, Mac): one row per orchestrator, with its
+/// machine, what it is doing and for how long, and a dot when it finished a turn since you last
+/// had it open. The row picked is the conversation in the detail column (`GramTab`, no pills).
 struct GramOrchestratorList: View {
     @ObservedObject private var saved = SavedHostsStore.shared
     @ObservedObject private var store = OrchestratorTabsStore.shared
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(OrchestratorPreference.agentKey) private var agentName = OrchestratorPreference.defaultAgent
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
-    /// What each row's agent was doing at the last look, by row name; nil while not running.
-    @State private var agents: [String: AgentInfo?] = [:]
-    /// Rows whose last look failed (machine unreachable, herdr not answering).
-    @State private var unreachable: Set<String> = []
+    /// The last look at each destination (`Row.key`).
+    @State private var looks: [String: Look] = [:]
     @State private var now = Date()
-    /// When each conversation was last open here (ms), by `Row.key`: a turn completed after
-    /// it is unread.
+    /// The newest turn completion (herdr's clock, ms) each destination's conversation was open
+    /// for, by `Row.key`. A later completion is unread.
     @State private var seen: [String: Int64] = UserDefaults.standard.dictionary(forKey: Self.seenKey) as? [String: Int64] ?? [:]
-    private static let seenKey = "gram.orchestratorSeenAt"
+    private static let seenKey = "gram.orchestratorSeenTurn"
+
+    private enum Look {
+        case found(AgentInfo)
+        case absent
+        case failed
+    }
 
     private struct Row: Identifiable {
         let name: String
@@ -518,6 +522,7 @@ struct GramOrchestratorList: View {
         /// What the tab names as its machine, for a row whose machine is not saved here.
         let machineName: String?
         var id: String { name }
+        /// The destination: saved machine and agent. Nil when the machine is not saved here.
         var key: String? { host.map { $0.connectionKey + "/" + agent } }
     }
 
@@ -534,7 +539,9 @@ struct GramOrchestratorList: View {
     }
 
     /// The row on show, as `GramTab` picks it: the one named, else the first.
-    private var selected: String? { rows.first { $0.name == selectedName }?.name ?? rows.first?.name }
+    private var selected: Row? { pick(selectedName) }
+
+    private func pick(_ name: String) -> Row? { rows.first { $0.name == name } ?? rows.first }
 
     var body: some View {
         ScrollView {
@@ -552,13 +559,17 @@ struct GramOrchestratorList: View {
             .padding(.horizontal, 8)
             .padding(.top, 6)
         }
-        .task(id: rows.map { ($0.key ?? $0.name) }.joined(separator: ",")) { await follow() }
+        .accessibilityIdentifier("gram-orchestrators")
+        .task(id: rows.map { "\($0.name)=\($0.key ?? "")" }.joined(separator: ",")) { await follow() }
     }
 
     private func item(_ row: Row) -> some View {
-        let on = row.name == selected
-        let info = agents[row.name] ?? nil
+        let on = row.name == selected?.name
+        let look = row.key.flatMap { looks[$0] }
+        let (word, needsYou) = state(look)
         return Button {
+            // The conversation left was on screen up to now: what it showed is read.
+            if let selected { markSeen(selected) }
             selectedName = row.name
             markSeen(row)
         } label: {
@@ -575,12 +586,12 @@ struct GramOrchestratorList: View {
                 }
                 Spacer(minLength: 6)
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(verbatim: row.host == nil ? "" : state(info, failed: unreachable.contains(row.name)))
+                    Text(verbatim: row.host == nil ? "" : word)
                         .font(Typography.app(12, .medium))
-                        .foregroundStyle(info?.agentStatus == "blocked" ? Palette.waiting : Palette.textDim)
+                        .foregroundStyle(needsYou ? Palette.waiting : Palette.textDim)
                         .monospacedDigit()
                         .lineLimit(1)
-                    if unread(row, info), !on {
+                    if !on, unread(row) {
                         Circle().fill(Palette.brand).frame(width: 8, height: 8)
                             .accessibilityLabel("unread")
                     }
@@ -596,64 +607,80 @@ struct GramOrchestratorList: View {
         .accessibilityIdentifier("gram-row-\(row.name)")
     }
 
-    /// "working 5m", "needs you 2h", "idle 3d"; "not running" when no agent has the name.
-    /// A failed look keeps the last state it had, else says so.
-    private func state(_ info: AgentInfo?, failed: Bool) -> String {
-        guard let info else { return failed ? "can't reach" : agents.isEmpty ? "" : "not running" }
-        let word: String
-        switch info.agentStatus {
-        case "blocked": word = "needs you"
-        case let status?: word = status
-        case nil: word = "running"
+    /// The Agents list's words for the state ("needs you", "working", "offline"…) and its age.
+    private func state(_ look: Look?) -> (String, Bool) {
+        switch look {
+        case nil: return ("", false)
+        case .absent?: return ("not running", false)
+        case .failed?: return ("can't reach", false)
+        case .found(let info)?:
+            let row = AgentRow(info: info)
+            let word = info.isUnreachable ? "offline" : row.group.label
+            let age = compactTimeInState(sinceUnixMs: info.statusSinceUnixMs, nowUnixMs: UInt64(now.timeIntervalSince1970 * 1000))
+            return (age.map { "\(word) \($0)" } ?? word, row.group == .needsYou)
         }
-        let age = compactTimeInState(sinceUnixMs: info.statusSinceUnixMs, nowUnixMs: UInt64(now.timeIntervalSince1970 * 1000))
-        return age.map { "\(word) \($0)" } ?? word
     }
 
-    private func unread(_ row: Row, _ info: AgentInfo?) -> Bool {
-        guard let key = row.key, let done = info?.lastCompletedTurn?.completedUnixMs else { return false }
-        return done > seen[key] ?? .max
+    private func completed(_ row: Row) -> Int64? {
+        guard let key = row.key, case .found(let info)? = looks[key] else { return nil }
+        return info.lastCompletedTurn?.completedUnixMs
     }
 
+    private func unread(_ row: Row) -> Bool {
+        guard let key = row.key, let done = completed(row), let read = seen[key] else { return false }
+        return done > read
+    }
+
+    /// Marks what the row's last successful look showed as read. A row not reached yet
+    /// marks nothing, so a turn it finished meanwhile is still unread when it answers.
     private func markSeen(_ row: Row) {
-        guard let key = row.key else { return }
-        seen[key] = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let key = row.key, case .found? = looks[key] else { return }
+        let done = completed(row) ?? 0
+        guard done > seen[key] ?? -1 else { return }
+        seen[key] = done
         UserDefaults.standard.set(seen, forKey: Self.seenKey)
     }
 
-    /// Looks up every row's agent now and every 15 s while the list shows. The row on show
-    /// counts as read at each look; a row seen for the first time starts read.
-    // ponytail: the open page looks its own agent up too (every 30 s); share one lookup if
-    // the extra listing ever matters.
+    /// Looks up every row's agent now and every 15 s while the list shows, each row's answer
+    /// shown as it comes. The row on show is read at each look; a destination seen for the
+    /// first time starts read.
+    // ponytail: one round at a time, so a machine that hangs until its SSH timeout holds the
+    // next round back; per-destination loops if that shows. The open page also looks its own
+    // agent up (every 30 s); share one lookup if the extra listing ever matters.
     private func follow() async {
         var sessions: [String: String] = [:]
         while !Task.isCancelled {
-            let looked = await withTaskGroup(of: (String, AgentInfo??, String?).self) { group in
+            await withTaskGroup(of: (String, Look, String?).self) { group in
                 for row in rows {
-                    guard let host = row.host, let client = FleetClients.shared.client(for: host) else { continue }
-                    let last = sessions[row.name] ?? "default"
+                    guard let key = row.key, let host = row.host else { continue }
+                    guard let client = FleetClients.shared.client(for: host) else {
+                        looks[key] = .failed
+                        continue
+                    }
+                    let last = sessions[key] ?? "default"
                     group.addTask {
                         do {
-                            let hit = try await OrchestratorLookup.locate(row.agent, on: client, last: last)
-                            return (row.name, .some(hit?.agent), hit?.agent.session)
+                            guard let hit = try await OrchestratorLookup.locate(row.agent, on: client, last: last) else {
+                                return (key, .absent, nil)
+                            }
+                            return (key, .found(hit.agent), hit.agent.session)
                         } catch {
-                            // A look that failed keeps what the row showed.
-                            return (row.name, nil, nil)
+                            return (key, .failed, nil)
                         }
                     }
                 }
-                var all: [(String, AgentInfo??, String?)] = []
-                for await one in group { all.append(one) }
-                return all
-            }
-            now = Date()
-            for (name, info, session) in looked {
-                if let info { agents[name] = info; unreachable.remove(name) } else { unreachable.insert(name) }
-                if let session { sessions[name] = session }
-            }
-            for row in rows {
-                guard let key = row.key else { continue }
-                if row.name == selected || seen[key] == nil { markSeen(row) }
+                for await (key, look, session) in group {
+                    // A replaced loop's answers may belong to a list that changed.
+                    guard !Task.isCancelled else { return }
+                    now = Date()
+                    looks[key] = look
+                    if let session { sessions[key] = session }
+                    guard let row = rows.first(where: { $0.key == key }) else { continue }
+                    // Read from the defaults: this task's copy of `selectedName` keeps the
+                    // value it started with.
+                    let onShow = pick(UserDefaults.standard.string(forKey: OrchestratorPreference.selectedTabKey) ?? "")
+                    if row.name == onShow?.name || seen[key] == nil { markSeen(row) }
+                }
             }
             try? await Task.sleep(nanoseconds: 15 * 1_000_000_000)
         }
