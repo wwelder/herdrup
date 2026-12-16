@@ -265,8 +265,8 @@ Settings regression included, also needs a readable result bundle with passed te
 failures (the Settings one: its one test, passed). Any crash report (`.ips` or `.crash`)
 attached to a result bundle, or written during the job in the runner's or the system's
 `Library/Logs/DiagnosticReports`, fails the job too, whatever `xcodebuild` returned (XCTest can
-relaunch a crashed app and pass); so does a report directory that cannot be searched or a report
-that cannot be copied. The runner's reports are uploaded under `TestReceipts/crash-reports/`.
+relaunch a crashed app and pass); so does any error while scanning (a report folder that is
+missing, unreadable or behind a parent that denies traversal) or a report that cannot be copied. The runner's reports are uploaded under `TestReceipts/crash-reports/`.
 Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.
