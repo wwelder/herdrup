@@ -258,11 +258,14 @@ Terminal UI queries match the exact `terminal-surface` accessibility identifier 
 searching unrelated labels and values. Focus, input and viewport assertions remain unchanged.
 
 The four simulator jobs run in parallel. Gram shares the iPhone terminal job; the other
-iPhone job runs font, status-motion and remaining app tests. A failed test gets one retry:
+iPhone job runs font, status-motion and remaining app tests. A failed test in a device test
+round gets one retry (the SwiftTerm API round and the optimized Settings regression get none:
+a failure there fails the job, and SwiftTerm's rerun is diagnostics only):
 if the first run's failures are exactly the retried tests (no runner error, no crash) and every
 one passes on the retry, the job passes and each is reported as FLAKY (a warning, a line in the
-job summary and in `TestReceipts/FLAKES.txt`; its screenshots are in `<round>-retry-attachments`
-as well as `<round>-first-attachments`). Anything else fails the job, and a timeout gets no
+job summary and in `TestReceipts/FLAKES.txt`). Each attempt's screenshots are in its own folder,
+`<round>-first-attachments` or `<round>-retry-attachments`, so a capture that only the passing
+retry made is only in the latter. Anything else fails the job, and a timeout gets no
 retry. Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.
