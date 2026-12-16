@@ -5281,41 +5281,19 @@ struct EdgeSwipeBack: UIViewRepresentable {
 /// the pane (which stages the item), so the two can never disagree about what "a pasted
 /// file" is.
 private enum PastedFile {
-    /// The types of ONE item (or of the pasteboard) that are a file to attach, decided for
-    /// the item AS A WHOLE, in its own order.
+    /// Concrete bytes, or a package like an .rtfd bundle — but never text, a web link or
+    /// a contact card, which are ordinary pastes the reader expects to land as
+    /// characters.
     ///
-    /// A LINK (a web url, no file url) attaches only an image: "Copy Image" in a browser is the
-    /// image and its link. Whatever else rides along with a link (its title, its
-    /// LinkPresentation metadata, a bookmark) describes the link and is bare data, so it is
-    /// never a file.
-    ///
-    /// Any other item attaches a file url (any file, by reference) or concrete bytes or a
-    /// package (a PDF, a font, a ZIP, a movie, a binary property list), but never text (RTF,
-    /// JSON, a contact card, SVG, which is an image AND XML text) nor the rich-text and
-    /// web-archive forms of a page's selection, which are ordinary pastes the reader expects
-    /// to land as characters. A file url conforms to `public.url`, so it is taken before the
-    /// link test: Copy in Finder or Files must attach the file, not paste its path.
-    static func attachable(_ identifiers: [String]) -> [UTType] {
-        let types = identifiers.compactMap { UTType($0) }
-        let hasFile = types.contains { $0.conforms(to: .fileURL) }
-        let isLink = !hasFile && types.contains { $0.conforms(to: .url) }
-        return types.filter { type in
-            if type.conforms(to: .fileURL) { return true }
-            if type.conforms(to: .text) || type.conforms(to: .url) { return false }
-            if isLink { return type.conforms(to: .image) }
-            guard type.conforms(to: .data) || type.conforms(to: .package) else { return false }
-            return type != .rtfd && type != .flatRTFD && type != .webArchive
-        }
-    }
-
-    /// Whether an item staging `type` would stage a document's PREVIEW: an image chosen for an
-    /// item named as a declared type that is no image ("Font.ttf" or "data.csv" offering its
-    /// thumbnail beside a representation this composer does not take, or none).
-    static func onlyPreview(of provider: NSItemProvider, type: UTType) -> Bool {
-        guard type.conforms(to: .image), let name = provider.suggestedName,
-              let named = UTType(filenameExtension: URL(fileURLWithPath: name).pathExtension)
-        else { return false }
-        return !named.isDynamic && !named.conforms(to: .image)
+    /// A FILE URL is the exception, and it is the whole reason Copy in Finder or Files
+    /// used to paste a path instead of attaching the file: `public.file-url` conforms to
+    /// `public.url`, so the link exclusion swallowed it. A file url names bytes; a web
+    /// url names a page.
+    static func isAttachment(_ type: UTType) -> Bool {
+        if type.conforms(to: .fileURL) { return true }
+        guard type.conforms(to: .data) || type.conforms(to: .package) else { return false }
+        return !type.conforms(to: .text) && !type.conforms(to: .url)
+            && !type.conforms(to: .vCard) && type != .rtf && type != .flatRTFD && type != .webArchive
     }
 
     /// The first attachable type on the general pasteboard, read from TYPE METADATA ONLY.
@@ -5328,8 +5306,8 @@ private enum PastedFile {
     /// that survives a cross-process copy with its name intact — but staging still
     /// prefers the file's concrete type, because a url is a reference and bytes are not.
     static func pasteboardType() -> UTType? {
-        let types = attachable(UIPasteboard.general.types)
-        return types.first { $0.conforms(to: .fileURL) } ?? types.first
+        let types = UIPasteboard.general.types.lazy.compactMap { UTType($0) }
+        return types.first { $0.conforms(to: .fileURL) } ?? types.first(where: isAttachment)
     }
 
     /// Whether the pasteboard names a FILE. Metadata only, and the one case where an
@@ -5340,11 +5318,11 @@ private enum PastedFile {
     }
 
     /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
-    /// drop): what `attachable` takes makes it a file, even beside its link, its path or its
-    /// text; otherwise an item that loads as a string or a link is text (a
+    /// drop): any file url, image or document bytes make it a file, even beside its link,
+    /// its path or its text; otherwise an item that loads as a string or a link is text (a
     /// page's selection: text, HTML, RTF, a web archive); otherwise it is neither.
     static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
-        if !attachable(provider.registeredTypeIdentifiers).isEmpty {
+        if provider.registeredTypeIdentifiers.contains(where: { UTType($0).map(isAttachment) ?? false }) {
             return .file
         }
         if provider.canLoadObject(ofClass: NSString.self) || provider.canLoadObject(ofClass: URL.self) {
@@ -5359,7 +5337,7 @@ private enum PastedFile {
     /// over the previews and artwork registered as images beside it; then the first image,
     /// a Finder icon (ICNS) only when nothing else is offered.
     static func primaryFileType(of provider: NSItemProvider) -> UTType? {
-        let types = attachable(provider.registeredTypeIdentifiers)
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter(isAttachment)
         return types.first { $0.conforms(to: .fileURL) }
             ?? types.first { !$0.conforms(to: .image) }
             ?? types.first { $0 != .icns }
@@ -7307,10 +7285,6 @@ struct TerminalPaneContent: View {
             return
         }
         guard type.conforms(to: .fileURL) else {
-            if PastedFile.onlyPreview(of: provider, type: type) {
-                done(.refused("\(provider.suggestedName ?? "1 file") (only its preview could be read)"))
-                return
-            }
             stageReplyBytes(provider, type: type, lateFallback: lateFallback, done: done)
             return
         }

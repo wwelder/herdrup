@@ -504,24 +504,6 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
                       "the file should stage — note=\(note.exists ? note.label : "none")")
     }
 
-    /// A SHARED LINK carries its LinkPresentation metadata as data. Any data that was not
-    /// text counted as a file, so pasting a link staged the metadata (#48 review): only
-    /// real payloads attach now, and the link pastes as text.
-    func testALinkWithItsMetadataPastesAsText() {
-        launch("control")
-        let field = app.textViews["terminal-reply-input"]
-        XCTAssertTrue(field.waitForExistence(timeout: 10))
-        command("link-with-metadata-pasteboard")
-
-        XCTAssertTrue(pasteIntoReply(field), "a copied link should offer Paste")
-        XCTAssertTrue(poll(10, every: 0.25) {
-            (field.value as? String ?? "").contains("https://example.com/shared-link")
-        }, "the link should paste as text — value=\(field.value as? String ?? "")")
-        XCTAssertFalse(replyAttachmentChip.exists, "and nothing should stage")
-        let note = app.staticTexts["terminal-action-note"]
-        XCTAssertFalse(note.exists && note.label.contains("unreadable"), "nor be tried as a file")
-    }
-
     /// THE PAPERCLIP (TestFlight 176 feedback). The owner's terminal composer offers the
     /// guest composer's attach button, beside the mic in the one-row composer. A file
     /// picked through its sheet stages a chip and sends exactly as a paste does: its

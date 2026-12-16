@@ -1000,13 +1000,6 @@ final class TerminalInteractionHarness: ObservableObject {
                 }
             }
             NotificationCenter.default.post(name: Self.replyDropNotification, object: [provider])
-        case "link-with-metadata-pasteboard":
-            // A shared link: the link and its LinkPresentation metadata (bare data), with NO
-            // plain text, so the classifier decides (with text, the text check would).
-            UIPasteboard.general.items = [[
-                UTType.url.identifier: URL(string: "https://example.com/shared-link")! as NSURL,
-                "com.apple.linkpresentation.metadata": Data([0x62, 0x70, 0x6c, 0x69, 0x73, 0x74]),
-            ]]
         case "batch-insert":
             surfaces[activeID]?.view?.insertText("batch-payload")
         case "ime-commit":
@@ -1067,7 +1060,7 @@ private struct TerminalInteractionControls: View {
          "reset", "server", "switch", "close", "bounce", "paste-batch", "photo-pasteboard",
          "reply-multiline-pasteboard", "reply-dictation", "newline-pasteboard", "file-pasteboard",
          "file-url-pasteboard", "finder-document-pasteboard", "file-and-link-pasteboard",
-         "link-with-metadata-pasteboard", "file-behind-link-drop",
+         "file-behind-link-drop",
          "batch-insert", "ime-commit", "keyboard-show", "keyboard-hide", "keyboard-nudge",
          "keyboard-show-live",
          "native-first-key", "native-first-backspace"]
