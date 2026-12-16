@@ -163,23 +163,56 @@ final class OrchestratorTabsStore: ObservableObject {
         }
         let gram = UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey)
         guard mine == reads,
-              SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == gram })?.connectionKey == machine,
-              next != read else { return }
-        read = next
-        UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
+              SavedHostsStore.shared.hosts.first(where: { $0.id.uuidString == gram })?.connectionKey == machine else { return }
+        if next != read {
+            read = next
+            UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
+        }
+        await resolveNames(of: next.tabs)
     }
 
-    /// The saved machine a tab names: the one whose label, host or host without its port is
-    /// that name, when exactly one is; the Gram machine when it names none.
-    static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
-        guard let name = tab.machine?.trimmingCharacters(in: .whitespaces).lowercased(), !name.isEmpty else {
+    /// The saved machine a tab names (`MachineName.pick`): by its label or host, else by the
+    /// address the name resolves to here, when exactly one is; the Gram machine when the tab
+    /// names none.
+    func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
+        guard let name = tab.machine?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
             return gramMachine
         }
-        let named = hosts.filter { host in
-            [host.label, host.host, HostEndpoint.parse(host.host)?.host ?? host.host]
-                .contains { $0.lowercased() == name }
+        let index = MachineName.pick(name, among: hosts.map { ($0.label, $0.host) },
+                                     addresses: addresses[name.lowercased()] ?? [])
+        return index.map { hosts[$0] }
+    }
+
+    /// What each tab's machine name resolves to on this device (Tailscale's names do), for a
+    /// machine saved by its address. Looked up when the list is read.
+    @Published private var addresses: [String: [String]] = [:]
+
+    private func resolveNames(of tabs: [OrchestratorTab]) async {
+        for name in Set(tabs.compactMap { $0.machine?.trimmingCharacters(in: .whitespaces).lowercased() })
+        where !name.isEmpty {
+            let found = await Task.detached { Self.resolve(name) }.value
+            if addresses[name] != found { addresses[name] = found }
         }
-        return named.count == 1 ? named[0] : nil
+    }
+
+    /// `name`'s addresses, as the system resolves it. Blocking: off the main actor only.
+    nonisolated private static func resolve(_ name: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var list: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(name, nil, &hints, &list) == 0, let first = list else { return [] }
+        defer { freeaddrinfo(first) }
+        var found: [String] = []
+        var next: UnsafeMutablePointer<addrinfo>? = first
+        while let entry = next {
+            var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(entry.pointee.ai_addr, entry.pointee.ai_addrlen, &text, socklen_t(text.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                found.append(String(cString: text))
+            }
+            next = entry.pointee.ai_next
+        }
+        return found
     }
 }
 
@@ -222,7 +255,7 @@ struct GramTab: View {
         guard let tab = selected else {
             return .success(Destination(host: machine, agent: agentName, picksMachine: true))
         }
-        guard let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts) else {
+        guard let host = store.machine(for: tab, gramMachine: machine, in: saved.hosts) else {
             return .failure(Problem(text: "No single saved machine is named “\(tab.machine ?? "")” on this device. Name it once in Settings → Machines, or use its host in gram-tabs.json."))
         }
         return .success(Destination(host: host, agent: tab.agentName, picksMachine: false))
@@ -234,7 +267,7 @@ struct GramTab: View {
     private var mounted: [Destination] {
         guard let machine else { return [] }
         let all = tabs.compactMap { tab in
-            OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts)
+            store.machine(for: tab, gramMachine: machine, in: saved.hosts)
                 .map { Destination(host: $0, agent: tab.agentName, picksMachine: false) }
         } + (tabs.isEmpty ? [Destination(host: machine, agent: agentName, picksMachine: true)] : [])
         let shown = (try? current?.get())?.key
@@ -640,7 +673,7 @@ struct GramOrchestratorList: View {
         let tabs = store.tabs(for: machine.connectionKey)
         guard !tabs.isEmpty else { return [Row(name: agentName, host: machine, agent: agentName, machineName: nil)] }
         return tabs.map { tab in
-            Row(name: tab.name, host: OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts),
+            Row(name: tab.name, host: store.machine(for: tab, gramMachine: machine, in: saved.hosts),
                 agent: tab.agentName, machineName: tab.machine)
         }
     }
