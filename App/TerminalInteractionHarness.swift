@@ -969,6 +969,24 @@ final class TerminalInteractionHarness: ObservableObject {
                 UTType.utf8PlainText.identifier: doc.path,
                 UTType.png.identifier: icon,
             ]]
+        case "file-and-link-pasteboard":
+            // One item offering a file url AND a web link: loaded as a URL object it can
+            // answer with the link, and the file must still stage.
+            let doc = FileManager.default.temporaryDirectory.appendingPathComponent("linked-note.txt")
+            try? Data("a file beside its link".utf8).write(to: doc, options: .atomic)
+            UIPasteboard.general.items = [[
+                UTType.url.identifier: URL(string: "https://example.com/linked-note")! as NSURL,
+                UTType.fileURL.identifier: doc as NSURL,
+                UTType.utf8PlainText.identifier: doc.path,
+            ]]
+        case "link-with-metadata-pasteboard":
+            // A shared link: the link, its title and LinkPresentation metadata (data, not
+            // text). The metadata is not a file: the link pastes as text.
+            UIPasteboard.general.items = [[
+                UTType.url.identifier: URL(string: "https://example.com/shared-link")! as NSURL,
+                UTType.utf8PlainText.identifier: "https://example.com/shared-link",
+                "com.apple.linkpresentation.metadata": Data([0x62, 0x70, 0x6c, 0x69, 0x73, 0x74]),
+            ]]
         case "batch-insert":
             surfaces[activeID]?.view?.insertText("batch-payload")
         case "ime-commit":
@@ -1028,7 +1046,8 @@ private struct TerminalInteractionControls: View {
         ["80x24", "120x24", "80x32", "natural", "history", "tail", "kitty",
          "reset", "server", "switch", "close", "bounce", "paste-batch", "photo-pasteboard",
          "reply-multiline-pasteboard", "reply-dictation", "newline-pasteboard", "file-pasteboard",
-         "file-url-pasteboard", "finder-document-pasteboard",
+         "file-url-pasteboard", "finder-document-pasteboard", "file-and-link-pasteboard",
+         "link-with-metadata-pasteboard",
          "batch-insert", "ime-commit", "keyboard-show", "keyboard-hide", "keyboard-nudge",
          "keyboard-show-live",
          "native-first-key", "native-first-backspace"]

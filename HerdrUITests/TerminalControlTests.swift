@@ -475,6 +475,37 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
         XCTAssertEqual(icons.count, 0, "and no icon should be staged beside it")
     }
 
+    /// A FILE URL BESIDE A WEB LINK in one item. Loaded as a URL object the item can
+    /// answer with the link; the file was then refused as "unreadable" (#48 review).
+    func testAFileURLBesideAWebLinkStillAttachesTheFile() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("file-and-link-pasteboard")
+
+        XCTAssertTrue(pasteIntoReply(field), "a copied file should offer Paste")
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertTrue(app.staticTexts["linked-note.txt"].waitForExistence(timeout: 10),
+                      "the file should stage — note=\(note.exists ? note.label : "none")")
+        XCTAssertEqual(field.value as? String ?? "", "", "and neither its path nor its link is pasted")
+    }
+
+    /// A SHARED LINK carries its LinkPresentation metadata as data. Any data that was not
+    /// text counted as a file, so pasting a link staged the metadata (#48 review): only
+    /// real payloads attach now, and the link pastes as text.
+    func testALinkWithItsMetadataPastesAsText() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("link-with-metadata-pasteboard")
+
+        XCTAssertTrue(pasteIntoReply(field), "a copied link should offer Paste")
+        XCTAssertTrue(poll(10, every: 0.25) {
+            (field.value as? String ?? "").contains("https://example.com/shared-link")
+        }, "the link should paste as text")
+        XCTAssertFalse(replyAttachmentChip.exists, "and nothing should stage")
+    }
+
     /// THE PAPERCLIP (TestFlight 176 feedback). The owner's terminal composer offers the
     /// guest composer's attach button, beside the mic in the one-row composer. A file
     /// picked through its sheet stages a chip and sends exactly as a paste does: its
