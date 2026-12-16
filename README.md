@@ -272,8 +272,11 @@ after every test and simulator process has exited and 20 s more: any file newer 
 start in the runner's or the system's `Library/Logs/DiagnosticReports`, or any `.ips` or
 `.crash` attached to a result bundle, fails the job, whatever `xcodebuild` returned (XCTest can
 relaunch a crashed app and pass); so does any error while scanning (a report folder that is
-missing, unreadable or behind a parent that denies traversal). Each report's first lines are in
-that step's log.
+missing, unreadable or behind a parent that denies traversal). Two kinds of runner file are
+listed by name in the job summary instead: crashes of the iOS simulator system daemons named in
+`Tools/ci/crash-reports.py` (they crash on every hosted runner whatever the app does), and host
+`.diag` resource reports (not crashes). Anything else is red, so a new daemon fails the job
+until a PR names it there. Each report's first lines are in that step's log.
 Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.

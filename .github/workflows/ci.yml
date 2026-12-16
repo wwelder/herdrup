@@ -107,6 +107,8 @@ jobs:
       # App/Generated/DesignTokens.swift is written from design/tokens.json (shared with
       # Herdrup Desktop) by Tools/tokens/generate.py. Regenerate it and fail if the
       # committed copy differs, so the JSON and the Swift the app builds cannot drift.
+      - name: Check the crash check's report sorting
+        run: python3 -I Tools/ci/test_crash_reports.py
       - name: Verify the design tokens are generated
         run: |
           set -euo pipefail
@@ -374,13 +376,17 @@ jobs:
 
       - name: Fail on any crash report
         # THE JOB'S LAST STEP, after every test and simulator process has exited (above) and
-        # 20 s more. ANY CRASH REPORT MAKES THE JOB RED, whatever xcodebuild returned: XCTest
-        # can relaunch a crashed app and still pass the test. Red on any file newer than the
-        # job's start in the runner user's or the system's Library/Logs/DiagnosticReports
-        # (symlinks followed, at the root and below), on any .ips or .crash attached to a
-        # result bundle, and on any error while scanning: a folder that is missing, unreadable
-        # or behind a parent that denies traversal, or a find that reports any error. Each
-        # report's first lines go to the log; the receipts were uploaded above.
+        # 20 s more. A CRASH REPORT MAKES THE JOB RED, whatever xcodebuild returned: XCTest
+        # can relaunch a crashed app and still pass the test. Looks at every file newer than
+        # the job's start in the runner user's or the system's Library/Logs/DiagnosticReports
+        # (symlinks followed, at the root and below) and every .ips or .crash attached to a
+        # result bundle; any error while scanning (a folder that is missing, unreadable or
+        # behind a parent that denies traversal, a find or sort that fails) is red too.
+        # Tools/ci/crash-reports.py sorts the runner's files, fail-closed: only crashes of the
+        # iOS simulator system daemons it names, and host .diag resource reports (not crashes),
+        # are listed by name in the job summary instead of red; anything else is red. Every
+        # attached report is red. Each runner report's first lines go to the log; the
+        # receipts were uploaded above.
         if: always()
         run: |
           set -euo pipefail
@@ -405,20 +411,31 @@ jobs:
             echo "::error::cannot search TestReceipts for attached crash reports"
             exit 1
           fi
-          found=$(printf '%s\n%s\n' "$host" "$attached" | sed '/^$/d' | sort)
-          if [ -z "$found" ]; then
-            echo "no crash reports"
-            exit 0
+          if ! sorted=$(printf '%s\n' "$host" | sed '/^$/d' | sort | python3 -I Tools/ci/crash-reports.py); then
+            echo "::error::could not sort the runner's crash reports"
+            exit 1
           fi
-          echo "$found" | while read -r report; do echo "::error::crash report: $report"; done
-          { echo "### Crash reports (the job fails on any)"; echo "$found" | sed 's/^/- /'; } \
-            >>"$GITHUB_STEP_SUMMARY"
-          echo "$host" | sed '/^$/d' | while read -r report; do
+          red=$( { printf '%s\n' "$sorted" | awk -F'\t' '$1 == "red" { print $2 " (" $3 ")" }'
+                   printf '%s\n' "$attached" | sed '/^$/d; s/$/ (attached to a result bundle)/'; } | sort)
+          listed=$(printf '%s\n' "$sorted" | awk -F'\t' '$1 == "listed" { print $2 ": " $3 }')
+          if [ -n "$listed" ]; then
+            printf '%s\n' "$listed" | while read -r line; do echo "::warning::not red, listed: $line"; done
+            { echo "### Reports listed, not red (named simulator daemons, host resource reports)"
+              printf '%s\n' "$listed" | sed 's/^/- /'; } >>"$GITHUB_STEP_SUMMARY"
+          fi
+          printf '%s\n' "$host" | sed '/^$/d' | while read -r report; do
             echo "::group::$report"
             head -c 20000 "$report" || echo "::error::could not read $report"
             echo
             echo "::endgroup::"
           done
+          if [ -z "$red" ]; then
+            echo "no crash reports that fail the job"
+            exit 0
+          fi
+          printf '%s\n' "$red" | while read -r line; do echo "::error::crash report: $line"; done
+          { echo "### Crash reports (the job fails on these)"; printf '%s\n' "$red" | sed 's/^/- /'; } \
+            >>"$GITHUB_STEP_SUMMARY"
           exit 1
 
   # The required status check on main. It keeps the name the branch protection rule

@@ -1,0 +1,44 @@
+"""python3 -I Tools/ci/test_crash_reports.py: the crash check's sorting, on report shapes seen on runners."""
+import importlib.util
+import json
+import os
+import tempfile
+
+spec = importlib.util.spec_from_file_location("crash_reports", os.path.join(os.path.dirname(os.path.abspath(__file__)), "crash-reports.py"))
+cr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cr)
+
+d = tempfile.mkdtemp()
+
+
+def report(name, text):
+    path = os.path.join(d, name)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+def ips(app, platform, bug="309"):
+    return json.dumps({"app_name": app, "platform": platform, "bug_type": bug}) + "\n{\"procPath\":\"x\"}\n"
+
+
+diag = "Date/Time:        2026-12-16 15:36:53.803 +0000\nCommand:          SimRenderServer\nEvent:            disk writes\nAction taken:     none\n"
+cases = {
+    report("intelligencetasksd-1.ips", ips("intelligencetasksd", 7)): "listed",
+    report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
+    report("Spotlight-host.ips", ips("Spotlight", 1)): "red",          # a host process of that name
+    report("Herdr-1.ips", ips("Herdr", 7)): "red",                     # our app
+    report("HerdrUITests-Runner-1.ips", ips("HerdrUITests-Runner", 7)): "red",
+    report("SpringBoard-1.ips", ips("SpringBoard", 7)): "red",         # not named
+    report("broken.ips", "not json\n"): "red",
+    report("SimRenderServer_x.diag", diag): "listed",
+    report(".coresymbolicationd_x.diag", diag): "listed",
+    report("odd.diag", "Command: x\n"): "red",
+    report("Herdr-1.crash", "Process: Herdr\n"): "red",
+    report("something.txt", "x"): "red",
+    os.path.join(d, "missing.ips"): "red",
+}
+for path, want in cases.items():
+    got, why = cr.classify(path)
+    assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
+print(f"ok: {len(cases)} cases")
