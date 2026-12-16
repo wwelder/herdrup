@@ -129,7 +129,10 @@ jobs:
   # the account's limit of five concurrent macOS jobs, which other repos share.
   uitest:
     name: ui (${{ matrix.shard }})
-    runs-on: macos-latest
+    # Xcode 27, as the builds that ship (scripts/testflight.sh on the Mac). macos-latest
+    # tops out at Xcode 26.6, and an Xcode 26 build of the chat stops redrawing parts of
+    # itself (text size, a refresh's new rows) since upstream #712; no shipped build has that.
+    runs-on: xcode-27
     strategy:
       # Every shard reports its own evidence even when another shard fails.
       fail-fast: false
