@@ -5281,25 +5281,41 @@ struct EdgeSwipeBack: UIViewRepresentable {
 /// the pane (which stages the item), so the two can never disagree about what "a pasted
 /// file" is.
 private enum PastedFile {
-    /// A file url (any file, by reference), or a payload: CONTENT (an image, a PDF, a movie,
-    /// an Office or iWork document, an ePub) or an ARCHIVE (a zip, a disk image). What rides
-    /// along with a link as bare data (its title, its LinkPresentation metadata, a bookmark)
-    /// is neither. Never text (RTF, JSON, a contact card, SVG, which is an image AND XML
-    /// text), nor the rich-text and web-archive forms of a page's selection.
-    static func isAttachment(_ type: UTType) -> Bool {
-        if type.conforms(to: .fileURL) { return true }
-        guard type.conforms(to: .content) || type.conforms(to: .archive) else { return false }
-        return !type.conforms(to: .text) && type != .rtfd && type != .flatRTFD && type != .webArchive
+    /// The types of ONE item (or of the pasteboard) that are a file to attach, decided for
+    /// the item AS A WHOLE, in its own order.
+    ///
+    /// A LINK (a web url, no file url) attaches only an image: "Copy Image" in a browser is the
+    /// image and its link. Whatever else rides along with a link (its title, its
+    /// LinkPresentation metadata, a bookmark) describes the link and is bare data, so it is
+    /// never a file.
+    ///
+    /// Any other item attaches a file url (any file, by reference) or concrete bytes or a
+    /// package (a PDF, a font, a ZIP, a movie, a binary property list), but never text (RTF,
+    /// JSON, a contact card, SVG, which is an image AND XML text) nor the rich-text and
+    /// web-archive forms of a page's selection, which are ordinary pastes the reader expects
+    /// to land as characters. A file url conforms to `public.url`, so it is taken before the
+    /// link test: Copy in Finder or Files must attach the file, not paste its path.
+    static func attachable(_ identifiers: [String]) -> [UTType] {
+        let types = identifiers.compactMap { UTType($0) }
+        let hasFile = types.contains { $0.conforms(to: .fileURL) }
+        let isLink = !hasFile && types.contains { $0.conforms(to: .url) }
+        return types.filter { type in
+            if type.conforms(to: .fileURL) { return true }
+            if type.conforms(to: .text) || type.conforms(to: .url) { return false }
+            if isLink { return type.conforms(to: .image) }
+            guard type.conforms(to: .data) || type.conforms(to: .package) else { return false }
+            return type != .rtfd && type != .flatRTFD && type != .webArchive
+        }
     }
 
     /// Whether an item staging `type` would stage a document's PREVIEW: an image chosen for an
-    /// item named as a declared document that is no image ("Budget.numbers" offering only its
-    /// thumbnail beside a type this composer does not take).
+    /// item named as a declared type that is no image ("Font.ttf" or "data.csv" offering its
+    /// thumbnail beside a representation this composer does not take, or none).
     static func onlyPreview(of provider: NSItemProvider, type: UTType) -> Bool {
         guard type.conforms(to: .image), let name = provider.suggestedName,
               let named = UTType(filenameExtension: URL(fileURLWithPath: name).pathExtension)
         else { return false }
-        return !named.isDynamic && named.conforms(to: .content) && !named.conforms(to: .image)
+        return !named.isDynamic && !named.conforms(to: .image)
     }
 
     /// The first attachable type on the general pasteboard, read from TYPE METADATA ONLY.
@@ -5312,8 +5328,8 @@ private enum PastedFile {
     /// that survives a cross-process copy with its name intact — but staging still
     /// prefers the file's concrete type, because a url is a reference and bytes are not.
     static func pasteboardType() -> UTType? {
-        let types = UIPasteboard.general.types.lazy.compactMap { UTType($0) }
-        return types.first { $0.conforms(to: .fileURL) } ?? types.first(where: isAttachment)
+        let types = attachable(UIPasteboard.general.types)
+        return types.first { $0.conforms(to: .fileURL) } ?? types.first
     }
 
     /// Whether the pasteboard names a FILE. Metadata only, and the one case where an
@@ -5324,11 +5340,11 @@ private enum PastedFile {
     }
 
     /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
-    /// drop): any file url, image or document bytes make it a file, even beside its link,
-    /// its path or its text; otherwise an item that loads as a string or a link is text (a
+    /// drop): what `attachable` takes makes it a file, even beside its link, its path or its
+    /// text; otherwise an item that loads as a string or a link is text (a
     /// page's selection: text, HTML, RTF, a web archive); otherwise it is neither.
     static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
-        if provider.registeredTypeIdentifiers.contains(where: { UTType($0).map(isAttachment) ?? false }) {
+        if !attachable(provider.registeredTypeIdentifiers).isEmpty {
             return .file
         }
         if provider.canLoadObject(ofClass: NSString.self) || provider.canLoadObject(ofClass: URL.self) {
@@ -5343,7 +5359,7 @@ private enum PastedFile {
     /// over the previews and artwork registered as images beside it; then the first image,
     /// a Finder icon (ICNS) only when nothing else is offered.
     static func primaryFileType(of provider: NSItemProvider) -> UTType? {
-        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter(isAttachment)
+        let types = attachable(provider.registeredTypeIdentifiers)
         return types.first { $0.conforms(to: .fileURL) }
             ?? types.first { !$0.conforms(to: .image) }
             ?? types.first { $0 != .icns }
@@ -6382,6 +6398,10 @@ struct TerminalPaneContent: View {
             guard ScreenshotMock.mode == .control, let text = note.object as? String else { return }
             reply = text
         }
+        .onReceive(NotificationCenter.default.publisher(for: TerminalInteractionHarness.replyDropNotification)) { note in
+            guard ScreenshotMock.mode == .control, let providers = note.object as? [NSItemProvider] else { return }
+            takeReplyItems(providers, textAt: nil, perform: true)
+        }
         #endif
         // Hardware-keyboard shortcuts for this pane. Foreground only: N keep-mounted panes
         // would otherwise register N identical Command-F bindings, and UIKit would pick one
@@ -7300,23 +7320,21 @@ struct TerminalPaneContent: View {
         // that scope is open. Asked for two ways AT ONCE, here, inside the caller's callback
         // (a drag's item is readable only then): as a URL object, the path proven on the Mac,
         // which can answer with a web link offered beside the file; and as the exact type's
-        // data. The first file url staged wins (`FileURLItem`).
-        let item = FileURLItem()
-        func answer(_ url: URL?) {
-            switch item.offer(url) {
-            case .stage(let source): stageReplyFileURL(source, done: done)
-            case .failed: done(.failed(provider.suggestedName ?? "1 file"))
-            case .wait: break
-            }
+        // data. Each file url is staged inside its own callback until one copy succeeds
+        // (`FileURLItem`): an unscoped url from the data can fail where the object's works.
+        let item = FileURLItem<ReplyItem>(succeeded: { if case .file = $0 { true } else { false } }) {
+            done($0 ?? .failed(provider.suggestedName ?? "1 file"))
         }
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in answer(url) }
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            item.offer(url, stage: stageReplyFileURL)
+        }
         provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-            answer(data.flatMap(FileURLItem.url(from:)))
+            item.offer(data.flatMap(FileURLData.url(from:)), stage: stageReplyFileURL)
         }
     }
 
     /// Copies the file at `source` (a file url's target) into staging, inside its security scope.
-    private static func stageReplyFileURL(_ source: URL, done: @escaping (ReplyItem?) -> Void) {
+    private static func stageReplyFileURL(_ source: URL) -> ReplyItem {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let keys: Set<URLResourceKey> = [
@@ -7325,8 +7343,7 @@ struct TerminalPaneContent: View {
         let values = try? source.resourceValues(forKeys: keys)
         // A DIRECTORY, refused with its own reason (`stageCopy` refuses it too).
         if values?.isDirectory == true {
-            done(.refused("\(source.lastPathComponent) (folders can't be attached, pick the files inside)"))
-            return
+            return .refused("\(source.lastPathComponent) (folders can't be attached, pick the files inside)")
         }
         // An iCloud placeholder has no bytes yet. Ask for the download and say
         // so, instead of reporting the generic "unreadable" for a file the
@@ -7334,20 +7351,18 @@ struct TerminalPaneContent: View {
         if values?.isUbiquitousItem == true,
            values?.ubiquitousItemDownloadingStatus != .current {
             try? FileManager.default.startDownloadingUbiquitousItem(at: source)
-            done(.refused("\(source.lastPathComponent) (not downloaded yet, opening it in Files once fetches it)"))
-            return
+            return .refused("\(source.lastPathComponent) (not downloaded yet, opening it in Files once fetches it)")
         }
         let name = GramStaging.safeFileName(source.lastPathComponent)
         guard !name.isEmpty, let staged = ComposerStaging.copy(of: source, named: name) else {
-            done(.failed(source.lastPathComponent))
-            return
+            return .failed(source.lastPathComponent)
         }
         let fileType = UTType(filenameExtension: source.pathExtension)
-        done(.file(ComposerAttachment(
+        return .file(ComposerAttachment(
             name: name,
             mime: fileType?.preferredMIMEType ?? "application/octet-stream",
             isImage: fileType?.conforms(to: .image) ?? false,
-            staged: staged)))
+            staged: staged))
     }
 
     /// Stages an item's concrete bytes of `type`: its file representation, or for an

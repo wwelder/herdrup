@@ -475,6 +475,8 @@ final class TerminalInteractionHarness: ObservableObject {
     static let navigateNotification = Notification.Name("TerminalInteractionNavigate")
     /// Sets the control pane's reply text from outside the field, the way dictation does.
     static let replyTextNotification = Notification.Name("TerminalInteractionReplyText")
+    /// Drops `[NSItemProvider]` on the control pane's reply, through the composer's own drop path.
+    static let replyDropNotification = Notification.Name("TerminalInteractionReplyDrop")
     static let agents = [MockTransport.pagingAgent(kind: "RESIZE-ALFA", pane: "ix:a"),
                          MockTransport.pagingAgent(kind: "RESIZE-BRAVO", pane: "ix:b")]
     static let driver = TerminalInteractionDriver(control: ScreenshotMock.mode == .control)
@@ -979,6 +981,25 @@ final class TerminalInteractionHarness: ObservableObject {
                 UTType.fileURL.identifier: doc as NSURL,
                 UTType.utf8PlainText.identifier: doc.path,
             ]]
+        case "file-behind-link-drop":
+            // A DROPPED item whose URL object is its web link (registered first) and whose
+            // file url only its exact type's data names: the file must still stage.
+            let doc = FileManager.default.temporaryDirectory.appendingPathComponent("behind-link.txt")
+            try? Data("named only by the file url's data".utf8).write(to: doc, options: .atomic)
+            let provider = NSItemProvider()
+            func plist(_ url: URL) -> Data? {
+                try? PropertyListSerialization.data(fromPropertyList: [url.absoluteString, ""],
+                                                    format: .binary, options: 0)
+            }
+            for (type, url) in [(UTType.url, URL(string: "https://example.com/behind-link")!),
+                                (UTType.fileURL, doc)] {
+                provider.registerDataRepresentation(forTypeIdentifier: type.identifier,
+                                                    visibility: .all) { load in
+                    load(plist(url), nil)
+                    return nil
+                }
+            }
+            NotificationCenter.default.post(name: Self.replyDropNotification, object: [provider])
         case "link-with-metadata-pasteboard":
             // A shared link: the link and its LinkPresentation metadata (bare data), with NO
             // plain text, so the classifier decides (with text, the text check would).
@@ -1046,7 +1067,7 @@ private struct TerminalInteractionControls: View {
          "reset", "server", "switch", "close", "bounce", "paste-batch", "photo-pasteboard",
          "reply-multiline-pasteboard", "reply-dictation", "newline-pasteboard", "file-pasteboard",
          "file-url-pasteboard", "finder-document-pasteboard", "file-and-link-pasteboard",
-         "link-with-metadata-pasteboard",
+         "link-with-metadata-pasteboard", "file-behind-link-drop",
          "batch-insert", "ime-commit", "keyboard-show", "keyboard-hide", "keyboard-nudge",
          "keyboard-show-live",
          "native-first-key", "native-first-backspace"]

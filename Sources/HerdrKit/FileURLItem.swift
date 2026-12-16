@@ -3,36 +3,48 @@ import Foundation
 /// The file a dragged or pasted item names by `public.file-url`. The composer asks for it
 /// two ways at once, inside the drop's callback (a drag's item is readable only then): as a
 /// URL object, which can answer with a web link offered beside the file, and as the exact
-/// type's data. The first file url either answer carries is staged; the item fails only once
-/// both answered without one. Answers arrive on any queue.
-public final class FileURLItem: @unchecked Sendable {
-    public enum Outcome: Equatable {
-        /// This answer is the first file url: stage it, inside the answer's callback.
-        case stage(URL)
-        /// Every request answered and none named a file.
-        case failed
-        /// Nothing to do: another answer is still out, or one already staged.
-        case wait
+/// type's data. Each answer naming a file is STAGED inside its own callback (the url may be
+/// readable only there) until one staging succeeds; `done` is called once, with the first
+/// success, or once every request answered, with the last failure (nil when none named a
+/// file). Answers arrive on any queue; one stages at a time.
+public final class FileURLItem<Staged>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: Int
+    private var finished = false
+    private var lastFailure: Staged?
+    private let succeeded: (Staged) -> Bool
+    private let done: (Staged?) -> Void
+
+    public init(requests: Int = 2, succeeded: @escaping (Staged) -> Bool, done: @escaping (Staged?) -> Void) {
+        waiting = requests
+        self.succeeded = succeeded
+        self.done = done
     }
 
-    private let lock = NSLock()
-    private let requests: Int
-    private var answered = 0
-    private var staged = false
-
-    public init(requests: Int = 2) { self.requests = requests }
-
-    public func offer(_ url: URL?) -> Outcome {
+    /// One request's answer: `stage` runs on its file url unless an earlier answer succeeded.
+    public func offer(_ url: URL?, stage: (URL) -> Staged) {
         lock.lock()
         defer { lock.unlock() }
-        answered += 1
-        if let url, url.isFileURL, !staged {
-            staged = true
-            return .stage(url)
+        waiting -= 1
+        guard !finished else { return }
+        if let url, url.isFileURL {
+            let staged = stage(url)
+            if succeeded(staged) {
+                finished = true
+                done(staged)
+                return
+            }
+            lastFailure = staged
         }
-        return answered == requests && !staged ? .failed : .wait
+        if waiting == 0 {
+            finished = true
+            done(lastFailure)
+        }
     }
+}
 
+/// A `public.file-url` representation's data.
+public enum FileURLData {
     /// The url of a `public.file-url` representation, nil unless it names a file. A pasteboard
     /// keeps a url as a property list, [its string, its base] (the string may be relative to
     /// the base); elsewhere the data is the url's own bytes.
