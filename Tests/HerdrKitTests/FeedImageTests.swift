@@ -4,9 +4,24 @@ import XCTest
 final class FeedImageTests: XCTestCase {
     private let sha = String(repeating: "ab", count: 32)
 
-    private func entry(images: String) throws -> FeedEntry {
-        try FeedCards.entry(FeedCardFile(source: "kg", id: "c1",
-                                         card: #"{"title":"Which?","actions":[{"id":"a","label":"A"}],"images":\#(images)}"#))
+    /// A card as `feed.list` gives it: `images` is herdr's list beside the card; `own`, if
+    /// given, is the card's own `images` field.
+    private func entry(images: String, own: String? = nil) throws -> FeedEntry {
+        let card = #"{"title":"Which?","actions":[{"id":"a","label":"A"}]"# + (own.map { #","images":\#($0)"# } ?? "") + "}"
+        let quoted = String(decoding: try JSONEncoder().encode(card), as: UTF8.self)
+        let listed = #"{"source":"kg","id":"c1","card":\#(quoted),"images":\#(images)}"#
+        return try FeedCards.entry(JSONDecoder().decode(FeedCardFile.self, from: Data(listed.utf8)))
+    }
+
+    /// Only the images herdr holds are shown. A card's own `images` field (from before images,
+    /// a publisher's, or a copied card's) is never read, nor is it from a herdr that lists none.
+    func testOnlyTheImagesHerdrListsAreShown() throws {
+        let listed = #"[{"sha256":"\#(sha)","mime":"image/png","size":10,"name":"shot.png"}]"#
+        let other = #"[{"sha256":"\#(String(repeating: "cd", count: 32))","mime":"image/png","size":5,"name":"own.png"}]"#
+        XCTAssertNil(try entry(images: "[]", own: listed).images)
+        XCTAssertNil(try FeedCards.entry(FeedCardFile(source: "kg", id: "c1",
+                                                      card: #"{"title":"T","images":\#(listed)}"#)).images)
+        XCTAssertEqual(try entry(images: listed, own: other).images?.map(\.sha256), [sha])
     }
 
     func testACardShowsItsWellFormedImages() throws {
