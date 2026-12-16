@@ -257,6 +257,8 @@ public final class TranscriptStore {
     private var generation = 0
     private var refreshing = false
     private var refreshAgain = false
+    /// Set by a live page whose completion moved during its fetch (`shown`); `refresh` reads it.
+    private var completionMoved = false
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var hasSnapshot = false
     /// Answers sent from this device that the server has not reported yet, so the card
@@ -279,9 +281,6 @@ public final class TranscriptStore {
 
     public var isWorking: Bool { working != nil }
 
-    /// Brings the conversation up to date: the newest page on first use (or after the
-    /// server forgot the cursor), otherwise only what was appended since. Concurrent calls
-    /// coalesce into one more round after the one in flight.
     /// Installs `sample` (see `sampler`) and returns its owner token. Only that owner removes
     /// it (`stopSampling`): a cancelled follower must not clear its replacement's sampler.
     @discardableResult
@@ -302,9 +301,14 @@ public final class TranscriptStore {
     private func shown(_ completion: Int64?) async {
         guard let completion else { return }
         onLiveFetch?(completion)
-        if let later = await sampler?.sample(), later != completion { refreshAgain = true }
+        if let later = await sampler?.sample(), later != completion { completionMoved = true }
     }
 
+    /// Brings the conversation up to date: the newest page on first use (or after the
+    /// server forgot the cursor), otherwise only what was appended since. Concurrent calls
+    /// coalesce into one more round after the one in flight; a completion that moved during
+    /// a fetch adds one round, once per call (an agent ending turns faster than a fetch
+    /// leaves the rest to the next poll instead of holding every waiter).
     public func refresh(client: HerdrClient) async {
         if refreshing {
             refreshAgain = true
@@ -317,9 +321,15 @@ public final class TranscriptStore {
             for waiter in refreshWaiters { waiter.resume() }
             refreshWaiters.removeAll(keepingCapacity: true)
         }
+        var followedCompletion = false
         repeat {
             refreshAgain = false
+            completionMoved = false
             await refreshOnce(client: client)
+            if completionMoved, !followedCompletion {
+                followedCompletion = true
+                refreshAgain = true
+            }
         } while refreshAgain
         // Never pending forever: a send the transcript still lacks a minute after its
         // request returned stops reading as pending, even while refreshes fail.

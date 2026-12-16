@@ -458,6 +458,13 @@ final class TranscriptStoreTests: XCTestCase {
         await store.refresh(client: client)
         XCTAssertEqual(shown, [10, 10, 20], "the moved completion was not fetched again")
         XCTAssertEqual(requests, 3)
+        // An agent ending turns faster than a fetch: one extra round per refresh, not a loop.
+        let busy = TranscriptStore(target: "agent")
+        var moving: Int64 = 0
+        busy.sampleCompletions { moving += 1; return moving }
+        requests = 0
+        await busy.refresh(client: client)
+        XCTAssertEqual(requests, 2, "a refresh must return while completions keep moving")
     }
 
     /// A follower cancelled after its replacement installed a sampler removes only its own.
