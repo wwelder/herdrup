@@ -15,11 +15,14 @@ Fail-closed: a file is only listed when it is
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
     SYSTEM_REPORTS), such a report still being written when the job scans; or
+  - a host ExcUserFault_*.ips whose header says platform 1 (macOS), a macOS
+    os_version and is_simulated 1 (a fault report: the process was not terminated), in
+    either folder: macOS agents that run as the runner user write theirs to the runner
+    user's (main run 50016383903), and a simulator process says platform 7; or
   - in the system's report folder (SYSTEM_REPORTS; simulator processes report to the
-    runner user's), a host ExcUserFault_*.ips whose header says platform 1 (macOS) and
-    is_simulated 1 (a fault report: the process was not terminated), or a host
-    JetsamEvent-*.ips with bug_type 298 and no platform other than macOS (the
-    host's memory-pressure snapshot; a kill that matters shows as a failed result).
+    runner user's), a host JetsamEvent-*.ips with bug_type 298 and no platform other
+    than macOS (the host's memory-pressure snapshot; a kill that matters shows as a
+    failed result).
 Anything else, an unreadable file or one this cannot parse, is red: a process outside
 SIMULATOR_DAEMONS that crashed before the stop step, or died any other way, is red.
 """
@@ -121,7 +124,7 @@ def classify(path):
             name = repr(name)
         base = os.path.basename(path)
         on_host = path.startswith(SYSTEM_REPORTS)
-        if (on_host and base.startswith("ExcUserFault_") and from_macos(header, need_platform=True)
+        if (base.startswith("ExcUserFault_") and from_macos(header, need_platform=True)
                 and type(header.get("is_simulated")) is int and header["is_simulated"] == 1):
             return "listed", f"host fault report, process not terminated: {name}"
         if (on_host and base.startswith("JetsamEvent-") and header.get("bug_type") == "298"
