@@ -9,7 +9,7 @@ Fail-closed: a file is only listed when it is
   - an .ips of a process inside the iOS simulator (platform 7), in the runner user's
     folder, that the job's own simctl shutdown killed: EXC_CRASH SIGKILL with LIBXPC's
     XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), timestamped after the
-    stop step started (STOP_STARTED, epoch seconds from that step's marker; without it,
+    stop step started (STOP_STARTED, epoch seconds, that step's output; without it,
     nothing counts as a shutdown kill); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
@@ -144,7 +144,7 @@ def main():
     try:
         STOP_STARTED = float(os.environ["STOP_STARTED"])
     except (KeyError, ValueError):
-        STOP_STARTED = None  # no marker: no report counts as a shutdown kill
+        STOP_STARTED = None  # no output from the stop step: no report counts as a shutdown kill
     for path in sys.stdin.read().splitlines():
         if path:
             try:
