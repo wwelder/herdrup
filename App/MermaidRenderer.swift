@@ -177,26 +177,43 @@ final class MermaidRenderer: NSObject {
             remember(stored)
             return stored
         }
-        if slot.page == nil {
+        // Page setup and drawing are separate queued jobs with their own limits, so building
+        // a page is never charged to a diagram's draw. A page a job queued in between threw
+        // away sends the render back for another setup, a bounded number of times.
+        for _ in 0..<3 {
             try await queue.run(timeout: Self.pageTimeout, { @MainActor () async throws -> Void in
-                _ = try await self.page()
+                if self.slot.page == nil { _ = try await self.page() }
             }, onTimeout: { @MainActor () async in
                 self.recyclePage()
             })
+            do {
+                return try await queueDraw(request, key: key)
+            } catch is PageGone {
+                continue
+            }
         }
-        // The limit is decided when the job starts: the page it draws on is the one the jobs
-        // queued before it left (drawn on, replaced or none yet).
-        return try await queue.run(limit: { @MainActor () async -> TimeInterval in
+        throw Failure.unavailable
+    }
+
+    /// The draw job found no ready page: one queued before it threw the page away.
+    private struct PageGone: Error {}
+
+    /// Draws on the ready page as one queued job. Its limit is decided when the job starts:
+    /// `firstRenderTimeout` if the page has not drawn yet, else `renderTimeout`.
+    private func queueDraw(_ request: Request, key: String) async throws -> Rendered {
+        try await queue.run(limit: { @MainActor () async -> TimeInterval in
             self.coldDraw = !self.pageHasDrawn
             return self.coldDraw ? Self.firstRenderTimeout : Self.renderTimeout
         }, { @MainActor () async throws -> Rendered in
             if let hit = self.memory.object(forKey: key as NSString) { return hit }
             if self.failed.contains(key) { throw Failure.invalid }
+            // Its identity only: nothing holds the web view across a pending call (`live`).
+            guard let page = self.slot.page.map(ObjectIdentifier.init) else { throw PageGone() }
             self.job += 1
             let job = self.job
             self.phase = .settingUp
             do {
-                let rendered = try await self.draw(request, key: key, job: job)
+                let rendered = try await self.draw(request, key: key, job: job, on: page)
                 // A job that already timed out drew on a page since replaced.
                 if job == self.job { self.pageHasDrawn = true }
                 self.remember(rendered)
@@ -257,8 +274,7 @@ final class MermaidRenderer: NSObject {
 
     // MARK: - Drawing
 
-    private func draw(_ request: Request, key: String, job: Int) async throws -> Rendered {
-        let page = ObjectIdentifier(try await self.page())
+    private func draw(_ request: Request, key: String, job: Int, on page: ObjectIdentifier) async throws -> Rendered {
         if job == self.job { phase = .drawing }
         renders += 1
         let result: Any
