@@ -184,6 +184,9 @@ final class GuestPaneTests: XCTestCase {
         input.typeText("rerun it on Q4 too")
         let send = app.buttons["guest-send-button"]
         XCTAssertTrue(send.waitForExistence(timeout: 3), "typing should offer Send")
+        // Above the keyboard, not under it: on iOS 27.2 the guest page got no keyboard inset
+        // and Send stayed under the keyboard, where a tap types instead (main run 49889109316).
+        XCTAssertTrue(send.waitForHittable(timeout: 5), "Send is under the keyboard")
         send.tap()
         XCTAssertTrue(app.staticTexts["Message llm-opt as plotarmordev"].waitForExistence(timeout: 5),
                       "a delivered message clears the composer")
@@ -212,6 +215,7 @@ final class GuestPaneTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.6)
         attach(app, "guest-pane-keyboard")
 
+        XCTAssertTrue(collapse.waitForHittable(timeout: 5), "the collapse button is under the keyboard")
         collapse.tap()
         XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "the collapse button puts the keyboard away")
         XCTAssertTrue(collapse.waitForNonExistence(timeout: 5), "the button goes with the keyboard")

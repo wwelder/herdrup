@@ -335,6 +335,9 @@ final class GuestGramPaneTests: XCTestCase {
         }
         let send = app.buttons["guest-send-button"]
         XCTAssertTrue(send.waitForExistence(timeout: 5), "a staged file should be sendable")
+        // Above the keyboard, not under it: on iOS 27.2 the guest page got no keyboard inset
+        // and Send stayed under the keyboard, where a tap types instead (main run 49889109316).
+        XCTAssertTrue(send.waitForHittable(timeout: 5), "Send is under the keyboard")
         send.tap()
 
         let calls = pollLabel(app, "guest-host-calls", "the agent should be prompted with the file",
