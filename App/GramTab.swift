@@ -482,8 +482,9 @@ private struct OrchestratorPage: View {
                 } else {
                     // The newest page, and older ones while the follower needs them to tell
                     // what is new: back to a turn end already taken, or the conversation's start.
-                    let newest = try await client.agentTranscript(target: pane, limit: 20, cache: false)
+                    // How long it had listened when it asked: herdr's clock is read after that.
                     let listened = began.duration(to: .now).components
+                    let newest = try await client.agentTranscript(target: pane, limit: 20, cache: false)
                     replies.meet(newest, listenedMs: UInt64(max(0, listened.seconds)) * 1000
                                  + UInt64(max(0, listened.attoseconds)) / 1_000_000_000_000_000)
                     var entries = newest.entries

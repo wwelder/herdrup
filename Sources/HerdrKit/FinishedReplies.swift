@@ -4,68 +4,71 @@
 /// turn, or one without a final answer, is not read.
 ///
 /// The machine decides what is new, never the phone's clock or snapshots of the history:
-/// - **Where listening began** is dated on the machine's clock: herdr's clock at the first
-///   page read (`now_unix_ms`) minus the time the phone measured since it began listening.
-/// - **In a conversation**, herdr numbers the turn ends (`seq`): once one is known, a higher
-///   one is new. A conversation first met (the one shown at the start, a new one, or an old one
-///   resumed in the pane) is new after its last turn end that ended before listening began.
-/// - **An older herdr** numbers nothing: only what its `after` pages bring is read, and a
-///   restart reads none of what ended meanwhile.
+/// - **Where listening began** is dated on the machine's clock: herdr's clock on a page
+///   (`now_unix_ms`) minus how long the phone had listened when it asked for that page. herdr
+///   reads its clock after the request left, so this is never before listening began; it can be
+///   later by the request's way there.
+/// - **A conversation first met** (the one shown at the start, a new one, an old one resumed in
+///   the pane): each turn end in it is new if it ended after listening began; one of unknown
+///   time is not. After that, herdr's numbering (`seq`) says: a higher one than the newest
+///   passed is new.
+/// - **Each turn end is handled once**, by id: seeing it again in a later snapshot changes
+///   nothing. A final answer is passed at the first turn end that finds it, read or not.
+/// - **An older herdr** (no clock, no `seq`) is followed live: what its `after` pages bring.
 public struct FinishedReplies: Sendable {
     /// herdr's cursor: the next `after` fetch. Nil until a stretch of history was taken.
     public private(set) var after: String?
     private var session: String?
     /// Where listening began, in machine time (unix ms); nil before the first page read.
     private var since: UInt64?
+    /// `since` comes from herdr's clock. Without one (an older herdr) nothing older is fetched.
+    private var clocked = false
     /// Per conversation, the `seq` of the newest turn end passed: a higher one is new.
     private var taken: [String: UInt64] = [:]
-    /// Final answers passed (read or not) and unnumbered turn ends seen, by conversation and id.
-    private var passed = Set<String>()
+    /// `start` is reading a conversation met for the first time: every turn end in that stretch
+    /// is judged by when it ended.
+    private var meeting = false
+    /// Turn ends handled and final answers passed (read or not), by conversation and id.
     private var ended = Set<String>()
+    private var passed = Set<String>()
     /// The replies of the latest turn, in order, by id: herdr re-sends one when it changes
     /// (a reply becoming final as a trailing tool ends), which may come with a later turn end.
     private var turn: [(id: String, text: String, final: Bool)] = []
 
     public init() {}
 
-    /// The first page read dates where listening began: herdr's clock then, minus
-    /// `listenedMs`, the time the phone has listened (a duration, so no shared clock). Later
-    /// pages change nothing. An older herdr without a clock: its newest entry stands in.
+    /// A page read dates where listening began: herdr's clock on it minus `listenedMs`, how long
+    /// the phone had listened when it sent the request. Only the first page with a clock counts;
+    /// before one (an older herdr) the newest entry stands in and nothing older is fetched.
     public mutating func meet(_ page: AgentTranscriptPage, listenedMs: UInt64) {
-        guard since == nil else { return }
         if let now = page.nowUnixMs, now > 0 {
+            guard !clocked else { return }
             since = now > listenedMs ? now - listenedMs : 0
-        } else {
+            clocked = true
+        } else if since == nil {
             since = page.entries.map(\.tsMs).max() ?? 0
         }
     }
 
     /// Whether a stretch of history (newest page first, then older ones before it) must reach
     /// further back before `start` can tell what in it is new: back to a turn end already
-    /// passed, or (a conversation first met) one that ended before listening began; else to
+    /// passed or, in a conversation first met, one that ended before listening began; else to
     /// the conversation's start.
     public func needsOlder(_ entries: [TranscriptEntry], session id: String?) -> Bool {
+        guard clocked, let since else { return false }
         let ends = entries.filter(\.isTurnEnd)
-        if ends.contains(where: { $0.seq == 0 }) { return false }   // unnumbered: nothing to find
+        if ends.contains(where: { $0.seq == 0 }) { return false }
         if let last = taken[id ?? ""] { return !ends.contains { $0.seq <= last } }
-        guard let since else { return true }
         return !ends.contains { $0.tsMs > 0 && $0.tsMs <= since }
     }
 
     /// Takes a stretch of history, oldest first, and returns the answers to read.
     public mutating func start(_ entries: [TranscriptEntry], session id: String?, after cursor: String?) -> [String] {
-        let key = id ?? ""
-        if taken[key] == nil {
-            // Met for the first time: what ended before listening began (or at an unknown time) is
-            // not new. Only numbered turn ends set this; otherwise a later one decides by its time.
-            let numbered = entries.filter { $0.isTurnEnd && $0.seq > 0 }
-            if !numbered.isEmpty {
-                taken[key] = numbered.filter { $0.tsMs <= since ?? 0 }.map(\.seq).max() ?? 0
-            }
-        }
         session = id
         after = cursor
         turn = []
+        meeting = taken[id ?? ""] == nil
+        defer { meeting = false }
         return entries.compactMap { take($0, resent: false, live: false) }
     }
 
@@ -91,19 +94,17 @@ public struct FinishedReplies: Sendable {
                 turn.append((entry.id, text, final))
             }
         case .turnEnd(let status, _) where !resent:
+            guard ended.insert("\(key)/\(entry.id)").inserted else { return nil }
             let new: Bool
-            if entry.seq > 0 {
-                if let last = taken[key] {
-                    new = entry.seq > last
-                } else {
-                    new = entry.tsMs > (since ?? .max)
-                }
-                taken[key] = max(taken[key] ?? 0, entry.seq)
+            if entry.seq == 0 {
+                new = live   // an older herdr: only what its after pages bring
+            } else if !meeting, let last = taken[key] {
+                new = entry.seq > last
             } else {
-                new = ended.insert("\(key)/\(entry.id)").inserted && live
+                // A conversation first met: by when the turn ended; an unknown time is not new.
+                new = clocked && entry.tsMs > 0 && entry.tsMs > since ?? .max
             }
-            // A final answer is passed at the first turn end that finds it, read or not, so a
-            // later turn end of the same turn never brings it back.
+            if entry.seq > 0 { taken[key] = max(taken[key] ?? 0, entry.seq) }
             guard let reply = turn.last(where: \.final),
                   passed.insert("\(key)/\(reply.id)").inserted else { return nil }
             return new && status == .done ? reply.text : nil

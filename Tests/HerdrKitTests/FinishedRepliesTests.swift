@@ -196,6 +196,54 @@ final class FinishedRepliesTests: XCTestCase {
         XCTAssertEqual(replies.start(unknown + turns(2...2), session: "s1", after: "c2"), ["Reply 2."])
     }
 
+    /// An undated turn end is not new on its own, and sets no baseline that would hide a dated
+    /// one before it.
+    func testAnUndatedTurnEndHidesNoDatedOneBeforeIt() {
+        var replies = listening(since: 1_000)
+        let history = [user("u1", 1_050), reply("a1", "Dated.", 1_090), end("e1", seq: 3, .done, 1_100),
+                       user("u2", 0), reply("a2", "Undated.", 0), end("e2", seq: 6, .done, 0)]
+        XCTAssertEqual(replies.start(history, session: "s1", after: "c2"), ["Dated."])
+        XCTAssertEqual(replies.next(page(turns(101...101), after: "c3")), ["Reply 101."], "then by seq")
+    }
+
+    /// herdr reads its clock after the request left: the time listened is taken when it was
+    /// sent, so a slow answer does not date listening earlier and replay older answers.
+    func testListeningIsDatedFromWhenTheRequestWasSent() {
+        // Listening began at machine 10 000; sent 100 ms later, stamped 10 100, arrived 2 s later.
+        var replies = FinishedReplies()
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: 10_100), listenedMs: 100)
+        let history = [user("u1", 8_500), reply("a1", "Before.", 8_900), end("e1", seq: 3, .done, 9_000),
+                       user("u2", 10_000), reply("a2", "After.", 10_040), end("e2", seq: 6, .done, 10_050)]
+        XCTAssertEqual(replies.start(history, session: "s1", after: "c2"), ["After."])
+    }
+
+    /// A reply made final after its first turn end (agy: a trailing tool finished), with a later
+    /// end, is read even when a restart replays both ends before the later one came live.
+    func testAReplyMadeFinalIsReadAfterARestartReplaysBothEnds() {
+        var replies = listening(since: 5)
+        _ = replies.start([], session: "s1", after: "c0")
+        XCTAssertEqual(replies.next(page([user("u1", 11), reply("a1", "Done.", final: false, 12),
+                                          end("e3", seq: 3, .done, 13)], after: "c1")), [])
+        // The cursor expired; the snapshot holds the reply, now final, and both ends.
+        XCTAssertEqual(replies.start([user("u1", 11), reply("a1", "Done.", 12), end("e3", seq: 3, .done, 13),
+                                      end("e4", seq: 4, .done, 15)], session: "s1", after: "c2"), ["Done."])
+    }
+
+    /// An older herdr without a clock is followed live, fetching nothing older; once a clock
+    /// comes (upgraded in place), where listening began is dated from it by the time listened,
+    /// and what was read live is not read again.
+    func testAClocklessHerdrIsFollowedLiveUntilItHasAClock() {
+        var replies = FinishedReplies()
+        replies.meet(AgentTranscriptPage(entries: [user("x", 9_000)]), listenedMs: 3_000_000)
+        XCTAssertFalse(replies.needsOlder([user("u1", 11)], session: "s1"), "no history from an older herdr")
+        XCTAssertEqual(replies.start([user("u1", 11)], session: "s1", after: "c0"), [])
+        XCTAssertEqual(replies.next(page([reply("a1", "One.", 12), end("e1", seq: 0, .done, 13)], after: "c1")), ["One."])
+        // Upgraded: its clock says 3 000 025 at 3 000 000 ms listened, so listening began at 25.
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: 3_000_025), listenedMs: 3_000_000)
+        XCTAssertEqual(replies.start([user("u1", 11), reply("a1", "One.", 12), end("e1b", seq: 3, .done, 13)]
+                                     + turns(2...3, seqFrom: 10), session: "s1", after: "c3"), ["Reply 3."])
+    }
+
     /// A pane that goes back to a conversation it showed before reads on from where it was.
     func testAConversationFollowedBeforeReadsOnFromWhereItWas() {
         var replies = listening(since: 35)
