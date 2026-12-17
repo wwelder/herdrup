@@ -2,6 +2,11 @@ import UIKit
 import XCTest
 
 final class ChatUXSmokeTests: XCTestCase {
+    /// A first draw on a fresh page may take MermaidRenderer's own limits: 30 s to load the
+    /// page (`pageTimeout`) and 20 s for the first draw (`firstRenderTimeout`); past them it
+    /// shows the code. Waiting less failed a render still within them (main run 49976855972,
+    /// iPad: the SVG spinner at 30 s; the same case drew in ~15 s on its rerun).
+    private static let firstDrawTimeout: TimeInterval = 30 + 20 + 10
     private func launch(failingRefresh: Bool = false, pendingQuestion: Bool = false, large: Bool = false,
                         copyFixture: Bool = false, plan: String = "", mermaid: Bool = false, svg: Bool = false,
                         longSession: Bool = false, subagents: Bool = false,
@@ -209,7 +214,7 @@ final class ChatUXSmokeTests: XCTestCase {
         let block = app.descendants(matching: .any)["chat-mermaid"].firstMatch
         XCTAssertTrue(block.waitForExistence(timeout: 12), app.debugDescription)
         let image = app.buttons["chat-mermaid-image"].firstMatch
-        XCTAssertTrue(image.waitForExistence(timeout: 30),
+        XCTAssertTrue(image.waitForExistence(timeout: Self.firstDrawTimeout),
                       "The diagram must finish rendering offscreen: \(app.debugDescription)")
         XCTAssertFalse(app.staticTexts["chat-mermaid-error"].exists, "The fixture diagram is valid mermaid")
         XCTAssertGreaterThan(image.frame.width, 40, "\(image.frame)")
@@ -272,7 +277,7 @@ final class ChatUXSmokeTests: XCTestCase {
     func testSVGReplyRendersAnImageAndABrokenOneStaysCode() {
         let app = launch(svg: true)
         let image = app.buttons["chat-svg-image"].firstMatch
-        XCTAssertTrue(image.waitForExistence(timeout: 30),
+        XCTAssertTrue(image.waitForExistence(timeout: Self.firstDrawTimeout),
                       "The SVG must finish rendering offscreen: \(app.debugDescription)")
         XCTAssertGreaterThan(image.frame.width, 100, "\(image.frame)")
         // 900 × 360 drawn to the column: the aspect is the SVG's own.
