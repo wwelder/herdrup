@@ -6147,7 +6147,7 @@ struct TerminalPaneContent: View {
         !replyAttachments.isEmpty || !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var canSend: Bool {
-        hasReplyContent && !sending && !replyDictating && !loadingReplyAttachment
+        hasReplyContent && !sending && !autoDelivering && !replyDictating && !loadingReplyAttachment
     }
 
     /// Whether to offer the one-time "switch to smooth (classic) scrolling" banner:
@@ -7932,32 +7932,47 @@ struct TerminalPaneContent: View {
     /// `prefillDelivery` decision governs it: with a pending pre-fill it yields
     /// `.prompt` (deliver) or `.waitForComposer` (do nothing) — NEVER a raw path —
     /// so a pre-filled task can never be typed into a booting shell.
-    private func deliverPrefillOnce() async -> PrefillAttemptOutcome {
+    private func deliverPrefillOnce(initialText: String) async -> PrefillAttemptOutcome {
         // A list sent within the last second is current enough: on the page's first tick
         // that is the one its status resolve just fetched, not a second ~55 KB list.
         let promptable = try? await client.promptableAgent(pane: paneID, listSentAfter: .now - .seconds(1))
+        if agent == nil, let promptable { agent = promptable }
         let ready = promptable != nil
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
-            let textToSend = reply
-            do {
-                try await client.guardedPrompt(
-                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: textToSend)
-                if reply == textToSend { reply = "" }
+            // Stop immediately if the user edited the draft while waiting for readiness.
+            guard reply == initialText else {
                 pendingPrefill = false
-                actionNote = nil
+                return .stopped
+            }
+            do {
+                let delivery = try await client.guardedPrompt(
+                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: initialText,
+                    waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
+                if reply == initialText { reply = "" }
+                pendingPrefill = false
+                switch delivery {
+                case .submitted:
+                    actionNote = nil
+                case .writtenToPty:
+                    actionNote = "Sent to terminal; agent submission not verified"
+                case nil:
+                    actionNote = "couldn't confirm delivery — check the terminal before sending again"
+                }
                 await refresh()
                 return .delivered
             } catch let error as APIError {
-                // Stop auto-delivery on empty-box refusals or uncertain delivery so we never
-                // loop and auto-submit later user edits or duplicate a prompt that may have landed.
-                if error.code == "input_box_has_text" || error.code == "input_box_unread"
-                    || PromptRejection(error).mayHaveReachedAgent {
-                    pendingPrefill = false
-                    actionNote = Self.promptRejectionNote(for: error)
-                    return .stopped
+                // Only known pre-write readiness refusals warrant another poll tick.
+                // Everything else (empty-box refusals, uncertain delivery, structured
+                // transport/delivery errors) stops auto-delivery so we never duplicate
+                // a prompt or auto-submit over later user edits.
+                if error.code == "agent_not_ready" || error.code == "agent_blocked"
+                    || error.code == "agent_input_pending" {
+                    return .retry
                 }
-                return .retry  // composer present but herdr not ready yet (e.g. agent_not_ready)
+                pendingPrefill = false
+                actionNote = Self.promptRejectionNote(for: error)
+                return .stopped
             } catch {
                 // Transport failure during the prompt RPC may have occurred after the PTY write.
                 pendingPrefill = false
@@ -7977,13 +7992,17 @@ struct TerminalPaneContent: View {
     /// Nothing is lost and the shell-execution hazard cannot reappear.
     private func deliverPrefillIfNeeded() async {
         guard pendingPrefill else { return }
+        let initialPrefill = reply
         autoDelivering = true
         defer { autoDelivering = false }
         let maxTicks = 80                       // 80 × 1.5s ≈ 120s
         var ticks = 0
         while pendingPrefill && !Task.isCancelled {
-            if reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { pendingPrefill = false; return }
-            switch await deliverPrefillOnce() {
+            if reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reply != initialPrefill {
+                pendingPrefill = false
+                return
+            }
+            switch await deliverPrefillOnce(initialText: initialPrefill) {
             case .delivered, .stopped: return
             case .retry: break
             }
@@ -8007,7 +8026,12 @@ struct TerminalPaneContent: View {
     /// The reply-bar send action. A pending pre-fill is delivered PROMPT-ONLY
     /// (never rawKeys, at any time); a normal reply uses the usual routing.
     private func sendTapped(_ text: String? = nil) {
-        // Every way to send ends here: never with a drop or paste still landing.
+        // Every way to send ends here: never with a drop or paste still landing, and never
+        // racing an in-flight auto-delivery.
+        guard !autoDelivering else {
+            actionNote = "Wait for the task to be sent."
+            return
+        }
         guard !loadingReplyAttachment else {
             actionNote = "Wait for the attachments to finish adding."
             return

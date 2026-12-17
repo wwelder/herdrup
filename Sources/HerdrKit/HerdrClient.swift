@@ -699,11 +699,12 @@ public actor HerdrClient {
         let capabilities: ServerCapabilities?
         do {
             capabilities = try await knownCapabilities()
-        } catch let error as APIError where !PromptRejection(error).mayHaveReachedAgent {
+        } catch let error as APIError where GuestError.classify(error) != nil {
             throw error
         } catch {
-            // `ping` never writes to the PTY; map timeouts and transport errors to a pre-write
-            // refusal so callers never discard the user's draft or attachment retry state.
+            // `ping` never writes to the PTY; map timeouts, structured transport/delivery
+            // errors, and link failures to a pre-write refusal so callers never discard
+            // the user's draft or attachment retry state.
             throw APIError.inputBoxUnread
         }
 
@@ -718,9 +719,9 @@ public actor HerdrClient {
             if AgentChatSupport.isAgy(kind) {
                 throw APIError.inputBoxUnread
             }
-        } else if capabilities?.agentPromptIntoEmptyBox == true,
-                  !(capabilities?.agentPromptIntoEmptyBoxAgents.isEmpty ?? true) {
-            // Unknown agent kind on a server that supports guarded prompts: fail closed.
+        } else if capabilities?.agentPromptIntoEmptyBox == true {
+            // Unknown agent kind on a server that supports guarded prompts: fail closed even
+            // if the advertised agent list is absent or empty.
             throw APIError.inputBoxUnread
         }
 

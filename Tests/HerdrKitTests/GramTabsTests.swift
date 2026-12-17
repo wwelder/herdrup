@@ -52,6 +52,12 @@ final class GramTabsTests: XCTestCase {
     private static let guestCapabilitiesPong =
         #"{"id":"x","result":{"type":"pong","version":"0.9.5","protocol":22,"capabilities":{"agent_transcript":true,"agent_prompt_into_empty_box":true,"agent_prompt_into_empty_box_agents":["claude","codex","agy"]}}}"#
 
+    private static let emptyAgentsCapabilitiesPong =
+        #"{"id":"x","result":{"type":"pong","version":"0.9.5","protocol":22,"capabilities":{"agent_prompt_into_empty_box":true,"agent_prompt_into_empty_box_agents":[]}}}"#
+
+    private static let missingAgentsCapabilitiesPong =
+        #"{"id":"x","result":{"type":"pong","version":"0.9.5","protocol":22,"capabilities":{"agent_prompt_into_empty_box":true}}}"#
+
     private static let olderPong =
         #"{"id":"x","result":{"type":"pong","version":"0.9.4","protocol":22,"capabilities":{"agent_transcript":true}}}"#
 
@@ -161,21 +167,23 @@ final class GramTabsTests: XCTestCase {
     }
 
     func testGuardedPromptFailsClosedOnMissingAgentKindWhenServerGuardsPrompts() async throws {
-        for missingKind in [nil, "", "   "] as [String?] {
-            let t = ScriptedTransport { method, _ in
-                if method == "ping" { return Self.fullCapabilitiesPong }
-                XCTFail("must not send \(method) when agentKind is missing on a guarded server")
-                return Self.promptedReply
+        for pong in [Self.fullCapabilitiesPong, Self.emptyAgentsCapabilitiesPong, Self.missingAgentsCapabilitiesPong] {
+            for missingKind in [nil, "", "   "] as [String?] {
+                let t = ScriptedTransport { method, _ in
+                    if method == "ping" { return pong }
+                    XCTFail("must not send \(method) when agentKind is missing on a guarded server")
+                    return Self.promptedReply
+                }
+                do {
+                    _ = try await HerdrClient(transport: t).guardedPrompt(
+                        pane: "w1:p1", agentKind: missingKind, text: "hi")
+                    XCTFail("expected input_box_unread for missing agentKind")
+                } catch let error as APIError {
+                    XCTAssertEqual(error.code, "input_box_unread")
+                    XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+                }
+                XCTAssertEqual(t.methods, ["ping"])
             }
-            do {
-                _ = try await HerdrClient(transport: t).guardedPrompt(
-                    pane: "w1:p1", agentKind: missingKind, text: "hi")
-                XCTFail("expected input_box_unread for missing agentKind")
-            } catch let error as APIError {
-                XCTAssertEqual(error.code, "input_box_unread")
-                XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
-            }
-            XCTAssertEqual(t.methods, ["ping"])
         }
     }
 
@@ -232,43 +240,47 @@ final class GramTabsTests: XCTestCase {
         }
         XCTAssertEqual(transportErr.methods, ["ping"])
 
-        // A ping timeout is strictly pre-write and MUST map to input_box_unread (notDelivery)
-        // rather than propagating timeout (which PromptRejection classifies as uncertain PTY write).
-        let pingTimeout = ScriptedTransport { method, _ in
-            if method == "ping" {
-                return #"{"id":"x","error":{"code":"timeout","message":"ping timed out"}}"#
+        // Structured non-guest ping errors (timeout, transport_error, delivery_unknown) are
+        // strictly pre-write and MUST map to input_box_unread rather than escaping or discarding drafts.
+        for code in ["timeout", "transport_error", "delivery_unknown"] {
+            let pingError = ScriptedTransport { method, _ in
+                if method == "ping" {
+                    return #"{"id":"x","error":{"code":"\#(code)","message":"ping failed"}}"#
+                }
+                XCTFail("must not send \(method) after ping \(code)")
+                return Self.promptedReply
             }
-            XCTFail("must not send \(method) after ping timeout")
-            return Self.promptedReply
+            do {
+                _ = try await HerdrClient(transport: pingError).guardedPrompt(
+                    pane: "w1:p1", agentKind: "claude", text: "hi")
+                XCTFail("expected input_box_unread when ping returns \(code)")
+            } catch let error as APIError {
+                XCTAssertEqual(error.code, "input_box_unread", "ping \(code) must map to input_box_unread")
+                XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent,
+                               "ping \(code) must never discard drafts as uncertain delivery")
+            }
+            XCTAssertEqual(pingError.methods, ["ping"])
         }
-        do {
-            _ = try await HerdrClient(transport: pingTimeout).guardedPrompt(
-                pane: "w1:p1", agentKind: "claude", text: "hi")
-            XCTFail("expected input_box_unread when ping times out")
-        } catch let error as APIError {
-            XCTAssertEqual(error.code, "input_box_unread")
-            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent,
-                           "ping timeout must never discard drafts as uncertain delivery")
-        }
-        XCTAssertEqual(pingTimeout.methods, ["ping"])
 
         // Pre-write guest access errors on ping propagate unchanged.
-        let guestPaused = ScriptedTransport { method, _ in
-            if method == "ping" {
-                return #"{"id":"x","error":{"code":"guest_paused","message":"paused"}}"#
+        for guestCode in ["guest_paused", "guest_revoked", "guest_forbidden", "host_offline"] {
+            let guestError = ScriptedTransport { method, _ in
+                if method == "ping" {
+                    return #"{"id":"x","error":{"code":"\#(guestCode)","message":"guest error"}}"#
+                }
+                XCTFail("must not send \(method) when guest ping returns \(guestCode)")
+                return Self.promptedReply
             }
-            XCTFail("must not send \(method) when guest is paused")
-            return Self.promptedReply
+            do {
+                _ = try await HerdrClient(transport: guestError).guardedPrompt(
+                    pane: "w1:p1", agentKind: "agy", text: "hi")
+                XCTFail("expected \(guestCode)")
+            } catch let error as APIError {
+                XCTAssertEqual(error.code, guestCode)
+                XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+            }
+            XCTAssertEqual(guestError.methods, ["ping"])
         }
-        do {
-            _ = try await HerdrClient(transport: guestPaused).guardedPrompt(
-                pane: "w1:p1", agentKind: "agy", text: "hi")
-            XCTFail("expected guest_paused")
-        } catch let error as APIError {
-            XCTAssertEqual(error.code, "guest_paused")
-            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
-        }
-        XCTAssertEqual(guestPaused.methods, ["ping"])
     }
 
     func testPromptableAgentReturnsKindForPrefillDelivery() async throws {
