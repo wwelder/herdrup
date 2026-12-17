@@ -88,6 +88,37 @@ cases = {
 for path, want in cases.items():
     got, why = cr.classify(path)
     assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
+# Shutdown kills: platform 7, SIGKILL after the SIGTERM timeout, at or after the stop step.
+def killed(app, when, signal="SIGKILL", indicator="XPC_EXIT_REASON_SIGTERM_TIMEOUT", platform=7):
+    head = {"app_name": app, "platform": platform, "bug_type": "309", "timestamp": when}
+    body = {"exception": {"type": "EXC_CRASH", "signal": signal},
+            "termination": {"namespace": "LIBXPC", "indicator": indicator, "flags": 6, "code": 4}}
+    return json.dumps(head) + "\n" + json.dumps(body, indent=2) + "\n"
+
+
+stop = 1797471200.5  # 2026-12-17 01:33:20.50 UTC
+after, before = "2026-12-17 01:33:21.00 +0000", "2026-12-17 01:33:20.00 +0000"
+shutdown = {
+    report("brandnewd-1.ips", killed("brandnewd", after)): "listed",
+    report("brandnewd-2.ips", killed("brandnewd", "2026-12-17 01:33:20.50 +0000")): "listed",
+    report("brandnewd-3.ips", killed("brandnewd", before)): "red",  # before the stop step
+    report("brandnewd-4.ips", killed("brandnewd", after, signal="SIGSEGV")): "red",
+    report("brandnewd-5.ips", killed("brandnewd", after, indicator="XPC_EXIT_REASON_FAULT")): "red",
+    report("brandnewd-6.ips", killed("brandnewd", after, platform=1)): "red",
+    report("brandnewd-7.ips", killed("brandnewd", after, platform=True)): "red",
+    report("brandnewd-8.ips", killed("brandnewd", "yesterday")): "red",
+    report("brandnewd-9.ips", killed("brandnewd", after).split("\n")[0] + "\nnot json\n"): "red",
+    host("brandnewd-10.ips", killed("brandnewd", after)): "red",  # simulator processes report to the user's folder
+    report("Herdr-3.ips", killed("Herdr", after)): "listed",  # the app killed at shutdown is no crash either
+}
+cr.STOP_STARTED = stop
+for path, want in shutdown.items():
+    got, why = cr.classify(path)
+    assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
+cr.STOP_STARTED = None  # no marker: nothing is a shutdown kill
+got, why = cr.classify(report("brandnewd-11.ips", killed("brandnewd", after)))
+assert got == "red", why
+extra = len(shutdown) + 1
 # The script itself: a lone surrogate in a header must not stop the other files' lines.
 import subprocess
 import sys
@@ -95,4 +126,4 @@ odd = report("odd-name.ips", '{"app_name":"\\ud800","platform":7}\n{}\n')
 herdr = report("Herdr-2.ips", ips("Herdr", 7))
 out = subprocess.run([sys.executable, "-I", spec.origin], input=f"{odd}\n{herdr}\n", capture_output=True, text=True, check=True).stdout
 assert [l.split("\t")[0] for l in out.splitlines()] == ["red", "red"], out
-print(f"ok: {len(cases) + 1} cases")
+print(f"ok: {len(cases) + extra + 1} cases")

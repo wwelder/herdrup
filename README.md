@@ -276,10 +276,13 @@ relaunch a crashed app and pass); so does any error while scanning (a report fol
 missing, unreadable or behind a parent that denies traversal). Some runner files are listed by
 name in the job summary instead: crashes of the iOS simulator system daemons named in
 `Tools/ci/crash-reports.py` (they crash on every hosted runner whatever the app does, or are
-killed when the simulator shuts down), and three host kinds that are not crashes: `.diag`
-resource reports (an empty hidden one is still being written), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
-`JetsamEvent-*.ips` memory-pressure reports. Anything else is red, so a new daemon fails the
-job until a PR names it there. Each report's first lines are in that step's log.
+killed when the simulator shuts down); any simulator process the job's own shutdown killed
+(SIGKILL after the SIGTERM timeout, timestamped after the stop step started); and three host
+kinds that are not crashes: `.diag` resource reports (an empty hidden one is still being
+written), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
+`JetsamEvent-*.ips` memory-pressure reports. Anything else is red: a crash before the stop
+step, or a death of any other kind, fails the job unless a PR names the daemon there. Each
+report's first lines are in that step's log.
 Manual reruns execute the entire selected job.
 The optimized Settings job builds only the selected simulator architecture and caches
 `Build/Products` for the same workflow run, commit, Xcode/SDK, OS, architecture and workspace.

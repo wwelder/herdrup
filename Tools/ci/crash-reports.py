@@ -6,6 +6,11 @@ Fail-closed: a file is only listed when it is
   - an .ips whose header says it is a process inside the iOS simulator (platform 7)
     named in SIMULATOR_DAEMONS: iOS system services that crash on every hosted runner
     (main run 49833715993) whatever the app does; or
+  - an .ips of a process inside the iOS simulator (platform 7), in the runner user's
+    folder, that the job's own simctl shutdown killed: EXC_CRASH SIGKILL with LIBXPC's
+    XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), timestamped after the
+    stop step started (STOP_STARTED, epoch seconds from that step's marker; without it,
+    nothing counts as a shutdown kill); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
@@ -15,9 +20,10 @@ Fail-closed: a file is only listed when it is
     is_simulated 1 (a fault report: the process was not terminated), or a host
     JetsamEvent-*.ips with bug_type 298 and no platform other than macOS (the
     host's memory-pressure snapshot; a kill that matters shows as a failed result).
-Anything else, an unreadable file or one this cannot parse, is red. A new daemon is
-red until named here in a PR.
+Anything else, an unreadable file or one this cannot parse, is red: a process outside
+SIMULATOR_DAEMONS that crashed before the stop step, or died any other way, is red.
 """
+import datetime
 import json
 import os
 import sys
@@ -50,6 +56,7 @@ IOS_SIMULATOR = 7
 MACOS = 1
 SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
+STOP_STARTED = None  # set by main() from the STOP_STARTED environment variable
 
 
 def from_macos(header, need_platform):
@@ -62,6 +69,26 @@ def from_macos(header, need_platform):
         return False
     os_version = header.get("os_version")
     return isinstance(os_version, str) and os_version.startswith("macOS ")
+
+
+def killed_at_shutdown(header, text):
+    """The report's own fields say the job's simctl shutdown killed it: SIGKILL after the
+    SIGTERM timeout, at or after the stop step started."""
+    if STOP_STARTED is None:
+        return False
+    try:
+        when = datetime.datetime.strptime(header.get("timestamp"), "%Y-%m-%d %H:%M:%S.%f %z")
+        body = json.loads(text.split("\n", 1)[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    exception, termination = body.get("exception"), body.get("termination")
+    return (isinstance(exception, dict) and isinstance(termination, dict)
+            and exception.get("type") == "EXC_CRASH" and exception.get("signal") == "SIGKILL"
+            and termination.get("namespace") == "LIBXPC"
+            and termination.get("indicator") == "XPC_EXIT_REASON_SIGTERM_TIMEOUT"
+            and when.timestamp() >= STOP_STARTED)
 
 
 def classify(path):
@@ -90,6 +117,9 @@ def classify(path):
             return "listed", "host memory-pressure report (JetsamEvent)"
         if header.get("platform") == IOS_SIMULATOR and name in SIMULATOR_DAEMONS:
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
+        if (not on_host and type(header.get("platform")) is int and header["platform"] == IOS_SIMULATOR
+                and killed_at_shutdown(header, head)):
+            return "listed", f"iOS simulator process {name} killed by the stop step's shutdown (SIGTERM timeout)"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
         if path.startswith(SYSTEM_REPORTS) and os.path.basename(path).startswith(".") and not head:
@@ -110,6 +140,11 @@ def main():
     # Odd bytes in a path or header must not stop the sort: escape them, never raise.
     sys.stdin.reconfigure(errors="surrogateescape")
     sys.stdout.reconfigure(errors="backslashreplace")
+    global STOP_STARTED
+    try:
+        STOP_STARTED = float(os.environ["STOP_STARTED"])
+    except (KeyError, ValueError):
+        STOP_STARTED = None  # no marker: no report counts as a shutdown kill
     for path in sys.stdin.read().splitlines():
         if path:
             try:

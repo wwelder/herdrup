@@ -359,6 +359,9 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          # When this step started, for the crash check: a simulator process that this
+          # shutdown kills after its SIGTERM grace writes a report timestamped after it.
+          python3 -I -c 'import time; print(f"{time.time():.3f}")' >"$RUNNER_TEMP/stop-start"
           xcrun simctl shutdown all || echo "::warning::simctl shutdown all failed; waiting for the processes anyway"
           alive() { pgrep -lx 'xcodebuild|simctl|launchd_sim|xcresulttool'; }
           deadline=$((SECONDS + 180))
@@ -383,10 +386,12 @@ jobs:
         # result bundle; any error while scanning (a folder that is missing, unreadable or
         # behind a parent that denies traversal, a find or sort that fails) is red too.
         # Tools/ci/crash-reports.py sorts the runner's files, fail-closed, and is the list:
-        # only crashes of the iOS simulator system daemons it names and three host kinds that
-        # are not crashes (.diag resource reports, ExcUserFault reports whose process was not
-        # terminated, JetsamEvent memory-pressure reports) are listed by name in the job
-        # summary instead of red; anything else is red. Every
+        # only crashes of the iOS simulator system daemons it names, simulator processes the
+        # stop step's shutdown killed (SIGKILL after the SIGTERM timeout, after the step's
+        # $RUNNER_TEMP/stop-start), and three host kinds that are not crashes (.diag resource
+        # reports, ExcUserFault reports whose process was not terminated, JetsamEvent
+        # memory-pressure reports) are listed by name in the job summary instead of red;
+        # anything else is red. Every
         # attached report is red. Each runner report's first lines go to the log; the
         # receipts were uploaded above.
         if: always()
@@ -413,7 +418,9 @@ jobs:
             echo "::error::cannot search TestReceipts for attached crash reports"
             exit 1
           fi
-          if ! sorted=$(printf '%s\n' "$host" | sed '/^$/d' | sort | python3 -I Tools/ci/crash-reports.py); then
+          # Without the stop step's marker no report counts as killed by its shutdown.
+          stop_started=$(cat "$RUNNER_TEMP/stop-start" 2>/dev/null || true)
+          if ! sorted=$(printf '%s\n' "$host" | sed '/^$/d' | sort | STOP_STARTED="$stop_started" python3 -I Tools/ci/crash-reports.py); then
             echo "::error::could not sort the runner's crash reports"
             exit 1
           fi
@@ -422,7 +429,7 @@ jobs:
           listed=$(printf '%s\n' "$sorted" | awk -F'\t' '$1 == "listed" { print $2 ": " $3 }')
           if [ -n "$listed" ]; then
             printf '%s\n' "$listed" | while read -r line; do echo "::warning::not red, listed: $line"; done
-            { echo "### Reports listed, not red (named simulator daemons; host resource, fault and memory reports)"
+            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the stop step's shutdown; host resource, fault and memory reports)"
               printf '%s\n' "$listed" | sed 's/^/- /'; } >>"$GITHUB_STEP_SUMMARY"
           fi
           unread=0
