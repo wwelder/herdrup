@@ -32,13 +32,15 @@ final class CachedHomeTests: XCTestCase {
     /// so this is the connect failing, not a background refresh, and its guidance must show.
     /// The "Updating" mark must not stay up for good.
     func testAFirstConnectionFailureShowsItsGuidanceOverTheKeptRoster() {
+        // 8 s, not less: a slow launch can idle seconds after the app first draws, and the
+        // kept roster must still be up when the first check runs (see the Retry test).
         let app = XCUIApplication.launched(mock: "cachedhome", environment: [
-            "HERDR_MOCK_LIST_DELAY": "3", "HERDR_MOCK_LIST_FAIL": "daemonUnavailable"])
+            "HERDR_MOCK_LIST_DELAY": "8", "HERDR_MOCK_LIST_FAIL": "daemonUnavailable"])
 
         XCTAssertTrue(element(app, "agent-row-w1:p1").exists(within: 4), "the kept roster did not paint")
         XCTAssertTrue(element(app, "agents-updating").exists, "a kept roster is marked as updating")
 
-        XCTAssertTrue(app.staticTexts["herdr isn't running on cachedhome"].exists(within: 10),
+        XCTAssertTrue(app.staticTexts["herdr isn't running on cachedhome"].exists(within: 15),
                       "the failed connection was hidden behind the kept roster")
         XCTAssertTrue(app.buttons["retry"].exists, "the guidance offers a retry")
         XCTAssertTrue(element(app, "agents-updating").gone(within: 3),
@@ -49,15 +51,18 @@ final class CachedHomeTests: XCTestCase {
     /// shows that failure's guidance, not the first one's: the daemon was down, the owner
     /// started it, and it turns out too old.
     func testARetryThatFailsDifferentlyReplacesTheFirstFailuresGuidance() {
+        // Every agent.list waits this long. With 2 s, main run 49889109316's app drew the kept
+        // roster 1.6 s before XCTest finished waiting for it to idle, and the first failure's
+        // guidance had replaced the roster by the first check: 8 s leaves room for that.
         let app = XCUIApplication.launched(mock: "cachedhome", environment: [
-            "HERDR_MOCK_LIST_DELAY": "2", "HERDR_MOCK_LIST_FAIL": "daemonUnavailable,incompatible"])
+            "HERDR_MOCK_LIST_DELAY": "8", "HERDR_MOCK_LIST_FAIL": "daemonUnavailable,incompatible"])
 
         XCTAssertTrue(element(app, "agent-row-w1:p1").exists(within: 4), "the kept roster did not paint")
         let notRunning = app.staticTexts["herdr isn't running on cachedhome"]
-        XCTAssertTrue(notRunning.exists(within: 10), "the first failure's guidance did not show")
+        XCTAssertTrue(notRunning.exists(within: 15), "the first failure's guidance did not show")
 
         app.buttons["retry"].tap()
-        XCTAssertTrue(app.staticTexts["herdr here is too old"].exists(within: 10),
+        XCTAssertTrue(app.staticTexts["herdr here is too old"].exists(within: 15),
                       "the Retry's failure kept the first failure's guidance")
         XCTAssertFalse(notRunning.exists)
     }

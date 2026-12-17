@@ -31,13 +31,23 @@ final class AgentFoldersTests: XCTestCase {
         return enyo
     }
 
-    /// Scrolls the list (down, or back `up`) until `element` is on screen, at most `swipes` times.
+    /// Scrolls the list (down, or back `up`) until `element` is on screen and clear of the
+    /// floating tab bar, at most `swipes` times. A row behind the glass tab bar still reads
+    /// hittable, and a swipe there drags the tab bar's selection instead: main run
+    /// 49889109316 swiped right at y 899 on the tab bar and landed on Board.
     private func scrollTo(_ element: XCUIElement, in app: XCUIApplication, up: Bool = false, swipes: Int = 6) {
         let scroll = app.scrollViews["agent-roster-scroll"]
-        for _ in 0..<swipes where !(element.exists && element.isHittable) {
+        let tabBar = app.tabBars.firstMatch
+        func clear() -> Bool {
+            guard element.exists, element.isHittable else { return false }
+            guard tabBar.exists else { return true }
+            let bar = tabBar.frame
+            return bar.minY < app.frame.midY || element.frame.maxY <= bar.minY  // a top bar never covers rows
+        }
+        for _ in 0..<swipes where !clear() {
             if up { scroll.swipeDown(velocity: .slow) } else { scroll.swipeUp(velocity: .slow) }
         }
-        XCTAssertTrue(element.waitForHittable(timeout: 3), "\(element) never came on screen")
+        XCTAssertTrue(poll(3, every: 0.1, clear), "\(element) never came on screen clear of the tab bar")
     }
 
     /// Swipes right on `row` until its swipe actions show; returns the action `identifier`.

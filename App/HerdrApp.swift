@@ -340,8 +340,11 @@ struct RootView: View {
             // Slow-network fix 4: a cold start whose agent.list is slow. The cache holds the
             // last launch's roster, so the rows and the "Updating" mark show at once and the
             // fresh roster replaces them when the mock answers.
+            // No background poll inside a test's window (60 s): its 8 s list delay would let
+            // the 5 s poll answer for a Retry, and the tests are about Retry's own answer.
             TerminalHomeView(client: CachedHomeMock.client(), onDisconnect: {},
-                             onTrustHostKey: { _ in false })
+                             onTrustHostKey: { _ in false },
+                             agentListPollIntervalNanoseconds: 60_000_000_000)
         case .folders:
             let _ = AgentFoldersMockTransport.prepared
             TerminalHomeView(client: HerdrClient(transport: AgentFoldersMockTransport()), onDisconnect: {},
