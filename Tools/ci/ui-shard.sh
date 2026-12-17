@@ -470,7 +470,10 @@ case "$shard" in
     # exceeded its 30m budget" on its 79th case; its 69 cases that passed there and on
     # Xcode 26 took 1738 s against 1351 s in run 40686976698 (x1.29), whose whole round
     # took 25 min, so a green round now needs ~33 min.
-    run_suite iPhoneApp "$IPHONE_UDID" 40m -only-testing:HerdrUITests "${skip[@]}" || failed=1
+    # 55m: main run 49889109316 spent 2334 s (38.9 min) on this round's tests against 40m;
+    # 49956283808 ran its first 18 classes 6% slower (2115 s -> 2250 s), ran out of the 40m in
+    # SettingsTests with every case passing, and needed ~41.5 min of tests for the round.
+    run_suite iPhoneApp "$IPHONE_UDID" 55m -only-testing:HerdrUITests "${skip[@]}" || failed=1
     swiftterm_api iPhone "$IPHONE_UDID" || failed=1
     # Herdrup Desktop's 11-inch references; the 13-inch ones run in the ipad shard. This
     # shard had the most room (31 min against the ipad shard's 60 in run 40655871305).

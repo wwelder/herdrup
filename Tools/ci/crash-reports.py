@@ -52,6 +52,11 @@ SIMULATOR_DAEMONS = {
     "passwordbreachd",
     "siriactionsd",
     "managedassetsd",  # iPad, the same run
+    # The same kill when ui-shard.sh shuts the iPhone down after its app round, before the
+    # stop step (main run 49956283808, iphone-app).
+    "appconduitd",
+    "mediaanalysisd",
+    "rapportd",
 }
 IOS_SIMULATOR = 7
 MACOS = 1
