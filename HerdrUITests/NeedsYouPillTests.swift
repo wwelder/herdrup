@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// The sticky "needs you" pill (herdrup#551): it shows once the waiting rows scroll out of
 /// sight, counts them, and takes you back to them. Runs on iPhone (the Agents tab) and iPad
@@ -25,6 +26,20 @@ final class NeedsYouPillTests: XCTestCase {
         for _ in 0..<swipes where !done() {
             scroll.swipeUp()
         }
+    }
+
+    /// The mock lists its asking agents (`HERDR_MOCK_WAITING_LATER`) once this name's state is 1.
+    /// The returned token keeps the state alive until the test ends; the state starts at 0.
+    private func startWaitingSwitch() -> Int32 {
+        var token: Int32 = 0
+        XCTAssertEqual(notify_register_check("inc.simcast.herdrup.mock.needs-you.start-waiting", &token),
+                       UInt32(NOTIFY_STATUS_OK))
+        XCTAssertEqual(notify_set_state(token, 0), UInt32(NOTIFY_STATUS_OK))
+        addTeardownBlock {
+            notify_set_state(token, 0)
+            notify_cancel(token)
+        }
+        return token
     }
 
     /// On screen. A lazy row scrolled far away is not even in the tree, which is off screen too.
@@ -62,8 +77,9 @@ final class NeedsYouPillTests: XCTestCase {
         guard UIDevice.current.userInterfaceIdiom != .pad else {
             throw XCTSkip("needs a list several screens tall; the iPhone roster")
         }
+        let startWaiting = startWaitingSwitch()
         let app = XCUIApplication.launched(mock: "needsyou", environment: [
-            "HERDR_MOCK_WAITING": "3", "HERDR_MOCK_WAITING_AFTER": "20",
+            "HERDR_MOCK_WAITING": "3", "HERDR_MOCK_WAITING_LATER": "1",
         ])
         waitForTopOfList(app, firstRow: "w2:p1")
         let pill = needsYouPill(app)
@@ -71,6 +87,7 @@ final class NeedsYouPillTests: XCTestCase {
         XCTAssertFalse(onScreen(row(app, "w2:p1")), "the list is scrolled down")
         XCTAssertFalse(pill.exists, "nobody waits yet, so no pill")
 
+        XCTAssertEqual(notify_set_state(startWaiting, 1), UInt32(NOTIFY_STATUS_OK))
         XCTAssertTrue(pill.waitForExistence(timeout: 30), "the pill appears when agents start waiting off screen")
         XCTAssertEqual(pill.label, "3 agents need you")
         XCTAssertFalse(onScreen(row(app, "w1:p1")), "the waiting rows are still out of sight")
