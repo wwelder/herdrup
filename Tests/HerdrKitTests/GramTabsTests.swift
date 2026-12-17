@@ -75,6 +75,7 @@ final class GramTabsTests: XCTestCase {
             XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: "Claude Code"), true)
             XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: "claude-code"), true)
             XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: "codex"), true)
+            XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: "codex-unlisted"), false)
             XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: "omp"), false)
             XCTAssertEqual(caps?.supportsPromptIntoEmptyBox(for: nil), false)
         }
@@ -126,13 +127,29 @@ final class GramTabsTests: XCTestCase {
             pane: "w1:p1", agentKind: "omp", text: "hi")
         XCTAssertEqual(ompTransport.methods, ["ping", "agent.prompt"])
 
-        // Older server without agent_prompt_into_empty_box capability.
-        let olderTransport = ScriptedTransport { method, _ in
+        // Older server without agent_prompt_into_empty_box capability: non-agy falls back to
+        // agent.prompt, while previously guarded agy fails closed as input_box_unread.
+        let olderClaude = ScriptedTransport { method, _ in
             method == "ping" ? Self.olderPong : Self.promptedReply
         }
-        _ = try await HerdrClient(transport: olderTransport).guardedPrompt(
-            pane: "w1:p1", agentKind: "agy", text: "hi")
-        XCTAssertEqual(olderTransport.methods, ["ping", "agent.prompt"])
+        _ = try await HerdrClient(transport: olderClaude).guardedPrompt(
+            pane: "w1:p1", agentKind: "claude", text: "hi")
+        XCTAssertEqual(olderClaude.methods, ["ping", "agent.prompt"])
+
+        let olderAgy = ScriptedTransport { method, _ in
+            if method == "ping" { return Self.olderPong }
+            XCTFail("older server without agent_prompt_into_empty_box must not send unguarded agy prompt")
+            return Self.promptedReply
+        }
+        do {
+            _ = try await HerdrClient(transport: olderAgy).guardedPrompt(
+                pane: "w1:p1", agentKind: "agy", text: "hi")
+            XCTFail("expected input_box_unread for agy on older server")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "input_box_unread")
+            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+        }
+        XCTAssertEqual(olderAgy.methods, ["ping"])
 
         // Minimal guest pong (no capabilities object at all).
         let minimalGuest = ScriptedTransport { method, _ in
@@ -141,6 +158,25 @@ final class GramTabsTests: XCTestCase {
         _ = try await HerdrClient(transport: minimalGuest).guardedPrompt(
             pane: "w1:p1", agentKind: "claude", text: "hi")
         XCTAssertEqual(minimalGuest.methods, ["ping", "agent.prompt"])
+    }
+
+    func testGuardedPromptFailsClosedOnMissingAgentKindWhenServerGuardsPrompts() async throws {
+        for missingKind in [nil, "", "   "] as [String?] {
+            let t = ScriptedTransport { method, _ in
+                if method == "ping" { return Self.fullCapabilitiesPong }
+                XCTFail("must not send \(method) when agentKind is missing on a guarded server")
+                return Self.promptedReply
+            }
+            do {
+                _ = try await HerdrClient(transport: t).guardedPrompt(
+                    pane: "w1:p1", agentKind: missingKind, text: "hi")
+                XCTFail("expected input_box_unread for missing agentKind")
+            } catch let error as APIError {
+                XCTAssertEqual(error.code, "input_box_unread")
+                XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+            }
+            XCTAssertEqual(t.methods, ["ping"])
+        }
     }
 
     func testPromptIntoEmptyBoxRefusalsPropagateAndInvalidRequestFailsClosed() async throws {
@@ -179,22 +215,60 @@ final class GramTabsTests: XCTestCase {
                        "must never fall back to agent.prompt after invalid_request")
     }
 
-    func testGuardedPromptFailsClosedWhenCapabilityProbeThrowsTransportError() async throws {
+    func testGuardedPromptFailsClosedWhenCapabilityProbeFailsOrTimesOut() async throws {
         struct Boom: Error {}
-        let t = ScriptedTransport { method, _ in
+        let transportErr = ScriptedTransport { method, _ in
             if method == "ping" { throw Boom() }
             XCTFail("must not send \(method) when capability probe fails")
             return Self.promptedReply
         }
         do {
-            _ = try await HerdrClient(transport: t).guardedPrompt(
+            _ = try await HerdrClient(transport: transportErr).guardedPrompt(
                 pane: "w1:p1", agentKind: "agy", text: "hi")
             XCTFail("expected input_box_unread when ping fails")
         } catch let error as APIError {
             XCTAssertEqual(error.code, "input_box_unread")
             XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
         }
-        XCTAssertEqual(t.methods, ["ping"])
+        XCTAssertEqual(transportErr.methods, ["ping"])
+
+        // A ping timeout is strictly pre-write and MUST map to input_box_unread (notDelivery)
+        // rather than propagating timeout (which PromptRejection classifies as uncertain PTY write).
+        let pingTimeout = ScriptedTransport { method, _ in
+            if method == "ping" {
+                return #"{"id":"x","error":{"code":"timeout","message":"ping timed out"}}"#
+            }
+            XCTFail("must not send \(method) after ping timeout")
+            return Self.promptedReply
+        }
+        do {
+            _ = try await HerdrClient(transport: pingTimeout).guardedPrompt(
+                pane: "w1:p1", agentKind: "claude", text: "hi")
+            XCTFail("expected input_box_unread when ping times out")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "input_box_unread")
+            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent,
+                           "ping timeout must never discard drafts as uncertain delivery")
+        }
+        XCTAssertEqual(pingTimeout.methods, ["ping"])
+
+        // Pre-write guest access errors on ping propagate unchanged.
+        let guestPaused = ScriptedTransport { method, _ in
+            if method == "ping" {
+                return #"{"id":"x","error":{"code":"guest_paused","message":"paused"}}"#
+            }
+            XCTFail("must not send \(method) when guest is paused")
+            return Self.promptedReply
+        }
+        do {
+            _ = try await HerdrClient(transport: guestPaused).guardedPrompt(
+                pane: "w1:p1", agentKind: "agy", text: "hi")
+            XCTFail("expected guest_paused")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "guest_paused")
+            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+        }
+        XCTAssertEqual(guestPaused.methods, ["ping"])
     }
 
     func testPromptableAgentReturnsKindForPrefillDelivery() async throws {

@@ -823,6 +823,7 @@ struct GuestPaneView: View {
             defer { sending = false; sendingAttachmentID = nil; background.end() }
             failedAttachmentID = nil
             var promptAttempted = false
+            var deliveredCount = 0
             if let outgoingID, !(await chatModel.prepareOutgoing(outgoingID, client: client)) {
                 if reply.isEmpty { reply = clearedReply }
                 return
@@ -834,6 +835,7 @@ struct GuestPaneView: View {
                 var prompt = text
                 if !batch.isEmpty {
                     let delivered = try await deliver(batch)
+                    deliveredCount = delivered.count
                     prompt = GramAttachmentPrompt.text(text, delivered: delivered)
                 }
                 chatModel.updateOutgoing(outgoingID, state: .sending, wireText: prompt)
@@ -851,7 +853,15 @@ struct GuestPaneView: View {
                 // Attachments are the guest's own Grams: show them in the Gram tab.
                 if !batch.isEmpty, showsGram { await gram.refresh(client: client, access: access) }
             } catch {
-                note = failureNote(error)
+                let reason = failureNote(error)
+                if promptAttempted, deliveredCount > 0,
+                   let api = error as? APIError, !PromptRejection(api).mayHaveReachedAgent {
+                    note = deliveredCount == 1 && batch.count == 1
+                        ? "File uploaded. \(reason)"
+                        : GramAttachmentSender.progressNote(reason, delivered: deliveredCount, total: batch.count)
+                } else {
+                    note = reason
+                }
                 let state: TranscriptSendState
                 if !promptAttempted {
                     state = .notDelivered("Attachment upload did not complete.")

@@ -7729,9 +7729,13 @@ struct TerminalPaneContent: View {
             } catch let apiError as APIError {
                 outgoingModel?.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: apiError))
                 guard PromptRejection(apiError).mayHaveReachedAgent else {
-                    actionNote = GramAttachmentSender.progressNote(
-                        Self.promptRejectionNote(for: apiError),
-                        delivered: delivered.count, total: attachments.count)
+                    let note = Self.promptRejectionNote(for: apiError)
+                    if delivered.count == 1, attachments.count == 1 {
+                        actionNote = "File uploaded. \(note)"
+                    } else {
+                        actionNote = GramAttachmentSender.progressNote(
+                            note, delivered: delivered.count, total: attachments.count)
+                    }
                     return
                 }
                 actionNote = Self.promptRejectionNote(for: apiError)
@@ -7918,32 +7922,50 @@ struct TerminalPaneContent: View {
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
+    private enum PrefillAttemptOutcome {
+        case delivered
+        case retry
+        case stopped
+    }
+
     /// One prompt-only delivery attempt for a pending pre-fill. The tested
     /// `prefillDelivery` decision governs it: with a pending pre-fill it yields
     /// `.prompt` (deliver) or `.waitForComposer` (do nothing) — NEVER a raw path —
-    /// so a pre-filled task can never be typed into a booting shell. Returns whether
-    /// it delivered.
-    @discardableResult
-    private func deliverPrefillOnce() async -> Bool {
+    /// so a pre-filled task can never be typed into a booting shell.
+    private func deliverPrefillOnce() async -> PrefillAttemptOutcome {
         // A list sent within the last second is current enough: on the page's first tick
         // that is the one its status resolve just fetched, not a second ~55 KB list.
         let promptable = try? await client.promptableAgent(pane: paneID, listSentAfter: .now - .seconds(1))
         let ready = promptable != nil
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
+            let textToSend = reply
             do {
                 try await client.guardedPrompt(
-                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: reply)
-                reply = ""
+                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: textToSend)
+                if reply == textToSend { reply = "" }
                 pendingPrefill = false
                 actionNote = nil
                 await refresh()
-                return true
+                return .delivered
+            } catch let error as APIError {
+                // Stop auto-delivery on empty-box refusals or uncertain delivery so we never
+                // loop and auto-submit later user edits or duplicate a prompt that may have landed.
+                if error.code == "input_box_has_text" || error.code == "input_box_unread"
+                    || PromptRejection(error).mayHaveReachedAgent {
+                    pendingPrefill = false
+                    actionNote = Self.promptRejectionNote(for: error)
+                    return .stopped
+                }
+                return .retry  // composer present but herdr not ready yet (e.g. agent_not_ready)
             } catch {
-                return false   // composer present but herdr not ready yet, or transient
+                // Transport failure during the prompt RPC may have occurred after the PTY write.
+                pendingPrefill = false
+                actionNote = "couldn't confirm delivery — check the terminal before sending again"
+                return .stopped
             }
         case .waitForComposer, .normalReply:
-            return false
+            return .retry
         }
     }
 
@@ -7961,7 +7983,10 @@ struct TerminalPaneContent: View {
         var ticks = 0
         while pendingPrefill && !Task.isCancelled {
             if reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { pendingPrefill = false; return }
-            if await deliverPrefillOnce() { return }
+            switch await deliverPrefillOnce() {
+            case .delivered, .stopped: return
+            case .retry: break
+            }
             actionNote = "starting \(title)…"
             ticks += 1
             if ticks >= maxTicks {

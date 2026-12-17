@@ -681,11 +681,13 @@ public actor HerdrClient {
 
     /// Sends a guarded prompt: calls `agent.prompt_into_empty_box` whenever `ping` advertises
     /// `agent_prompt_into_empty_box == true` and includes `agentKind` in
-    /// `agent_prompt_into_empty_box_agents`, otherwise calls `agent.prompt`.
+    /// `agent_prompt_into_empty_box_agents`.
     ///
-    /// If capabilities have not been probed yet and the `ping` fails with a non-API transport
-    /// error, fails closed as `input_box_unread` (before any PTY write) so a transient probe
-    /// failure never silently bypasses the empty-box guard.
+    /// Fails closed as `input_box_unread` (without writing to the PTY) whenever:
+    /// - Capabilities cannot be probed (transport error or `ping` timeout — never misclassified as
+    ///   uncertain PTY delivery so the caller preserves drafts/attachments);
+    /// - The server advertises guarded prompts but `agentKind` is nil/blank (unknown pane kind);
+    /// - The pane is `agy` on an older server that does not advertise `agent_prompt_into_empty_box`.
     @discardableResult
     public func guardedPrompt(
         pane: String,
@@ -694,20 +696,34 @@ public actor HerdrClient {
         waitUntil: [String]? = nil,
         timeoutMs: Int? = nil
     ) async throws -> PromptDelivery? {
-        if let agentKind, !agentKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let capabilities: ServerCapabilities?
-            do {
-                capabilities = try await knownCapabilities()
-            } catch let error as APIError {
-                throw error
-            } catch {
-                throw APIError.inputBoxUnread
-            }
-            if capabilities?.supportsPromptIntoEmptyBox(for: agentKind) == true {
+        let capabilities: ServerCapabilities?
+        do {
+            capabilities = try await knownCapabilities()
+        } catch let error as APIError where !PromptRejection(error).mayHaveReachedAgent {
+            throw error
+        } catch {
+            // `ping` never writes to the PTY; map timeouts and transport errors to a pre-write
+            // refusal so callers never discard the user's draft or attachment retry state.
+            throw APIError.inputBoxUnread
+        }
+
+        let trimmedKind = agentKind?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let kind = trimmedKind, !kind.isEmpty {
+            if capabilities?.supportsPromptIntoEmptyBox(for: kind) == true {
                 return try await promptIntoEmptyBox(
                     pane: pane, text: text, waitUntil: waitUntil, timeoutMs: timeoutMs)
             }
+            // Previously guarded `agy` panes must never silently downgrade to unguarded prompts
+            // on an older server that lacks `agent.prompt_into_empty_box`.
+            if AgentChatSupport.isAgy(kind) {
+                throw APIError.inputBoxUnread
+            }
+        } else if capabilities?.agentPromptIntoEmptyBox == true,
+                  !(capabilities?.agentPromptIntoEmptyBoxAgents.isEmpty ?? true) {
+            // Unknown agent kind on a server that supports guarded prompts: fail closed.
+            throw APIError.inputBoxUnread
         }
+
         return try await prompt(pane: pane, text: text, waitUntil: waitUntil, timeoutMs: timeoutMs)
     }
 

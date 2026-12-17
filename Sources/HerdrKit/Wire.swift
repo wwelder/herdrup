@@ -1261,13 +1261,21 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
     /// among the agent kinds it guards.
     public func supportsPromptIntoEmptyBox(for agentKind: String?) -> Bool {
         guard agentPromptIntoEmptyBox,
-              let kind = agentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !kind.isEmpty
+              let raw = agentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
         else { return false }
+        let canonical = Self.canonicalPromptAgentKind(raw)
         return agentPromptIntoEmptyBoxAgents.contains { advertised in
             let entry = advertised.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !entry.isEmpty else { return false }
-            return kind == entry || kind.hasPrefix(entry + " ") || kind.hasPrefix(entry + "-")
+            return raw == entry || canonical == entry
+        }
+    }
+
+    private static func canonicalPromptAgentKind(_ lowercased: String) -> String {
+        switch lowercased {
+        case "claude-code", "claude code": return "claude"
+        default: return lowercased
         }
     }
 }
