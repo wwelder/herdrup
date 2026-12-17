@@ -140,6 +140,13 @@ final class TerminalInteractionDriver: @unchecked Sendable {
             return try await pane(id).roundTrip(line)
         }
         switch request.method {
+        case "ping":
+            // An older daemon's pong: no capabilities, so prompts take the plain `agent.prompt`
+            // the fixture counts. The shared MockTransport's ping answers `{}`, which does not
+            // decode as a pong; since #70 a prompt pings first and fails closed as
+            // input_box_unread when the ping does not decode, so every send here was refused
+            // ("couldn't find the agent's input box", main run 50105362896).
+            return Self.json(["id": request.id, "result": ["type": "pong", "version": "0.9.4", "protocol": 16]])
         case "agent.list":
             return Self.json(["id": request.id, "result": ["type": "agent_list", "agents": Self.fixtureAgents]])
         case "pane.set_pty_size":
