@@ -30,6 +30,8 @@ struct ChatMermaidView: View {
     @State private var width: CGFloat = 0
 
     private static let shape = RoundedRectangle(cornerRadius: 12)
+    /// Renders tried before the block settles for its code.
+    private static let attempts = 3
     private static let inset: CGFloat = 10
 
     private var isSVG: Bool { kind == "svg" }
@@ -81,11 +83,22 @@ struct ChatMermaidView: View {
                 rendered = hit
                 return
             }
-            do {
-                rendered = try await MermaidRenderer.shared.render(request)
-                failed = false
-            } catch {
-                failed = true
+            // A failure that is not the diagram's own (the page broke, or ran out of time
+            // setting up or on its cold first draw) gets another try on a fresh page, as
+            // `MermaidRenderer` intends; giving up at once showed a valid diagram as code for
+            // as long as the row lived (main run 49995016785, iPad).
+            for attempt in 1...Self.attempts {
+                do {
+                    rendered = try await MermaidRenderer.shared.render(request)
+                    failed = false
+                    return
+                } catch {
+                    if Task.isCancelled || attempt == Self.attempts
+                        || MermaidRenderer.shared.hasFailed(request) {
+                        failed = true
+                        return
+                    }
+                }
             }
         }
         .fullScreenCover(isPresented: $viewing) { viewer }
