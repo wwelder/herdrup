@@ -5323,8 +5323,9 @@ private enum PastedFile {
     /// For recording what other apps put on a copy or a drag, the corpus the classifier is
     /// tested against: `HERDR_DEBUG_PASTEBOARD_LOG=<Mac path>` appends one JSON line per
     /// event, types in order and `suggestedName`, never contents. On becoming active it logs
-    /// the pasteboard's TYPES (metadata, no "Allow Paste" prompt); a paste or a drop on the
-    /// composer logs its item providers.
+    /// the pasteboard's TYPES (metadata, no "Allow Paste" prompt), which is how a copy is
+    /// recorded; a paste or a drop is logged with its item providers only when the
+    /// attachment pipeline takes it (`takeReplyItems`), not when UIKit pastes or drops text.
     enum Log {
         static let path = ProcessInfo.processInfo.environment["HERDR_DEBUG_PASTEBOARD_LOG"]
 

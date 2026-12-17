@@ -1,3 +1,4 @@
+#if canImport(UniformTypeIdentifiers)
 import XCTest
 import UniformTypeIdentifiers
 @testable import HerdrKit
@@ -55,6 +56,13 @@ final class PastedTypesTests: XCTestCase {
             ("review", "a 3D model", ["com.pixar.universal-scene-description-mobile"],
              "com.pixar.universal-scene-description-mobile"),
             ("review", "a file of a type no app declares", ["dyn.ah62d4rv4ge80e5pe"], "dyn.ah62d4rv4ge80e5pe"),
+            ("review", "a movie with its thumbnail", ["public.movie", "public.png"], "public.movie"),
+            ("review", "audio beside its title as text", ["public.audio", "public.utf8-plain-text"], "public.audio"),
+            ("review", "an image of an abstract type beside its link", ["public.image", "public.url"], "public.image"),
+            ("review", "a camera raw with its preview", ["public.camera-raw-image", "public.jpeg"], "public.camera-raw-image"),
+            ("review", "a video with its link", ["public.video", "public.url"], "public.video"),
+            ("review", "Files' mark after a preview", ["public.png", finode, "com.adobe.pdf"], "com.adobe.pdf"),
+            ("review", "Files' mark after a link", ["public.url", finode, "public.plain-text"], "public.plain-text"),
             ("review", "bare data, nothing else", ["public.data"], "public.data"),
             ("review", "bare data beside text", ["public.data", "public.utf8-plain-text"], nil),
             ("review", "a contact card", ["public.vcard", "public.utf8-plain-text"], nil),
@@ -79,3 +87,4 @@ final class PastedTypesTests: XCTestCase {
         }
     }
 }
+#endif

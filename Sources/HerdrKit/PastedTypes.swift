@@ -1,3 +1,4 @@
+#if canImport(UniformTypeIdentifiers)
 import UniformTypeIdentifiers
 
 /// WHICH OF A PASTED OR DROPPED ITEM'S TYPES IS THE FILE, from the item's type identifiers
@@ -7,13 +8,15 @@ import UniformTypeIdentifiers
 /// from Safari, Photos and Files):
 /// - A **file url** names the file, whatever else is offered beside it.
 /// - **Files** (iPad) marks a copied file with `com.apple.DocumentManager.FINode.File` before
-///   the file's own type, which can be text (a .txt, a .json): that type is the file.
-/// - Otherwise a **file format**: data with a filename extension that is not text, a link, a
-///   contact card or a rich-text form of a selection. A document outranks the images offered
-///   beside it (previews, a Finder icon).
-/// - **Auxiliary data**, a data type no file can have (no filename extension: a link's title
-///   `public.url-name`, its LinkPresentation metadata, a text selection's ranges, bare
-///   `public.data`), describes what else is offered. It is the file only when the item offers
+///   the file's own type, which can be text (a .txt, a .json): the first type after the mark
+///   is the file.
+/// - Otherwise a **file format**: content (an image, a movie, a document, even an abstract
+///   `public.movie`) or data with a filename extension, that is not text, a link, a contact
+///   card or a rich-text form of a selection. A document outranks the images offered beside
+///   it (previews, a Finder icon).
+/// - **Auxiliary data**, data that is neither (a link's title `public.url-name`, its
+///   LinkPresentation metadata, a text selection's ranges, bare `public.data`), describes
+///   what else is offered. It is the file only when the item offers
 ///   nothing else: no text, no link, no file format.
 public enum PastedTypes {
     /// Files' mark on a copied file (undeclared: `UTType` does not know it).
@@ -23,7 +26,10 @@ public enum PastedTypes {
     public static func fileType(_ identifiers: [String]) -> UTType? {
         let types = identifiers.compactMap { UTType($0) }
         if let url = types.first(where: { $0.conforms(to: .fileURL) }) { return url }
-        if identifiers.contains(filesItem), let named = types.first(where: isData) { return named }
+        if let mark = identifiers.firstIndex(of: filesItem),
+           let named = identifiers[(mark + 1)...].lazy.compactMap({ UTType($0) }).first(where: isData) {
+            return named
+        }
         let formats = types.filter(isFileFormat)
         if let format = formats.first(where: { !$0.conforms(to: .image) })
             ?? formats.first(where: { $0 != .icns }) ?? formats.first {
@@ -45,17 +51,23 @@ public enum PastedTypes {
     }
 
     private static func isAuxiliary(_ type: UTType) -> Bool {
-        isData(type) && type.preferredFilenameExtension == nil
+        isData(type) && !isFormatLike(type)
             && !type.conforms(to: .text) && !type.conforms(to: .url) && type != .flatRTFD
+    }
+
+    /// Content, or data a file can have (a filename extension).
+    private static func isFormatLike(_ type: UTType) -> Bool {
+        type.conforms(to: .content) || type.preferredFilenameExtension != nil
     }
 
     /// A Safari bookmark is a saved link (macOS declares it, with `.webbookmark`).
     private static let bookmark = UTType("com.apple.safari.bookmark")
 
     private static func isFileFormat(_ type: UTType) -> Bool {
-        guard isData(type), type.preferredFilenameExtension != nil else { return false }
+        guard isData(type), isFormatLike(type) else { return false }
         return !type.conforms(to: .text) && !type.conforms(to: .url) && !type.conforms(to: .vCard)
             && type != .rtf && type != .flatRTFD && type != .webArchive
             && !(bookmark.map(type.conforms(to:)) ?? false)
     }
 }
+#endif
