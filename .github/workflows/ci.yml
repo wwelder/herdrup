@@ -363,7 +363,7 @@ jobs:
           # shutdown kills after its SIGTERM grace writes a report timestamped after it.
           # A failed write must not skip the cleanup below: no marker, no shutdown exemptions.
           if ! python3 -I -c 'import time; print(f"{time.time():.3f}")' >"$RUNNER_TEMP/stop-start"; then
-            rm -f "$RUNNER_TEMP/stop-start"
+            rm -f "$RUNNER_TEMP/stop-start" || true  # a leftover that does not parse counts as no marker
             echo "::warning::could not record the stop step's start; no report counts as killed by its shutdown"
           fi
           xcrun simctl shutdown all || echo "::warning::simctl shutdown all failed; waiting for the processes anyway"
