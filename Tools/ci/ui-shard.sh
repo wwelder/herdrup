@@ -147,6 +147,16 @@ boot_simulator() {
   ' _ "$udid" 2>&1 | tee -a "$log" || status=$?
   if [ "$status" -ne 0 ]; then
     echo "::error::simulator $udid failed to become ready within $budget (exit $status); see $log"
+    # The receipt of the hang. Main run 50035031796's iPad cold boot printed nothing in its
+    # 10m (bootstatus took 1-3 min in the runs before it), and its log held only the three
+    # stamps above: what the host was busy with and CoreSimulator's own last words are the
+    # evidence a next hang leaves. Bounded: neither asks CoreSimulator anything.
+    {
+      echo "$(date -u +%FT%TZ) busiest processes:"
+      ps -axo pid,etime,pcpu,rss,comm | sort -k3 -nr | head -15
+      echo "$(date -u +%FT%TZ) last lines of CoreSimulator.log:"
+      tail -n 80 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log"
+    } >>"$log" 2>&1 || true
     return 1
   fi
   # iOS shows a "Speed up your typing by sliding your finger…" tip over the first software
