@@ -8,7 +8,8 @@ Fail-closed: a file is only listed when it is
     (main run 49833715993) whatever the app does; or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
-    was left running; not a crash; or
+    was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
+    SYSTEM_REPORTS), such a report still being written when the job scans; or
   - in the system's report folder (SYSTEM_REPORTS; simulator processes report to the
     runner user's), a host ExcUserFault_*.ips whose header says platform 1 (macOS) and
     is_simulated 1 (a fault report: the process was not terminated), or a host
@@ -35,6 +36,14 @@ SIMULATOR_DAEMONS = {
     "dtdeviceinfod",
     "logd",
     "nsurlsessiond",
+    # The same shutdown kills, main run 49889109316.
+    "SafariBookmarksSyncAgent",
+    "akd",
+    "calaccessd",
+    "filecoordinationd",
+    "hybridsearchd",
+    "passwordbreachd",
+    "siriactionsd",
 }
 IOS_SIMULATOR = 7
 MACOS = 1
@@ -82,6 +91,8 @@ def classify(path):
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
+        if path.startswith(SYSTEM_REPORTS) and os.path.basename(path).startswith(".") and not head:
+            return "listed", "host resource report still being written (empty hidden .diag)"
         fields = {}
         for line in head.splitlines():
             key, sep, value = line.partition(":")
