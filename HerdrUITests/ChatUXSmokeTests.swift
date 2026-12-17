@@ -232,14 +232,9 @@ final class ChatUXSmokeTests: XCTestCase {
         XCTAssertFalse(code.exists, "The diagram source must not be drawn as code")
         record(app, "Mermaid reply drawn as a diagram")
 
-        image.tap()
-        let viewer = app.descendants(matching: .any)["chat-mermaid-viewer"].firstMatch
-        XCTAssertTrue(viewer.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertGreaterThan(viewer.frame.height, 100, "\(viewer.frame)")
-        record(app, "Mermaid viewer full screen")
-        app.buttons["chat-mermaid-viewer-done"].tap()
-        XCTAssertTrue(viewer.waitForNonExistence(timeout: 10))
-
+        // Show code BEFORE the viewer, never after it: closing the full-screen viewer lets the
+        // chat re-pin to its tail a few seconds later and move the block under a pending tap
+        // (the SVG test's toggle tap opened its viewer instead in main run 50105362896).
         // The chat follows its tail, so the block's header can sit under the top bar: bring
         // it into view the way a reader would.
         let toggle = app.buttons["chat-mermaid-toggle"]
@@ -253,6 +248,17 @@ final class ChatUXSmokeTests: XCTestCase {
         XCTAssertFalse(app.buttons["chat-mermaid-image"].exists)
         toggle.tap()
         XCTAssertTrue(app.buttons["chat-mermaid-image"].waitForExistence(timeout: 5))
+
+        for _ in 0..<4 where !image.isHittable {
+            chat.swipeDown(velocity: .slow)
+        }
+        image.tap()
+        let viewer = app.descendants(matching: .any)["chat-mermaid-viewer"].firstMatch
+        XCTAssertTrue(viewer.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertGreaterThan(viewer.frame.height, 100, "\(viewer.frame)")
+        record(app, "Mermaid viewer full screen")
+        app.buttons["chat-mermaid-viewer-done"].tap()
+        XCTAssertTrue(viewer.waitForNonExistence(timeout: 10))
 
         app.buttons["terminal-find"].tap()
         let field = app.textFields["terminal-find-field"]
@@ -300,13 +306,11 @@ final class ChatUXSmokeTests: XCTestCase {
             chat.swipeDown(velocity: .slow)
         }
         record(app, "SVG reply drawn as an image")
-        image.tap()
-        let viewer = app.descendants(matching: .any)["chat-svg-viewer"].firstMatch
-        XCTAssertTrue(viewer.waitForExistence(timeout: 10), app.debugDescription)
-        record(app, "SVG viewer full screen")
-        app.buttons["chat-svg-viewer-done"].tap()
-        XCTAssertTrue(viewer.waitForNonExistence(timeout: 10))
 
+        // Show code BEFORE the viewer, never after it: closing the full-screen viewer lets the
+        // chat re-pin to its tail a few seconds later, and in main run 50105362896 that moved
+        // the block ~40 pt up between XCTest resolving the toggle and the tap, which landed on
+        // the image and opened the viewer again (screen recording).
         let toggle = app.buttons["chat-svg-toggle"].firstMatch
         for _ in 0..<4 where !toggle.isHittable {
             chat.swipeDown(velocity: .slow)
@@ -314,6 +318,18 @@ final class ChatUXSmokeTests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(source.waitForExistence(timeout: 5), "Show code reveals the SVG's source")
         XCTAssertFalse(app.buttons["chat-svg-image"].exists)
+        toggle.tap()
+        XCTAssertTrue(image.waitForExistence(timeout: 5), "Hide code brings the image back")
+
+        for _ in 0..<4 where !image.isHittable {
+            chat.swipeDown(velocity: .slow)
+        }
+        image.tap()
+        let viewer = app.descendants(matching: .any)["chat-svg-viewer"].firstMatch
+        XCTAssertTrue(viewer.waitForExistence(timeout: 10), app.debugDescription)
+        record(app, "SVG viewer full screen")
+        app.buttons["chat-svg-viewer-done"].tap()
+        XCTAssertTrue(viewer.waitForNonExistence(timeout: 10))
     }
 
     /// An expanded thought reads as an aside (round 4): its text, list items and inline code in
