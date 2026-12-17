@@ -120,4 +120,37 @@ final class SerialDeadlineQueueTests: XCTestCase {
         XCTAssertEqual(fastValue, "fast")
         XCTAssertEqual(log.all, ["slow started", "slow finished", "failing started", "fast started"])
     }
+
+    /// `run(limit:)` asks for the limit when the job starts, after the jobs queued before it,
+    /// so what they left decides it; and the limit it gives is the one enforced.
+    func testTheLimitIsAskedForWhenTheJobStarts() async throws {
+        let queue = SerialDeadlineQueue()
+        let log = Log()
+        let first = Task {
+            try await queue.run(timeout: 5, {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                log.add("first finished")
+                return 1
+            })
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let second = Task {
+            try await queue.run(limit: {
+                log.add("second's limit asked")
+                return 0.1
+            }, {
+                log.add("second started")
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return 2
+            })
+        }
+        _ = try await first.value
+        do {
+            _ = try await second.value
+            XCTFail("The limit asked for at the start must be enforced")
+        } catch {
+            XCTAssertEqual(error as? DeadlineExceeded, DeadlineExceeded())
+        }
+        XCTAssertEqual(log.all, ["first finished", "second's limit asked", "second started"])
+    }
 }

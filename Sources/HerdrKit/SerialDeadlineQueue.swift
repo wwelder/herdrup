@@ -26,13 +26,24 @@ public final class SerialDeadlineQueue: @unchecked Sendable {
         _ job: @escaping @Sendable () async throws -> T,
         onTimeout: @escaping @Sendable () async -> Void = {}
     ) async throws -> T {
-        try await enqueue(timeout: timeout, job, onTimeout: onTimeout).value
+        try await enqueue(limit: { timeout }, job, onTimeout: onTimeout).value
+    }
+
+    /// As `run(timeout:)`, with the time limit asked for when the job starts, after every job
+    /// queued before it: for a limit that depends on what those jobs left behind (the mermaid
+    /// renderer gives a fresh page's first draw longer than a warm page's).
+    public func run<T: Sendable>(
+        limit: @escaping @Sendable () async -> TimeInterval,
+        _ job: @escaping @Sendable () async throws -> T,
+        onTimeout: @escaping @Sendable () async -> Void = {}
+    ) async throws -> T {
+        try await enqueue(limit: limit, job, onTimeout: onTimeout).value
     }
 
     /// Appends the job behind the current tail. Synchronous, so the lock is never held
     /// across a suspension point (and stays legal in async code under Swift 6).
     private func enqueue<T: Sendable>(
-        timeout: TimeInterval,
+        limit: @escaping @Sendable () async -> TimeInterval,
         _ job: @escaping @Sendable () async throws -> T,
         onTimeout: @escaping @Sendable () async -> Void
     ) -> Task<T, Error> {
@@ -41,6 +52,7 @@ public final class SerialDeadlineQueue: @unchecked Sendable {
         let previous = tail
         let current = Task<T, Error> {
             await previous?.value
+            let timeout = await limit()
             do {
                 return try await Self.race(timeout: timeout, job)
             } catch let error as DeadlineExceeded {

@@ -6,9 +6,9 @@ final class ChatUXSmokeTests: XCTestCase {
     /// page (`pageTimeout`) and 20 s for the first draw (`firstRenderTimeout`). Waiting less
     /// failed a render still within them (main run 49976855972, iPad: the SVG spinner at
     /// 30 s; the same case drew in ~15 s on its rerun). A page that runs out of them is
-    /// replaced and the block tries again (`ChatMermaidView`), so the wait covers two
-    /// attempts (main run 49995016785, iPad: the first gave up after ~31 s).
-    private static let firstDrawTimeout: TimeInterval = 2 * (30 + 20) + 10
+    /// replaced and the block tries again (`ChatMermaidView.attempts`, 3), so the wait covers
+    /// every attempt (main run 49995016785, iPad: the first gave up after ~31 s).
+    private static let firstDrawTimeout: TimeInterval = 3 * (30 + 20) + 10
     private func launch(failingRefresh: Bool = false, pendingQuestion: Bool = false, large: Bool = false,
                         copyFixture: Bool = false, plan: String = "", mermaid: Bool = false, svg: Bool = false,
                         longSession: Bool = false, subagents: Bool = false,

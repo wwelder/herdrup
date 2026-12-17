@@ -148,6 +148,9 @@ final class MermaidRenderer: NSObject {
     private static let firstRenderTimeout: TimeInterval = 20
     /// Whether the current page has finished a draw; reset with the page (`recyclePage`).
     private var pageHasDrawn = false
+    /// Whether the render job running now started on a page that has not drawn yet (set when
+    /// the job starts, `render`), so its time limit is `firstRenderTimeout`.
+    private var coldDraw = false
     /// Diagrams whose draw already ran out of time once as a fresh page's first draw. That
     /// first timeout is booked to the page (its cold start, on a busy device, main run
     /// 49995016785: a valid diagram showed its code for the session); a second one is the
@@ -181,9 +184,12 @@ final class MermaidRenderer: NSObject {
                 self.recyclePage()
             })
         }
-        let firstDraw = !pageHasDrawn
-        let timeout = firstDraw ? Self.firstRenderTimeout : Self.renderTimeout
-        return try await queue.run(timeout: timeout, { @MainActor () async throws -> Rendered in
+        // The limit is decided when the job starts: the page it draws on is the one the jobs
+        // queued before it left (drawn on, replaced or none yet).
+        return try await queue.run(limit: { @MainActor () async -> TimeInterval in
+            self.coldDraw = !self.pageHasDrawn
+            return self.coldDraw ? Self.firstRenderTimeout : Self.renderTimeout
+        }, { @MainActor () async throws -> Rendered in
             if let hit = self.memory.object(forKey: key as NSString) { return hit }
             if self.failed.contains(key) { throw Failure.invalid }
             self.job += 1
@@ -191,7 +197,8 @@ final class MermaidRenderer: NSObject {
             self.phase = .settingUp
             do {
                 let rendered = try await self.draw(request, key: key, job: job)
-                self.pageHasDrawn = true
+                // A job that already timed out drew on a page since replaced.
+                if job == self.job { self.pageHasDrawn = true }
                 self.remember(rendered)
                 Self.saveToDisk(rendered)
                 return rendered
@@ -202,7 +209,10 @@ final class MermaidRenderer: NSObject {
                 throw error
             }
         }, onTimeout: { @MainActor () async in
-            if firstDraw, self.coldTimeouts.insert(key).inserted {
+            // Retire the timed-out job first: whatever it finishes late (on the page replaced
+            // here) must not book a failure or mark the next page drawn.
+            self.job += 1
+            if self.coldDraw, self.phase == .drawing, self.coldTimeouts.insert(key).inserted {
                 self.settle(key, failure: .page)
             } else {
                 self.settle(key, failure: .timedOut)
