@@ -262,6 +262,22 @@ final class GramTabsTests: XCTestCase {
             XCTAssertEqual(pingError.methods, ["ping"])
         }
 
+        // Malformed ping result (missing "type":"pong") must fail closed rather than caching nil.
+        let malformedPong = ScriptedTransport { method, _ in
+            if method == "ping" { return #"{"id":"x","result":{}}"# }
+            XCTFail("must not send \(method) after malformed pong")
+            return Self.promptedReply
+        }
+        do {
+            _ = try await HerdrClient(transport: malformedPong).guardedPrompt(
+                pane: "w1:p1", agentKind: "claude", text: "hi")
+            XCTFail("expected input_box_unread for malformed pong")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "input_box_unread")
+            XCTAssertFalse(PromptRejection(error).mayHaveReachedAgent)
+        }
+        XCTAssertEqual(malformedPong.methods, ["ping"])
+
         // Pre-write guest access errors on ping propagate unchanged.
         for guestCode in ["guest_paused", "guest_revoked", "guest_forbidden", "host_offline"] {
             let guestError = ScriptedTransport { method, _ in

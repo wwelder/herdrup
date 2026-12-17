@@ -1281,7 +1281,22 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
 }
 
 struct CapabilityPingResult: Decodable {
+    let type: String
     let capabilities: ServerCapabilities?
+
+    enum CodingKeys: String, CodingKey {
+        case type, capabilities
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try c.decode(String.self, forKey: .type)
+        guard type == "pong" else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .type, in: c, debugDescription: "expected pong, got \(type)")
+        }
+        capabilities = try c.decodeIfPresent(ServerCapabilities.self, forKey: .capabilities)
+    }
 }
 
 struct PingResult: Decodable {

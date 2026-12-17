@@ -5818,6 +5818,11 @@ struct TerminalPaneContent: View {
     let transcriptSeenAgent: String?
     /// The page was opened with a `draft` in its reply field (see `init`).
     private let opensWithDraft: Bool
+    /// The original pre-filled task passed at view creation, captured before any async refresh.
+    private let initialPrefillText: String
+    /// True when the pane was opened with a pre-filled task; preserves prompt-only routing
+    /// while `agent` is unresolved even after automatic delivery stops.
+    private let openedWithPrefill: Bool
     /// The draft starts a side question to Claude (`ClaudeSideAnswer`). Its answer shows only
     /// in the terminal, so the page opens there and keeps the reply field in that mode.
     private let sideQuestions: Bool
@@ -5893,7 +5898,7 @@ struct TerminalPaneContent: View {
     /// withheld during this window (the auto-loop owns delivery); once it stops
     /// (delivered or timed out) the button re-enables — but ALWAYS routes a pending
     /// pre-fill through the prompt-only path, never rawKeys.
-    @State private var autoDelivering = false
+    @State private var autoDelivering: Bool
     /// Bumped by the header refresh button to RECONNECT the pane: changing the id below re-creates
     /// the LiveTerminalView (new Coordinator → a fresh pane.stream over a new connection, re-seeded
     /// from the current server state). Useful when the stream has gone stale or its connection dropped.
@@ -6030,7 +6035,11 @@ struct TerminalPaneContent: View {
         _reply = State(initialValue: initialReply.isEmpty ? draft : initialReply)
         opensWithDraft = !draft.isEmpty
         sideQuestions = draft.hasPrefix(ClaudeSideAnswer.command)
-        _pendingPrefill = State(initialValue: !initialReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let hasPrefill = !initialReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        initialPrefillText = initialReply
+        openedWithPrefill = hasPrefill
+        _pendingPrefill = State(initialValue: hasPrefill)
+        _autoDelivering = State(initialValue: hasPrefill)
         _chatModel = StateObject(wrappedValue: ChatModel(target: paneID))
         _showsChat = State(initialValue: !sideQuestions && ChatPreference.showsChat(paneID: paneID))
     }
@@ -7516,7 +7525,15 @@ struct TerminalPaneContent: View {
             sendPromptWithAttachments(text, attachments: replyAttachments)
             return
         }
-        let mode = agent.map { router.mode(for: $0) } ?? .rawKeys
+        let mode: InputMode = if let agent {
+            router.mode(for: agent)
+        } else if openedWithPrefill {
+            // A newly spawned pane opened with a pre-filled task must never fall back to
+            // rawKeys (`pane.send_text`) while its agent record is still unresolved.
+            .intent
+        } else {
+            .rawKeys
+        }
         let plan = router.plan(action: action, pane: paneID, mode: mode)
         let outgoingModel = showingChat && !autoDelivering ? chatModel : nil
         let outgoingID: String?
@@ -7991,10 +8008,10 @@ struct TerminalPaneContent: View {
     /// re-enabled Send still routes through the prompt-only path — never rawKeys.
     /// Nothing is lost and the shell-execution hazard cannot reappear.
     private func deliverPrefillIfNeeded() async {
-        guard pendingPrefill else { return }
-        let initialPrefill = reply
-        autoDelivering = true
         defer { autoDelivering = false }
+        guard pendingPrefill else { return }
+        let initialPrefill = initialPrefillText
+        autoDelivering = true
         let maxTicks = 80                       // 80 × 1.5s ≈ 120s
         var ticks = 0
         while pendingPrefill && !Task.isCancelled {
