@@ -985,10 +985,16 @@ final class TerminalInteractionHarness: ObservableObject {
             // What COPY IN FILES on an iPad puts on the pasteboard for a text file: Files' mark
             // (undeclared), then the file's own type, here text. Recorded on the iPad
             // simulator (runs/2026-12-16-herdrup-composer-classification/corpus).
-            UIPasteboard.general.items = [[
-                PastedTypes.filesItem: Data(),
-                UTType.plainText.identifier: "the text file's contents",
-            ]]
+            // In that order: an item provider keeps it, a dictionary does not.
+            let provider = NSItemProvider()
+            for (type, data) in [(PastedTypes.filesItem, Data()),
+                                 (UTType.plainText.identifier, Data("the text file's contents".utf8))] {
+                provider.registerDataRepresentation(forTypeIdentifier: type, visibility: .all) { load in
+                    load(data, nil)
+                    return nil
+                }
+            }
+            UIPasteboard.general.itemProviders = [provider]
         case "link-metadata-drop":
             // A dropped link with its title and LinkPresentation metadata, data types no file
             // can have: the link is typed in, nothing is attached.

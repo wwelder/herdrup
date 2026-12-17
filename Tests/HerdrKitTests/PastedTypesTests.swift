@@ -63,6 +63,13 @@ final class PastedTypesTests: XCTestCase {
             ("review", "a video with its link", ["public.video", "public.url"], "public.video"),
             ("review", "Files' mark after a preview", ["public.png", finode, "com.adobe.pdf"], "com.adobe.pdf"),
             ("review", "Files' mark after a link", ["public.url", finode, "public.plain-text"], "public.plain-text"),
+            ("review", "a TrueType font with a preview", ["public.truetype-font", "public.png"], "public.truetype-font"),
+            ("review", "a font with its link", ["public.font", "public.url"], "public.font"),
+            ("review", "an OpenDocument file with its link", ["org.oasis-open.opendocument", "public.url"],
+             "org.oasis-open.opendocument"),
+            ("review", "a Unix executable with its path", ["public.unix-executable", "public.utf8-plain-text"],
+             "public.unix-executable"),
+            ("review", "a package", ["com.apple.package", "public.url"], "com.apple.package"),
             ("review", "bare data, nothing else", ["public.data"], "public.data"),
             ("review", "bare data beside text", ["public.data", "public.utf8-plain-text"], nil),
             ("review", "a contact card", ["public.vcard", "public.utf8-plain-text"], nil),
@@ -75,7 +82,7 @@ final class PastedTypesTests: XCTestCase {
         }
     }
 
-    /// Auxiliary data never outranks a file format, whichever comes first.
+    /// Auxiliary data never outranks a file, whichever comes first.
     func testAuxiliaryDataNeverOutranksAFormat() {
         let aux = ["public.url-name", "com.apple.linkpresentation.metadata",
                    "com.apple.cocoa.pasteboard.multiple-text-selection", "public.data"]

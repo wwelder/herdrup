@@ -10,17 +10,25 @@ import UniformTypeIdentifiers
 /// - **Files** (iPad) marks a copied file with `com.apple.DocumentManager.FINode.File` before
 ///   the file's own type, which can be text (a .txt, a .json): the first type after the mark
 ///   is the file.
-/// - Otherwise a **file format**: content (an image, a movie, a document, even an abstract
-///   `public.movie`) or data with a filename extension, that is not text, a link, a contact
-///   card or a rich-text form of a selection. A document outranks the images offered beside
-///   it (previews, a Finder icon).
-/// - **Auxiliary data**, data that is neither (a link's title `public.url-name`, its
-///   LinkPresentation metadata, a text selection's ranges, bare `public.data`), describes
-///   what else is offered. It is the file only when the item offers
-///   nothing else: no text, no link, no file format.
+/// - Otherwise **data or a package** that is not text, a link, a contact card, a rich-text
+///   form of a selection or **auxiliary**. A document outranks the images offered beside it
+///   (previews, a Finder icon).
+/// - **Auxiliary** types are named, never inferred: each describes something else offered in
+///   the same item (`auxiliary`). One is the file only when the item offers nothing else: no
+///   text, no link, no other data. A type not named here is a file, as before: an unknown
+///   companion errs toward attaching, never toward losing a file.
 public enum PastedTypes {
     /// Files' mark on a copied file (undeclared: `UTType` does not know it).
     public static let filesItem = "com.apple.DocumentManager.FINode.File"
+
+    /// Companions recorded beside links and text selections (#53's review rounds; macOS
+    /// declares them all as plain data), and bare `public.data`, the type of anything.
+    private static let auxiliary: [UTType] = [
+        "public.url-name",                                   // a link's title
+        "com.apple.linkpresentation.metadata",               // a link's preview
+        "com.apple.safari.bookmark",                         // a link saved by Safari (macOS)
+        "com.apple.cocoa.pasteboard.multiple-text-selection", // a selection's ranges
+    ].compactMap { UTType($0) }
 
     /// The type to stage of one item, nil when the item is not a file.
     public static func fileType(_ identifiers: [String]) -> UTType? {
@@ -30,10 +38,10 @@ public enum PastedTypes {
            let named = identifiers[(mark + 1)...].lazy.compactMap({ UTType($0) }).first(where: isData) {
             return named
         }
-        let formats = types.filter(isFileFormat)
-        if let format = formats.first(where: { !$0.conforms(to: .image) })
-            ?? formats.first(where: { $0 != .icns }) ?? formats.first {
-            return format
+        let files = types.filter(isFile)
+        if let file = files.first(where: { !$0.conforms(to: .image) })
+            ?? files.first(where: { $0 != .icns }) ?? files.first {
+            return file
         }
         if types.contains(where: { $0.conforms(to: .text) || $0.conforms(to: .url) || isData($0) && !isAuxiliary($0) }) {
             return nil
@@ -41,9 +49,9 @@ public enum PastedTypes {
         return types.first(where: isAuxiliary)
     }
 
-    /// Whether one type, on its own, is a file a reader would attach: a file url or a format.
+    /// Whether one type, on its own, is a file a reader would attach: a file url or a file.
     public static func isAttachment(_ type: UTType) -> Bool {
-        type.conforms(to: .fileURL) || isFileFormat(type)
+        type.conforms(to: .fileURL) || isFile(type)
     }
 
     private static func isData(_ type: UTType) -> Bool {
@@ -51,23 +59,13 @@ public enum PastedTypes {
     }
 
     private static func isAuxiliary(_ type: UTType) -> Bool {
-        isData(type) && !isFormatLike(type)
-            && !type.conforms(to: .text) && !type.conforms(to: .url) && type != .flatRTFD
+        type == .data || auxiliary.contains { type.conforms(to: $0) }
     }
 
-    /// Content, or data a file can have (a filename extension).
-    private static func isFormatLike(_ type: UTType) -> Bool {
-        type.conforms(to: .content) || type.preferredFilenameExtension != nil
-    }
-
-    /// A Safari bookmark is a saved link (macOS declares it, with `.webbookmark`).
-    private static let bookmark = UTType("com.apple.safari.bookmark")
-
-    private static func isFileFormat(_ type: UTType) -> Bool {
-        guard isData(type), isFormatLike(type) else { return false }
+    private static func isFile(_ type: UTType) -> Bool {
+        guard isData(type), !isAuxiliary(type) else { return false }
         return !type.conforms(to: .text) && !type.conforms(to: .url) && !type.conforms(to: .vCard)
             && type != .rtf && type != .flatRTFD && type != .webArchive
-            && !(bookmark.map(type.conforms(to:)) ?? false)
     }
 }
 #endif
