@@ -120,7 +120,18 @@ struct GuestPaneView: View {
     /// pages, and the app's on Gram, as the owner's Gram.
     private var pageGround: Color { showingGram ? Palette.ground : Palette.groundMachine }
 
+    /// In a NavigationStack (bar hidden) so the keyboard always lifts the composer. On iOS 27.2
+    /// a page at the window's root, or in a ZStack over a TabView (`GuestHomeView` on a
+    /// guest-only phone), got no keyboard inset: the composer, Send and the collapse button
+    /// stayed under the keyboard (main run 49889109316). In a NavigationStack or a
+    /// full-screen cover the same page moved above it.
     var body: some View {
+        NavigationStack {
+            page.toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private var page: some View {
         VStack(spacing: 0) {
             header
             statusRow
