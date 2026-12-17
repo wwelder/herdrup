@@ -148,11 +148,22 @@ final class MermaidRenderer: NSObject {
     private static let firstRenderTimeout: TimeInterval = 20
     /// Whether the current page has finished a draw; reset with the page (`recyclePage`).
     private var pageHasDrawn = false
+    /// Diagrams whose draw already ran out of time once as a fresh page's first draw. That
+    /// first timeout is booked to the page (its cold start, on a busy device, main run
+    /// 49995016785: a valid diagram showed its code for the session); a second one is the
+    /// diagram's, so a layout that never ends costs at most two pages.
+    private var coldTimeouts = Set<String>()
 
     /// A render already in memory, for drawing it in the same frame a row appears (no
     /// placeholder flash, so the row's height is right from the start).
     func cached(_ request: Request) -> Rendered? {
         memory.object(forKey: request.key as NSString)
+    }
+
+    /// Whether this diagram failed by its own fault this session (`failed`): drawing it again
+    /// would fail the same way. Any other failure was the page's, worth another try.
+    func hasFailed(_ request: Request) -> Bool {
+        failed.contains(request.key)
     }
 
     func render(_ request: Request) async throws -> Rendered {
@@ -170,7 +181,8 @@ final class MermaidRenderer: NSObject {
                 self.recyclePage()
             })
         }
-        let timeout = pageHasDrawn ? Self.renderTimeout : Self.firstRenderTimeout
+        let firstDraw = !pageHasDrawn
+        let timeout = firstDraw ? Self.firstRenderTimeout : Self.renderTimeout
         return try await queue.run(timeout: timeout, { @MainActor () async throws -> Rendered in
             if let hit = self.memory.object(forKey: key as NSString) { return hit }
             if self.failed.contains(key) { throw Failure.invalid }
@@ -190,7 +202,11 @@ final class MermaidRenderer: NSObject {
                 throw error
             }
         }, onTimeout: { @MainActor () async in
-            self.settle(key, failure: .timedOut)
+            if firstDraw, self.coldTimeouts.insert(key).inserted {
+                self.settle(key, failure: .page)
+            } else {
+                self.settle(key, failure: .timedOut)
+            }
         })
     }
 
