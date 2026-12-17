@@ -246,6 +246,9 @@ final class ChatUXSmokeTests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(code.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(app.buttons["chat-mermaid-image"].exists)
+        for _ in 0..<4 where !toggle.isHittable {  // the source can push the header off the top
+            chat.swipeDown(velocity: .slow)
+        }
         toggle.tap()
         XCTAssertTrue(app.buttons["chat-mermaid-image"].waitForExistence(timeout: 5))
 
@@ -318,6 +321,12 @@ final class ChatUXSmokeTests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(source.waitForExistence(timeout: 5), "Show code reveals the SVG's source")
         XCTAssertFalse(app.buttons["chat-svg-image"].exists)
+        // On an iPhone the source is taller than the image and the chat keeps its bottom
+        // edge, so the header (now "Show image") can sit above the screen (main run
+        // 50166003293: y -110).
+        for _ in 0..<4 where !toggle.isHittable {
+            chat.swipeDown(velocity: .slow)
+        }
         toggle.tap()
         XCTAssertTrue(image.waitForExistence(timeout: 5), "Hide code brings the image back")
 

@@ -68,6 +68,11 @@ SIMULATOR_DAEMONS = {
     # Its emoji wallpaper sibling, the same watchdog kill while the iPhone booted (main run
     # 49995016785, iphone-terminal).
     "EmojiPosterExtension",
+    # The same watchdog kill (scene-update / scene-create, 0x8BADF00D) of Apple's Unity
+    # wallpaper poster and the Calendar app, under host memory pressure (ktriageinfo
+    # mach_vm_allocate_kernel failed) mid-job (main run 50166003293, iphone-terminal).
+    "RhizomePoster",
+    "MobileCal",
 }
 IOS_SIMULATOR = 7
 MACOS = 1
