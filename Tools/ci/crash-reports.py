@@ -9,7 +9,8 @@ Fail-closed: a file is only listed when it is
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
-    SYSTEM_REPORTS), such a report still being written when the job scans; or
+    SYSTEM_REPORTS), such a report still being written, that stays empty and hidden for
+    PENDING_SECONDS (if it gains content or its final name, that is sorted instead); or
   - in the system's report folder (SYSTEM_REPORTS; simulator processes report to the
     runner user's), a host ExcUserFault_*.ips whose header says platform 1 (macOS) and
     is_simulated 1 (a fault report: the process was not terminated), or a host
@@ -21,6 +22,7 @@ red until named here in a PR.
 import json
 import os
 import sys
+import time
 
 SIMULATOR_DAEMONS = {
     "AppIntentsLiveEntityService",
@@ -49,6 +51,7 @@ IOS_SIMULATOR = 7
 MACOS = 1
 SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
+PENDING_SECONDS = 15
 
 
 def from_macos(header, need_platform):
@@ -61,6 +64,24 @@ def from_macos(header, need_platform):
         return False
     os_version = header.get("os_version")
     return isinstance(os_version, str) and os_version.startswith("macOS ")
+
+
+def pending(path):
+    """An empty hidden host .diag is a report still being written: wait for its content or
+    its final name (the same without the dot) and sort that; still empty means listed."""
+    final = os.path.join(os.path.dirname(path), os.path.basename(path)[1:])
+    for _ in range(PENDING_SECONDS):
+        time.sleep(1)
+        if os.path.exists(final):
+            return classify(final)
+        try:
+            if os.path.getsize(path):
+                return classify(path)
+        except OSError:
+            if os.path.exists(final):
+                return classify(final)
+            return "red", "a hidden report vanished without its final file"
+    return "listed", f"host resource report still being written (empty for {PENDING_SECONDS} s)"
 
 
 def classify(path):
@@ -92,7 +113,7 @@ def classify(path):
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
         if path.startswith(SYSTEM_REPORTS) and os.path.basename(path).startswith(".") and not head:
-            return "listed", "host resource report still being written (empty hidden .diag)"
+            return pending(path)
         fields = {}
         for line in head.splitlines():
             key, sep, value = line.partition(":")

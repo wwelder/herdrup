@@ -21,6 +21,8 @@ def report(name, text):
 # The system's report folder, as the sorter sees it: a separate temp folder here.
 sysdir = tempfile.mkdtemp()
 cr.SYSTEM_REPORTS = sysdir + "/"
+cr.PENDING_SECONDS = 2
+cr.time.sleep = lambda seconds: None
 
 
 def host(name, text):
@@ -34,6 +36,8 @@ def ips(app, platform, bug="309"):
     return json.dumps({"app_name": app, "platform": platform, "bug_type": bug}) + "\n{\"procPath\":\"x\"}\n"
 
 
+killed = "Command: Herdr\nEvent: cpu usage\nAction taken: Process killed\n"
+host("finished_x.diag", killed)
 diag = "Date/Time:        2026-12-16 15:36:53.803 +0000\nCommand:          SimRenderServer\nEvent:            disk writes\nAction taken:     none\n"
 cases = {
     report("intelligencetasksd-1.ips", ips("intelligencetasksd", 7)): "listed",
@@ -66,6 +70,7 @@ cases = {
     report(".coresymbolicationd_x.diag", diag): "listed",
     report("odd.diag", "Command: x\n"): "red",
     host(".intelligenceplatformd_x.diag", ""): "listed",
+    host(".finished_x.diag", ""): "red",  # its final file says the process was killed
     report(".elsewhere_x.diag", ""): "red",
     host("empty_x.diag", ""): "red",
     host(".killed_x.diag", "Command: Herdr\nEvent: cpu usage\nAction taken: Process killed\n"): "red",
@@ -88,6 +93,20 @@ cases = {
 for path, want in cases.items():
     got, why = cr.classify(path)
     assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
+# A hidden report that gains content (or vanishes) during the wait is sorted on that.
+for content, gone, want in ((killed, False, "red"), (diag, False, "listed"), ("", True, "red")):
+    late = host(".late_x.diag", "")
+    def write(seconds, late=late, content=content, gone=gone):
+        if gone:
+            os.remove(late)
+        else:
+            with open(late, "w") as f:
+                f.write(content)
+    cr.time.sleep = write
+    got, why = cr.classify(late)
+    assert got == want, f"late {content!r}: {got} ({why}), want {want}"
+cr.time.sleep = lambda seconds: None
+extra = 3
 # The script itself: a lone surrogate in a header must not stop the other files' lines.
 import subprocess
 import sys
@@ -95,4 +114,4 @@ odd = report("odd-name.ips", '{"app_name":"\\ud800","platform":7}\n{}\n')
 herdr = report("Herdr-2.ips", ips("Herdr", 7))
 out = subprocess.run([sys.executable, "-I", spec.origin], input=f"{odd}\n{herdr}\n", capture_output=True, text=True, check=True).stdout
 assert [l.split("\t")[0] for l in out.splitlines()] == ["red", "red"], out
-print(f"ok: {len(cases) + 1} cases")
+print(f"ok: {len(cases) + extra + 1} cases")
