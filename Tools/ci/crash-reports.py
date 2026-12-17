@@ -26,6 +26,7 @@ SIMULATOR_DAEMONS that crashed before the stop step, or died any other way, is r
 import datetime
 import json
 import os
+import re
 import sys
 
 SIMULATOR_DAEMONS = {
@@ -141,10 +142,10 @@ def main():
     sys.stdin.reconfigure(errors="surrogateescape")
     sys.stdout.reconfigure(errors="backslashreplace")
     global STOP_STARTED
-    try:
-        STOP_STARTED = float(os.environ["STOP_STARTED"])
-    except (KeyError, ValueError):
-        STOP_STARTED = None  # no output from the stop step: no report counts as a shutdown kill
+    # Only the exact form the stop step writes (epoch seconds, 3 decimals): anything else,
+    # such as a cut-off write, counts as no output, and then no report is a shutdown kill.
+    started = os.environ.get("STOP_STARTED", "")
+    STOP_STARTED = float(started) if re.fullmatch(r"[0-9]{10}\.[0-9]{3}", started) else None
     for path in sys.stdin.read().splitlines():
         if path:
             try:

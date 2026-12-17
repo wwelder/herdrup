@@ -126,4 +126,13 @@ odd = report("odd-name.ips", '{"app_name":"\\ud800","platform":7}\n{}\n')
 herdr = report("Herdr-2.ips", ips("Herdr", 7))
 out = subprocess.run([sys.executable, "-I", spec.origin], input=f"{odd}\n{herdr}\n", capture_output=True, text=True, check=True).stdout
 assert [l.split("\t")[0] for l in out.splitlines()] == ["red", "red"], out
+# STOP_STARTED as the script reads it: only the stop step's exact form grants the exemption.
+kill = report("brandnewd-12.ips", killed("brandnewd", after))
+for value, want in (("1797471200.500", "listed"), ("179747120", "red"), ("1797471200.5", "red"),
+                    ("", "red"), ("nan", "red"), ("1797471200.500\n", "red")):
+    env = dict(os.environ, STOP_STARTED=value)
+    out = subprocess.run([sys.executable, "-I", spec.origin], input=kill + "\n", env=env,
+                         capture_output=True, text=True, check=True).stdout
+    assert out.split("\t")[0] == want, f"STOP_STARTED={value!r}: {out}"
+extra += 6
 print(f"ok: {len(cases) + extra + 1} cases")
