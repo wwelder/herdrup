@@ -947,7 +947,17 @@ struct LiveTerminalView: UIViewRepresentable {
         /// Long enough to swallow an animated or dragged width sweep (one proposal
         /// per frame), short enough that a deliberate single resize still feels
         /// immediate — and short enough not to hold up teardown, which awaits this task.
-        static let resizeSettleDuration: Duration = .milliseconds(140)
+        /// DEBUG builds take `HERDR_RESIZE_SETTLE_MS`: TerminalResizeTests' bounce widens it so
+        /// a slow simulator's main-thread stall cannot outlast the gap between its steps.
+        static let resizeSettleDuration: Duration = {
+            #if DEBUG
+            if let raw = ProcessInfo.processInfo.environment["HERDR_RESIZE_SETTLE_MS"],
+               let millis = Int(raw), millis > 0 {
+                return .milliseconds(millis)
+            }
+            #endif
+            return .milliseconds(140)
+        }()
         /// How long the presentation waits for new output to stop before it treats the
         /// current frame as the finished one (used only when the agent does not mark
         /// its frames with DEC 2026).

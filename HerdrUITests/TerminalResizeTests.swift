@@ -345,11 +345,16 @@ final class TerminalResizeTests: TerminalInteractionTestCase {
     }
 
     func testReturningToEarlierTargetStillUsesLatestQuietWindow() {
-        launch("resize")
+        // The bounce sets 120, 80, 120 columns 50 ms apart. At the shipped 140 ms quiet window a
+        // main-thread stall of 90 ms on a slow simulator let each width stand still long enough
+        // to be sent (main run 49976855972: 3 requests, not 1). At 2 s a stall must outlast 1.95 s.
+        let settle = 2.0
+        launch("resize", environment: ["HERDR_RESIZE_SETTLE_MS": "\(Int(settle * 1000))"])
         command("history"); anchor()
         let before = probe()["requests"] as? Int ?? 0
         command("bounce")
-        let until = Date().addingTimeInterval(0.6)
+        // Through the quiet window and the send that ends it, as the 0.6 s did at 140 ms.
+        let until = Date().addingTimeInterval(settle + 0.6)
         repeat {
             XCTAssertEqual(probe()["markerRow"] as? Int, 0,
                            "The painted history marker moved during the geometry sweep")
