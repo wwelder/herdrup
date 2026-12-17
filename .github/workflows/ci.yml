@@ -352,6 +352,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Stop every test and simulator process
+        id: stop
         # Before the crash check: a report can be written as a process dies. Shuts down every
         # simulator on this (ephemeral) runner and waits for xcodebuild, simctl and every
         # simulator's launchd_sim (the app and test runner live under it) to exit; whatever
@@ -359,6 +360,16 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          # When this step started, for the crash check: a simulator process that this
+          # shutdown kills after its SIGTERM grace writes a report timestamped after it.
+          # Published as a step output only when read whole; a failure must not skip the
+          # cleanup below, and without the output no report counts as a shutdown kill.
+          if started=$(python3 -I -c 'import time; print(f"{time.time():.3f}")') && [ -n "$started" ] \
+              && echo "started=$started" >>"$GITHUB_OUTPUT"; then
+            :
+          else
+            echo "::warning::could not record the stop step's start; no report counts as killed by its shutdown"
+          fi
           xcrun simctl shutdown all || echo "::warning::simctl shutdown all failed; waiting for the processes anyway"
           alive() { pgrep -lx 'xcodebuild|simctl|launchd_sim|xcresulttool'; }
           deadline=$((SECONDS + 180))
@@ -383,13 +394,17 @@ jobs:
         # result bundle; any error while scanning (a folder that is missing, unreadable or
         # behind a parent that denies traversal, a find or sort that fails) is red too.
         # Tools/ci/crash-reports.py sorts the runner's files, fail-closed, and is the list:
-        # only crashes of the iOS simulator system daemons it names and three host kinds that
-        # are not crashes (.diag resource reports, ExcUserFault reports whose process was not
-        # terminated, JetsamEvent memory-pressure reports) are listed by name in the job
-        # summary instead of red; anything else is red. Every
+        # only crashes of the iOS simulator system daemons it names, simulator processes the
+        # stop step's shutdown killed (SIGKILL after the SIGTERM timeout, after the step's
+        # steps.stop.outputs.started), and three host kinds that are not crashes (.diag resource
+        # reports, ExcUserFault reports whose process was not terminated, JetsamEvent
+        # memory-pressure reports) are listed by name in the job summary instead of red;
+        # anything else is red. Every
         # attached report is red. Each runner report's first lines go to the log; the
         # receipts were uploaded above.
         if: always()
+        env:
+          STOP_STARTED: ${{ steps.stop.outputs.started }}
         run: |
           set -euo pipefail
           sleep 20
@@ -413,6 +428,8 @@ jobs:
             echo "::error::cannot search TestReceipts for attached crash reports"
             exit 1
           fi
+          # STOP_STARTED (env, from the stop step's output): without it no report counts as
+          # killed by the stop step's shutdown.
           if ! sorted=$(printf '%s\n' "$host" | sed '/^$/d' | sort | python3 -I Tools/ci/crash-reports.py); then
             echo "::error::could not sort the runner's crash reports"
             exit 1
@@ -422,7 +439,7 @@ jobs:
           listed=$(printf '%s\n' "$sorted" | awk -F'\t' '$1 == "listed" { print $2 ": " $3 }')
           if [ -n "$listed" ]; then
             printf '%s\n' "$listed" | while read -r line; do echo "::warning::not red, listed: $line"; done
-            { echo "### Reports listed, not red (named simulator daemons; host resource, fault and memory reports)"
+            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the stop step's shutdown; host resource, fault and memory reports)"
               printf '%s\n' "$listed" | sed 's/^/- /'; } >>"$GITHUB_STEP_SUMMARY"
           fi
           unread=0
