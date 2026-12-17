@@ -43,7 +43,11 @@ cases = {
     host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
     host("ExcUserFault_Herdr-1.ips", json.dumps({"app_name": "Herdr", "platform": 7, "bug_type": "309"}) + "\n{}\n"): "red",
     host("ExcUserFault_Herdr-2.ips", json.dumps({"is_simulated": 1, "app_name": "Herdr", "platform": 7}) + "\n{}\n"): "red",   # a simulator one
-    report("ExcUserFault_x-3.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",          # user folder
+    report("ExcUserFault_x-3.ips", json.dumps({"is_simulated": 1, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",          # user folder, no os_version
+    # main run 50016383903: a macOS agent running as the runner user, in the user folder
+    report("ExcUserFault_nsattributedstringagent-2.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
+    report("ExcUserFault_Herdr-3.ips", json.dumps({"is_simulated": 1, "app_name": "Herdr", "platform": 7, "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "red",  # simulator, user folder
+    report("ExcUserFault_x-6.ips", json.dumps({"is_simulated": 0, "app_name": "x", "platform": 1, "os_version": "macOS 27.0.1"}) + "\n{}\n"): "red",  # terminated
     host("ExcUserFault_x-2.ips", json.dumps({"is_simulated": True, "app_name": "x", "platform": 1}) + "\n{}\n"): "red",
     host("JetsamEvent-1.ips", json.dumps({"bug_type": "298", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
     host("JetsamEvent-3.ips", json.dumps({"bug_type": "298", "platform": 7}) + "\n{}\n"): "red",          # a simulator one
