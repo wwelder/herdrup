@@ -16,18 +16,34 @@ final class FinishedRepliesTests: XCTestCase {
                       resent: [String]? = nil) -> AgentTranscriptPage {
         AgentTranscriptPage(sessionID: session, entries: entries, after: after, resent: resent)
     }
-    private func turns(_ range: ClosedRange<Int>, _ prefix: String = "", seqFrom: Int = 0) -> [TranscriptEntry] {
+    private func turns(_ range: ClosedRange<Int>, _ prefix: String = "", seqFrom: Int = 0, tsFrom: Int = 0) -> [TranscriptEntry] {
         range.flatMap { n -> [TranscriptEntry] in
-            let ts = UInt64(n * 10)
+            let ts = UInt64(tsFrom + n * 10)
             return [user("\(prefix)u\(n)", ts + 1), reply("\(prefix)a\(n)", "\(prefix)Reply \(n).", ts + 2),
                     end("\(prefix)e\(n)", seq: UInt64(seqFrom + n * 3), .done, ts + 3)]
         }
     }
+    /// Listening began at machine time `since`: herdr's clock read 5 s later, minus the 5 s listened.
+    private func listening(since: UInt64) -> FinishedReplies {
+        var replies = FinishedReplies()
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: since + 5_000), listenedMs: 5_000)
+        return replies
+    }
 
-    /// Only turns that end after the first contact are read, each once, all of them however many
+    /// The machine's clock dates where listening began; later pages do not move it.
+    func testListeningBeginsAtTheMachinesClockLessTheTimeListened() {
+        var replies = FinishedReplies()
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: 100_000), listenedMs: 40_000)
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: 900_000), listenedMs: 0)
+        let history = [user("u1", 50_000), reply("a1", "Before.", 59_000), end("e1", seq: 3, .done, 59_999),
+                       user("u2", 60_000), reply("a2", "After.", 60_500), end("e2", seq: 6, .done, 60_001)]
+        XCTAssertEqual(replies.start(history, session: "s1", after: "c2"), ["After."])
+    }
+
+    /// Only turns that end after listening began are read, each once, all of them however many
     /// ended between two fetches, and a turn under way at the first contact is read when it ends.
     func testEveryTurnThatEndsAfterTheStartIsReadOnce() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 5)
         let first = turns(0...0) + [user("u1", 11), reply("a1", "Under way.", 12)]
         XCTAssertFalse(replies.needsOlder(first, session: "s1"))
         XCTAssertEqual(replies.start(first, session: "s1", after: "c1"), [])
@@ -39,14 +55,14 @@ final class FinishedRepliesTests: XCTestCase {
         XCTAssertEqual(replies.next(next), ["Under way.", "Reply 2.", "Reply 3.", "Reply 4.", "Reply 5.", "Reply 6."])
         XCTAssertEqual(replies.after, "c2")
         // Re-sent from before the cursor, or the same turn end again: nothing new.
-        XCTAssertEqual(replies.next(page([user("u0"), reply("a0", "Before, edited."), end("e0", seq: 0 + 0)] + [end("e6", seq: 18)],
+        XCTAssertEqual(replies.next(page([user("u0"), reply("a0", "Before, edited."), end("e0", seq: 0)] + [end("e6", seq: 18)],
                                          after: "c3", resent: ["u0", "a0", "e0"])), [])
     }
 
-    /// The first contact lands inside a long turn: it pages back to the newest turn end, and the
-    /// turn under way is read when it ends.
-    func testAFirstContactInsideALongTurnPagesBackToTheNewestTurnEnd() {
-        var replies = FinishedReplies()
+    /// The first contact lands inside a long turn: it pages back to a turn end from before
+    /// listening began, and the turn under way is read when it ends.
+    func testAFirstContactInsideALongTurnPagesBackToATurnEndFromBefore() {
+        var replies = listening(since: 20)
         let tail = [user("u2", 21), reply("m2", "Working", final: false, 22)]
         XCTAssertTrue(replies.needsOlder(tail, session: "s1"))
         XCTAssertFalse(replies.needsOlder(turns(1...1) + tail, session: "s1"))
@@ -55,20 +71,43 @@ final class FinishedRepliesTests: XCTestCase {
                        ["Finished."])
     }
 
+    /// The first contact's history fetch fails and the turn under way ends before the retry: the
+    /// retry still reads it, as listening began before it ended.
+    func testAFailedFirstFetchDoesNotMoveWhereListeningBegan() {
+        var replies = listening(since: 20)
+        XCTAssertTrue(replies.needsOlder([user("u2", 21), reply("m2", "Working", final: false, 22)], session: "s1"))
+        // The older page failed; nothing was started. The retry finds the turn ended.
+        replies.meet(AgentTranscriptPage(entries: [], nowUnixMs: 99_000), listenedMs: 1)
+        let retry = turns(1...2)
+        XCTAssertFalse(replies.needsOlder(retry, session: "s1"))
+        XCTAssertEqual(replies.start(retry, session: "s1", after: "c2"), ["Reply 2."])
+    }
+
     /// agy re-sends a reply as final once a trailing tool ends, with a new turn end: it is read
     /// then, once.
     func testAReplyMadeFinalLaterIsReadWithItsNewTurnEnd() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 0)
         _ = replies.start([], session: "s1", after: "c0")
-        XCTAssertEqual(replies.next(page([user("u1"), reply("a1", "Done.", final: false), end("e1", seq: 3)], after: "c1")), [])
-        XCTAssertEqual(replies.next(page([reply("a1", "Done."), end("e1b", seq: 4)], after: "c2", resent: ["a1"])), ["Done."])
-        XCTAssertEqual(replies.next(page([end("e1c", seq: 5)], after: "c3")), [], "read once")
+        XCTAssertEqual(replies.next(page([user("u1", 11), reply("a1", "Done.", final: false, 12), end("e1", seq: 3, .done, 13)], after: "c1")), [])
+        XCTAssertEqual(replies.next(page([reply("a1", "Done.", 12), end("e1b", seq: 4, .done, 14)], after: "c2", resent: ["a1"])), ["Done."])
+        XCTAssertEqual(replies.next(page([end("e1c", seq: 5, .done, 15)], after: "c3")), [], "read once")
     }
 
-    /// A restart reads every turn that ended after the last one taken, however far back that is
-    /// (no page cap), and none twice.
-    func testARestartReadsEverythingAfterTheLastTurnEndTaken() {
-        var replies = FinishedReplies()
+    /// An answer that was final at a turn end from before listening began is never read, even
+    /// when a later turn end of the same turn comes.
+    func testALaterTurnEndDoesNotReviveAnAnswerFromBefore() {
+        var replies = listening(since: 20)
+        XCTAssertEqual(replies.start(turns(1...1), session: "s1", after: "c1"), [])
+        XCTAssertEqual(replies.next(page([end("e1b", seq: 4, .done, 25)], after: "c2")), [])
+        // Nor one passed at an aborted end.
+        XCTAssertEqual(replies.next(page([user("u2", 31), reply("a2", "Half.", 32), end("e2", seq: 6, .aborted, 33),
+                                          end("e2b", seq: 7, .done, 34)], after: "c3")), [])
+    }
+
+    /// A restart reads every turn that ended after the last one passed, however far back that
+    /// is (no page cap), and none twice.
+    func testARestartReadsEverythingAfterTheLastTurnEndPassed() {
+        var replies = listening(since: 35)
         _ = replies.start(turns(1...3), session: "s1", after: "c3")
         // 300 turns ended while the cursor was lost: the newest pages do not reach turn 3.
         XCTAssertTrue(replies.needsOlder(Array(turns(4...303).suffix(60)), session: "s1"))
@@ -79,32 +118,19 @@ final class FinishedRepliesTests: XCTestCase {
         XCTAssertEqual(replies.next(page(turns(304...304), after: "c304")), ["Reply 304."])
     }
 
-    /// An earlier turn that settles after a later one was read (agy: its background command
-    /// finished) keeps its lower number: its answer came before the later turn, and is not read.
-    func testAnEarlierTurnSettlingAfterALaterOneIsNotReadLate() {
-        var replies = FinishedReplies()
-        _ = replies.start(turns(0...0), session: "s1", after: "c0")
-        let earlier = [user("u1", 11), reply("a1", "Started a build.", 12)]
-        XCTAssertEqual(replies.next(page(earlier + turns(2...2), after: "c2")), ["Reply 2."])
-        // The cursor expired; the reload holds turn 1's end, numbered by its answer (3 < 6).
-        XCTAssertEqual(replies.start(turns(0...0) + earlier + [end("e1", seq: 3, .done, 13)] + turns(2...2),
-                                     session: "s1", after: "c3"), [])
-    }
-
     /// A conversation known before any turn ended (a prompt-only first contact) reads its first
-    /// answer after a restart: it was numbered after the boundary, which is the start.
+    /// answer after a restart.
     func testAPromptOnlyFirstContactReadsItsFirstAnswerAfterARestart() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 11)
         XCTAssertEqual(replies.start([user("u1", 11)], session: "s1", after: "c0"), [])
-        // The cursor expired; the restart finds the first turn ended meanwhile.
         XCTAssertTrue(replies.needsOlder(turns(1...1), session: "s1"), "back to its start, where it is")
         XCTAssertEqual(replies.start(turns(1...1), session: "s1", after: "c1"), ["Reply 1."])
     }
 
-    /// A rewind keeps nothing old new and loses nothing new: the turns that end after it are
+    /// A rewind replays nothing old and loses nothing new: the turns that end after it are
     /// numbered after everything before, with or without turn ends left in the history.
     func testARewindReadsOnlyTheTurnsThatEndAfterIt() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 5)
         _ = replies.start(turns(1...3), session: "s1", after: "c3")
         XCTAssertEqual(replies.start(turns(1...2), session: "s1", after: "c2"), [], "rewound to turn 2")
         XCTAssertEqual(replies.start(turns(1...2) + turns(4...4, "r", seqFrom: 30), session: "s1", after: "c4"),
@@ -116,44 +142,63 @@ final class FinishedRepliesTests: XCTestCase {
                        ["After the rewind."])
     }
 
-    /// Another conversation in the pane begun after the first contact is read from its start,
-    /// even when it reuses the turn ids and numbers of the one before.
+    /// An earlier turn that settles after a later one was read (agy: its background command
+    /// finished) keeps its lower number: its answer came before the later turn, and is not read.
+    func testAnEarlierTurnSettlingAfterALaterOneIsNotReadLate() {
+        var replies = listening(since: 5)
+        _ = replies.start(turns(0...0), session: "s1", after: "c0")
+        let earlier = [user("u1", 11), reply("a1", "Started a build.", 12)]
+        XCTAssertEqual(replies.next(page(earlier + turns(2...2), after: "c2")), ["Reply 2."])
+        XCTAssertEqual(replies.start(turns(0...0) + earlier + [end("e1", seq: 3, .done, 40)] + turns(2...2),
+                                     session: "s1", after: "c3"), [])
+    }
+
+    /// Another conversation in the pane begun after listening began is read from its start, even
+    /// when it reuses the turn ids and numbers of the one before.
     func testANewConversationIsReadFromItsStart() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 25)
         _ = replies.start(turns(1...2), session: "s1", after: "c2")
         XCTAssertNil(replies.next(page([user("u1", 31)], after: "x1", session: "s2")))
-        let later = turns(3...4).map { TranscriptEntry(id: String($0.id.dropLast()) + "\(Int(String($0.id.last!))! - 2)",
-                                                      tsMs: $0.tsMs, kind: $0.kind, seq: $0.seq == 0 ? 0 : $0.seq - 6) }
-        XCTAssertTrue(replies.needsOlder(Array(later.suffix(3)), session: "s2"), "back to its start")
-        XCTAssertEqual(replies.start(later, session: "s2", after: "x2"), ["Reply 3.", "Reply 4."])
-        XCTAssertEqual(replies.next(page(turns(5...5), after: "x3", session: "s2")), ["Reply 5."])
+        let fresh = turns(1...2, tsFrom: 30)
+        XCTAssertTrue(replies.needsOlder(Array(fresh.suffix(3)), session: "s2"), "back to its start")
+        XCTAssertEqual(replies.start(fresh, session: "s2", after: "x2"), ["Reply 1.", "Reply 2."])
+        XCTAssertEqual(replies.next(page(turns(3...3, tsFrom: 30), after: "x3", session: "s2")), ["Reply 3."])
     }
 
-    /// An older conversation resumed in the pane is not read again: only what ends in it after
-    /// the first contact.
+    /// An older conversation resumed in the pane is not read again, even when it was active
+    /// after the shown one's last entry: only what ends in it after listening began.
     func testAnOldConversationResumedInThePaneIsNotReadAgain() {
-        var replies = FinishedReplies()
+        // The shown conversation was last active at 513; listening began at 1000; the old
+        // one's turns ended up to 303, and ones at 600-903 (after the shown one's last entry).
+        var replies = listening(since: 1_000)
         _ = replies.start(turns(50...51), session: "s1", after: "c51")
-        let old = turns(1...30, "o")
+        let old = turns(1...90, "o")
         XCTAssertTrue(replies.needsOlder([], session: "old"))
         XCTAssertFalse(replies.needsOlder(Array(old.suffix(3)), session: "old"))
-        XCTAssertEqual(replies.start(Array(old.suffix(3)), session: "old", after: "o30"), [])
-        XCTAssertEqual(replies.next(page(turns(52...52, "o"), after: "o52", session: "old")), ["oReply 52."])
+        XCTAssertEqual(replies.start(Array(old.suffix(3)), session: "old", after: "o90"), [])
+        XCTAssertEqual(replies.next(page(turns(101...101, "o"), after: "o101", session: "old")), ["oReply 101."])
     }
 
-    /// An agent that had no transcript when the speaker began: all its turns are new, paged
-    /// back to its start.
+    /// An agent with no transcript when the speaker began: its turns end after listening began,
+    /// so all are read, paged back to its start.
     func testAFreshAgentsFirstTurnsAreRead() {
-        var replies = FinishedReplies()
-        XCTAssertFalse(replies.needsOlder(turns(1...1), session: "s1"))
-        XCTAssertTrue(replies.needsOlder(turns(2...21), session: "s1", freshAgent: true))
-        XCTAssertEqual(replies.start(turns(1...21), session: "s1", after: "c21", freshAgent: true),
-                       (1...21).map { "Reply \($0)." })
+        var replies = listening(since: 5)
+        XCTAssertTrue(replies.needsOlder(turns(2...21), session: "s1"))
+        XCTAssertEqual(replies.start(turns(1...21), session: "s1", after: "c21"), (1...21).map { "Reply \($0)." })
+    }
+
+    /// A turn end of unknown time (ts 0) counts as from before listening began, and does not stop
+    /// the paging back.
+    func testATurnEndOfUnknownTimeIsNotNewAndDoesNotStopPaging() {
+        var replies = listening(since: 5)
+        let unknown = [user("u1", 0), reply("a1", "When?", 0), end("e1", seq: 3, .done, 0)]
+        XCTAssertTrue(replies.needsOlder(unknown, session: "s1"))
+        XCTAssertEqual(replies.start(unknown + turns(2...2), session: "s1", after: "c2"), ["Reply 2."])
     }
 
     /// A pane that goes back to a conversation it showed before reads on from where it was.
     func testAConversationFollowedBeforeReadsOnFromWhereItWas() {
-        var replies = FinishedReplies()
+        var replies = listening(since: 35)
         _ = replies.start(turns(1...3), session: "A", after: "a3")
         XCTAssertNil(replies.next(page([user("bu4", 41)], after: "b1", session: "B")))
         XCTAssertEqual(replies.start(turns(4...4, "b"), session: "B", after: "b1"), ["bReply 4."])
@@ -162,15 +207,18 @@ final class FinishedRepliesTests: XCTestCase {
         XCTAssertEqual(replies.start(turns(1...3) + turns(5...5), session: "A", after: "a5"), ["Reply 5."])
     }
 
-    /// An older herdr numbers no turn end: what its `after` pages bring is read once, and a
-    /// restart reads nothing old.
-    func testAnOlderHerdrIsReadLiveOnly() {
-        var replies = FinishedReplies()
-        let unnumbered = [user("u1"), reply("a1", "One."), end("e1", seq: 0)]
+    /// An older herdr numbers no turn end: what its `after` pages bring is read once, a restart
+    /// reads nothing old, and once it numbers them (upgraded in place) the replies already read
+    /// are not read again.
+    func testAnOlderHerdrIsReadLiveOnlyAndAnUpgradeReplaysNothing() {
+        var replies = listening(since: 15)
+        let unnumbered = [user("u1", 11), reply("a1", "One.", 12), end("e1", seq: 0, .done, 13)]
         XCTAssertFalse(replies.needsOlder(unnumbered, session: "s1"))
         XCTAssertEqual(replies.start(unnumbered, session: "s1", after: "c1"), [])
-        XCTAssertEqual(replies.next(page([user("u2"), reply("a2", "Two."), end("e2", seq: 0)], after: "c2")), ["Two."])
-        XCTAssertEqual(replies.start(unnumbered + [user("u2"), reply("a2", "Two."), end("e2", seq: 0)],
+        XCTAssertEqual(replies.next(page([user("u2", 21), reply("a2", "Two.", 22), end("e2", seq: 0, .done, 23)], after: "c2")), ["Two."])
+        XCTAssertEqual(replies.start(unnumbered + [user("u2", 21), reply("a2", "Two.", 22), end("e2", seq: 0, .done, 23)],
                                      session: "s1", after: "c2"), [])
+        // Upgraded: the same history, numbered, plus a turn that ended during the restart.
+        XCTAssertEqual(replies.start(turns(1...3), session: "s1", after: "c3"), ["Reply 3."])
     }
 }

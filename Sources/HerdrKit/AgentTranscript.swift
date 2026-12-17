@@ -470,13 +470,16 @@ public struct AgentTranscriptPage: Decodable, Sendable, Equatable {
     /// On an `after` page: the ids of the entries re-sent from before the cursor (origin-mark
     /// replays and changed steps); every other entry was appended since.
     public let resent: [String]?
+    /// The machine's clock when herdr read the page (unix ms), the one `ts_ms` is on; nil from
+    /// an older herdr.
+    public let nowUnixMs: UInt64?
 
     public init(agent: String? = nil, paneID: String? = nil, sessionID: String? = nil,
                 entries: [TranscriptEntry], before: String? = nil, after: String? = nil,
                 pendingAsk: TranscriptPendingAsk? = nil, working: TranscriptWorking? = nil,
                 model: TranscriptModel? = nil, plan: [TranscriptPlanItem]? = nil,
                 recap: TranscriptRecap? = nil, subagents: [TranscriptSubagent]? = nil,
-                resent: [String]? = nil) {
+                resent: [String]? = nil, nowUnixMs: UInt64? = nil) {
         self.agent = agent
         self.paneID = paneID
         self.sessionID = sessionID
@@ -490,6 +493,7 @@ public struct AgentTranscriptPage: Decodable, Sendable, Equatable {
         self.recap = recap
         self.subagents = subagents
         self.resent = resent
+        self.nowUnixMs = nowUnixMs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -497,6 +501,7 @@ public struct AgentTranscriptPage: Decodable, Sendable, Equatable {
         case paneID = "pane_id"
         case sessionID = "session_id"
         case pendingAsk = "pending_ask"
+        case nowUnixMs = "now_unix_ms"
     }
 }
 
