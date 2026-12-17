@@ -277,7 +277,7 @@ missing, unreadable or behind a parent that denies traversal). Some runner files
 name in the job summary instead: crashes of the iOS simulator system daemons named in
 `Tools/ci/crash-reports.py` (they crash on every hosted runner whatever the app does, or are
 killed when the simulator shuts down), and three host kinds that are not crashes: `.diag`
-resource reports (an empty hidden one still being written is listed after 15 s; if it fills in or gets its final name in that time, that is sorted), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
+resource reports (an empty hidden one is still being written), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
 `JetsamEvent-*.ips` memory-pressure reports. Anything else is red, so a new daemon fails the
 job until a PR names it there. Each report's first lines are in that step's log.
 Manual reruns execute the entire selected job.
