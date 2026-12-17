@@ -823,34 +823,25 @@ struct GuestPaneView: View {
             defer { sending = false; sendingAttachmentID = nil; background.end() }
             failedAttachmentID = nil
             var promptAttempted = false
+            var deliveredCount = 0
             if let outgoingID, !(await chatModel.prepareOutgoing(outgoingID, client: client)) {
                 if reply.isEmpty { reply = clearedReply }
                 return
             }
-            // Before any file posts: a refused prompt must not leave its files delivered.
-            if AgentChatSupport.isAgy(agent?.agent) {
-                do {
-                    try await client.requireEmptyAgyInputBox(pane: access.agentTarget)
-                } catch {
-                    let refusal = error as? APIError ?? APIError.inputBoxUnread
-                    note = failureNote(refusal)
-                    chatModel.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
-                    if reply.isEmpty { reply = clearedReply }
-                    return
-                }
-            }
+            // The empty-box guard runs atomically via `agent.prompt_into_empty_box` in
+            // `guardedPrompt` below (avoiding client-side `SIGWINCH` redraw blackouts). On
+            // refusal, `GramAttachmentSender` retains posted `messageID`s so retry only re-prompts.
             do {
                 var prompt = text
                 if !batch.isEmpty {
                     let delivered = try await deliver(batch)
+                    deliveredCount = delivered.count
                     prompt = GramAttachmentPrompt.text(text, delivered: delivered)
                 }
                 chatModel.updateOutgoing(outgoingID, state: .sending, wireText: prompt)
                 promptAttempted = true
-                // As the owner's composer does: a prompt would submit the box's text with it.
-                if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: access.agentTarget) }
-                let receipt = try await client.prompt(
-                    pane: access.agentTarget, text: prompt,
+                let receipt = try await client.guardedPrompt(
+                    pane: access.agentTarget, agentKind: agent?.agent, text: prompt,
                     waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
                 chatModel.updateOutgoing(outgoingID, state: receipt == .submitted ? .submitted : .unconfirmed)
                 // Each file's staged bytes went when its gram posted (the sender), and each
@@ -862,7 +853,15 @@ struct GuestPaneView: View {
                 // Attachments are the guest's own Grams: show them in the Gram tab.
                 if !batch.isEmpty, showsGram { await gram.refresh(client: client, access: access) }
             } catch {
-                note = failureNote(error)
+                let reason = failureNote(error)
+                if promptAttempted, deliveredCount > 0,
+                   let api = error as? APIError, !PromptRejection(api).mayHaveReachedAgent {
+                    note = deliveredCount == 1 && batch.count == 1
+                        ? "File uploaded. \(reason)"
+                        : GramAttachmentSender.progressNote(reason, delivered: deliveredCount, total: batch.count)
+                } else {
+                    note = reason
+                }
                 let state: TranscriptSendState
                 if !promptAttempted {
                     state = .notDelivered("Attachment upload did not complete.")

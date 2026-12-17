@@ -5818,6 +5818,11 @@ struct TerminalPaneContent: View {
     let transcriptSeenAgent: String?
     /// The page was opened with a `draft` in its reply field (see `init`).
     private let opensWithDraft: Bool
+    /// The original pre-filled task passed at view creation, captured before any async refresh.
+    private let initialPrefillText: String
+    /// True when the pane was opened with a pre-filled task; preserves prompt-only routing
+    /// while `agent` is unresolved even after automatic delivery stops.
+    private let openedWithPrefill: Bool
     /// The draft starts a side question to Claude (`ClaudeSideAnswer`). Its answer shows only
     /// in the terminal, so the page opens there and keeps the reply field in that mode.
     private let sideQuestions: Bool
@@ -5893,7 +5898,7 @@ struct TerminalPaneContent: View {
     /// withheld during this window (the auto-loop owns delivery); once it stops
     /// (delivered or timed out) the button re-enables — but ALWAYS routes a pending
     /// pre-fill through the prompt-only path, never rawKeys.
-    @State private var autoDelivering = false
+    @State private var autoDelivering: Bool
     /// Bumped by the header refresh button to RECONNECT the pane: changing the id below re-creates
     /// the LiveTerminalView (new Coordinator → a fresh pane.stream over a new connection, re-seeded
     /// from the current server state). Useful when the stream has gone stale or its connection dropped.
@@ -6030,7 +6035,11 @@ struct TerminalPaneContent: View {
         _reply = State(initialValue: initialReply.isEmpty ? draft : initialReply)
         opensWithDraft = !draft.isEmpty
         sideQuestions = draft.hasPrefix(ClaudeSideAnswer.command)
-        _pendingPrefill = State(initialValue: !initialReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let hasPrefill = !initialReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        initialPrefillText = initialReply
+        openedWithPrefill = hasPrefill
+        _pendingPrefill = State(initialValue: hasPrefill)
+        _autoDelivering = State(initialValue: hasPrefill)
         _chatModel = StateObject(wrappedValue: ChatModel(target: paneID))
         _showsChat = State(initialValue: !sideQuestions && ChatPreference.showsChat(paneID: paneID))
     }
@@ -6147,7 +6156,7 @@ struct TerminalPaneContent: View {
         !replyAttachments.isEmpty || !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var canSend: Bool {
-        hasReplyContent && !sending && !replyDictating && !loadingReplyAttachment
+        hasReplyContent && !sending && !autoDelivering && !replyDictating && !loadingReplyAttachment
     }
 
     /// Whether to offer the one-time "switch to smooth (classic) scrolling" banner:
@@ -6843,13 +6852,16 @@ struct TerminalPaneContent: View {
         Task {
             defer { switchingTui = false }
             do {
-                _ = try await client.prompt(pane: pane, text: "/tui default",
-                                            waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
+                _ = try await client.guardedPrompt(
+                    pane: pane, agentKind: agent?.agent ?? "claude", text: "/tui default",
+                    waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
                 tuiClassicPrompted = true
                 actionNote = "Switched. Claude Code will open in smooth-scroll mode from now on"
             } catch let error as APIError {
                 if PromptRejection(error).mayHaveReachedAgent {
                     tuiClassicPrompted = true
+                    actionNote = Self.promptRejectionNote(for: error)
+                } else if error.code == "input_box_has_text" || error.code == "input_box_unread" {
                     actionNote = Self.promptRejectionNote(for: error)
                 } else {
                     actionNote = "Couldn't switch. Tap Switch to try again"
@@ -7513,7 +7525,15 @@ struct TerminalPaneContent: View {
             sendPromptWithAttachments(text, attachments: replyAttachments)
             return
         }
-        let mode = agent.map { router.mode(for: $0) } ?? .rawKeys
+        let mode: InputMode = if let agent {
+            router.mode(for: agent)
+        } else if openedWithPrefill {
+            // A newly spawned pane opened with a pre-filled task must never fall back to
+            // rawKeys (`pane.send_text`) while its agent record is still unresolved.
+            .intent
+        } else {
+            .rawKeys
+        }
         let plan = router.plan(action: action, pane: paneID, mode: mode)
         let outgoingModel = showingChat && !autoDelivering ? chatModel : nil
         let outgoingID: String?
@@ -7691,17 +7711,10 @@ struct TerminalPaneContent: View {
             defer { sending = false; replySendingAttachmentID = nil }
             if let outgoingModel, let outgoingID,
                !(await outgoingModel.prepareOutgoing(outgoingID, client: client)) { return }
-            // Before any file posts: a refused prompt must not leave its files delivered.
-            if AgentChatSupport.isAgy(agent?.agent) {
-                do {
-                    try await client.requireEmptyAgyInputBox(pane: paneID)
-                } catch {
-                    let refusal = error as? APIError ?? APIError.inputBoxUnread
-                    outgoingModel?.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
-                    actionNote = Self.promptRejectionNote(for: refusal)
-                    return
-                }
-            }
+            // The empty-box guard runs atomically in `submitPrompt` via `agent.prompt_into_empty_box`
+            // (there is no separate read-only check RPC, and a client-side `agent.read` would race
+            // `agy`'s SIGWINCH redraw blackout). If `submitPrompt` is refused, `GramAttachmentSender`
+            // keeps each posted attachment's `messageID` so tapping Send again retries only the prompt.
             let result = await sender.send(
                 attachments,
                 sending: { replySendingAttachmentID = $0.id }
@@ -7733,9 +7746,13 @@ struct TerminalPaneContent: View {
             } catch let apiError as APIError {
                 outgoingModel?.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: apiError))
                 guard PromptRejection(apiError).mayHaveReachedAgent else {
-                    actionNote = GramAttachmentSender.progressNote(
-                        Self.promptRejectionNote(for: apiError),
-                        delivered: delivered.count, total: attachments.count)
+                    let note = Self.promptRejectionNote(for: apiError)
+                    if delivered.count == 1, attachments.count == 1 {
+                        actionNote = "File uploaded. \(note)"
+                    } else {
+                        actionNote = GramAttachmentSender.progressNote(
+                            note, delivered: delivered.count, total: attachments.count)
+                    }
                     return
                 }
                 actionNote = Self.promptRejectionNote(for: apiError)
@@ -7796,11 +7813,10 @@ struct TerminalPaneContent: View {
     private func submitPrompt(pane: String, text: String,
                               outgoingModel: ChatModel? = nil, outgoingID: String? = nil) async throws {
         outgoingModel?.updateOutgoing(outgoingID, state: .sending, wireText: text)
-        // A prompt submits what is already in the box with it; agy's box is not one herdr
-        // tracks, so look at it first (the fleet's `fleet-prompt` does the same).
-        if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: pane) }
-        let result = try await client.prompt(
-            pane: pane, text: text,
+        // Guarded prompts use server-side `agent.prompt_into_empty_box` whenever the daemon
+        // advertises it for this agent kind; timeoutMs stays well above herdr's 500ms resize settle.
+        let result = try await client.guardedPrompt(
+            pane: pane, agentKind: agent?.agent, text: text,
             waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
         switch result {
         case .submitted:
@@ -7923,30 +7939,65 @@ struct TerminalPaneContent: View {
         while !Task.isCancelled { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 
+    private enum PrefillAttemptOutcome {
+        case delivered
+        case retry
+        case stopped
+    }
+
     /// One prompt-only delivery attempt for a pending pre-fill. The tested
     /// `prefillDelivery` decision governs it: with a pending pre-fill it yields
     /// `.prompt` (deliver) or `.waitForComposer` (do nothing) — NEVER a raw path —
-    /// so a pre-filled task can never be typed into a booting shell. Returns whether
-    /// it delivered.
-    @discardableResult
-    private func deliverPrefillOnce() async -> Bool {
+    /// so a pre-filled task can never be typed into a booting shell.
+    private func deliverPrefillOnce(initialText: String) async -> PrefillAttemptOutcome {
         // A list sent within the last second is current enough: on the page's first tick
         // that is the one its status resolve just fetched, not a second ~55 KB list.
-        let ready = (try? await client.isPromptable(pane: paneID, listSentAfter: .now - .seconds(1))) == true
+        let promptable = try? await client.promptableAgent(pane: paneID, listSentAfter: .now - .seconds(1))
+        if agent == nil, let promptable { agent = promptable }
+        let ready = promptable != nil
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
-            do {
-                try await client.prompt(pane: paneID, text: reply)
-                reply = ""
+            // Stop immediately if the user edited the draft while waiting for readiness.
+            guard reply == initialText else {
                 pendingPrefill = false
-                actionNote = nil
+                return .stopped
+            }
+            do {
+                let delivery = try await client.guardedPrompt(
+                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: initialText,
+                    waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
+                if reply == initialText { reply = "" }
+                pendingPrefill = false
+                switch delivery {
+                case .submitted:
+                    actionNote = nil
+                case .writtenToPty:
+                    actionNote = "Sent to terminal; agent submission not verified"
+                case nil:
+                    actionNote = "couldn't confirm delivery — check the terminal before sending again"
+                }
                 await refresh()
-                return true
+                return .delivered
+            } catch let error as APIError {
+                // Only known pre-write readiness refusals warrant another poll tick.
+                // Everything else (empty-box refusals, uncertain delivery, structured
+                // transport/delivery errors) stops auto-delivery so we never duplicate
+                // a prompt or auto-submit over later user edits.
+                if error.code == "agent_not_ready" || error.code == "agent_blocked"
+                    || error.code == "agent_input_pending" {
+                    return .retry
+                }
+                pendingPrefill = false
+                actionNote = Self.promptRejectionNote(for: error)
+                return .stopped
             } catch {
-                return false   // composer present but herdr not ready yet, or transient
+                // Transport failure during the prompt RPC may have occurred after the PTY write.
+                pendingPrefill = false
+                actionNote = "couldn't confirm delivery — check the terminal before sending again"
+                return .stopped
             }
         case .waitForComposer, .normalReply:
-            return false
+            return .retry
         }
     }
 
@@ -7957,14 +8008,21 @@ struct TerminalPaneContent: View {
     /// re-enabled Send still routes through the prompt-only path — never rawKeys.
     /// Nothing is lost and the shell-execution hazard cannot reappear.
     private func deliverPrefillIfNeeded() async {
-        guard pendingPrefill else { return }
-        autoDelivering = true
         defer { autoDelivering = false }
+        guard pendingPrefill else { return }
+        let initialPrefill = initialPrefillText
+        autoDelivering = true
         let maxTicks = 80                       // 80 × 1.5s ≈ 120s
         var ticks = 0
         while pendingPrefill && !Task.isCancelled {
-            if reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { pendingPrefill = false; return }
-            if await deliverPrefillOnce() { return }
+            if reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reply != initialPrefill {
+                pendingPrefill = false
+                return
+            }
+            switch await deliverPrefillOnce(initialText: initialPrefill) {
+            case .delivered, .stopped: return
+            case .retry: break
+            }
             actionNote = "starting \(title)…"
             ticks += 1
             if ticks >= maxTicks {
@@ -7985,7 +8043,12 @@ struct TerminalPaneContent: View {
     /// The reply-bar send action. A pending pre-fill is delivered PROMPT-ONLY
     /// (never rawKeys, at any time); a normal reply uses the usual routing.
     private func sendTapped(_ text: String? = nil) {
-        // Every way to send ends here: never with a drop or paste still landing.
+        // Every way to send ends here: never with a drop or paste still landing, and never
+        // racing an in-flight auto-delivery.
+        guard !autoDelivering else {
+            actionNote = "Wait for the task to be sent."
+            return
+        }
         guard !loadingReplyAttachment else {
             actionNote = "Wait for the attachments to finish adding."
             return

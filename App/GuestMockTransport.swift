@@ -81,6 +81,7 @@ struct GuestMockTransport: HerdrTransport {
 
     static let allowlist: Set<String> = [
         "ping", "agent.list", "agent.get", "agent.read", "pane.stream", "agent.prompt",
+        "agent.prompt_into_empty_box",
         "gram.upload_chunk", "gram.upload.discard", "gram.post", "pane.set_pty_size",
     ]
 
@@ -178,14 +179,14 @@ struct GuestMockTransport: HerdrTransport {
                 return Self.errorLine(id: id, code: "guest_paused", message: "llm-opt isn't running")
             }
             return Self.readLine(id: id, text: Self.history + transcript)
-        case "agent.prompt", "gram.upload_chunk", "gram.post":
+        case "agent.prompt", "agent.prompt_into_empty_box", "gram.upload_chunk", "gram.post":
             // Everything that reaches the agent is refused while it isn't running.
             if scenario == .paused {
                 return Self.errorLine(id: id, code: "guest_paused", message: "llm-opt isn't running")
             }
             switch method {
-            case "agent.prompt":
-                Self.hostRecorder.append("agent.prompt:\(params["text"] as? String ?? "")")
+            case "agent.prompt", "agent.prompt_into_empty_box":
+                Self.hostRecorder.append("\(method):\(params["text"] as? String ?? "")")
                 return #"{"id":"\#(id)","result":{"type":"agent_prompted","delivery":"submitted"}}"#
             case "gram.upload_chunk":
                 let uploadID = params["upload_id"] as? String ?? ""

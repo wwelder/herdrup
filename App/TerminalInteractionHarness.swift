@@ -162,7 +162,7 @@ final class TerminalInteractionDriver: @unchecked Sendable {
                     uploadedBytes += Data(base64Encoded: request.params?.dataBase64 ?? "")?.count ?? 0
                 case "gram.post": gramPosts += 1
                 case "gram.upload.discard": uploadDiscards += 1
-                case "agent.prompt":
+                case "agent.prompt", "agent.prompt_into_empty_box":
                     prompts += 1
                     lastPrompt = request.params?.text ?? ""
                 default: break

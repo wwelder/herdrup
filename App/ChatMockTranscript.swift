@@ -452,7 +452,7 @@ struct ChatMockTransport: HerdrTransport {
             return ChatMockConversation.owner.transcript(id: id, params: params)
         case "agent.answer":
             return ChatMockConversation.owner.answer(id: id, params: params)
-        case "agent.prompt":
+        case "agent.prompt", "agent.prompt_into_empty_box":
             return ChatMockConversation.owner.prompt(id: id, params: params)
         default:
             return try await base.roundTrip(requestLine)
