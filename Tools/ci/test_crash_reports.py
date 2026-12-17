@@ -40,6 +40,7 @@ cases = {
     report("Spotlight-1.000.ips", ips("Spotlight", 7)): "listed",
     report("logd-1.ips", ips("logd", 7)): "listed",
     report("cfprefsd-1.000.ips", ips("cfprefsd", 7)): "listed",
+    report("WidgetRenderer_Default-1.ips", ips("WidgetRenderer_Default", 7)): "listed",
     report("cfprefsd-host.ips", ips("cfprefsd", 1)): "red",          # the host's own one
     report("logd-host.ips", ips("logd", 1)): "red",
     host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",

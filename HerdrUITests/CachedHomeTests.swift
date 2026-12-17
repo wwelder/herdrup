@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// Slow-network fix 4: on a cold start the Agents home shows the agents kept from the last
 /// launch before the network answers, marked "Updating", then swaps in the fresh roster.
@@ -10,18 +11,39 @@ final class CachedHomeTests: XCTestCase {
         app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@", id)).firstMatch
     }
 
-    func testKeptAgentsShowBeforeTheNetworkAnswersThenTheFreshOnesReplaceThem() {
-        let app = XCUIApplication.launched(mock: "cachedhome", environment: ["HERDR_MOCK_LIST_DELAY": "8"])
+    /// The mock holds `agent.list` (`HERDR_MOCK_LIST_HELD`) until this name's state is 1.
+    /// The returned token keeps the state alive until the test ends; the state starts at 0.
+    private func releaseListSwitch() -> Int32 {
+        var token: Int32 = 0
+        XCTAssertEqual(notify_register_check("inc.simcast.herdrup.mock.cachedhome.release-list", &token),
+                       UInt32(NOTIFY_STATUS_OK))
+        XCTAssertEqual(notify_set_state(token, 0), UInt32(NOTIFY_STATUS_OK))
+        addTeardownBlock {
+            notify_set_state(token, 0)
+            notify_cancel(token)
+        }
+        return token
+    }
 
-        // Well inside the 8 s the daemon takes: these rows can only have come from the cache.
+    func testKeptAgentsShowBeforeTheNetworkAnswersThenTheFreshOnesReplaceThem() {
+        // Held, not timed: an 8 s delay from launch ran out before XCTest finished launching
+        // the app in main run 50077591562 (27 s to terminate the previous instance and set up
+        // its session), and the fresh roster had replaced the kept one by the second check.
+        let releaseList = releaseListSwitch()
+        let app = XCUIApplication.launched(mock: "cachedhome", environment: [
+            "HERDR_MOCK_LIST_HELD": "1", "HERDR_MOCK_LIST_DELAY": "0"])
+
+        // agent.list has not answered (the test has not released it): these rows can only
+        // have come from the cache.
         let keptAlfa = element(app, "agent-row-w1:p1")
-        XCTAssertTrue(keptAlfa.exists(within: 4), "the kept roster did not paint before agent.list answered")
+        XCTAssertTrue(keptAlfa.exists(within: 10), "the kept roster did not paint before agent.list answered")
         XCTAssertTrue(element(app, "agent-row-w1:p2").exists, "every kept agent shows")
         XCTAssertTrue(app.staticTexts["kept-alfa"].exists)
         XCTAssertTrue(element(app, "agents-updating").exists, "a kept roster is marked as updating")
 
         // The answer lands: the same pane's row now carries the fresh name, the new agent
         // appears, the vanished one goes, and the mark clears.
+        XCTAssertEqual(notify_set_state(releaseList, 1), UInt32(NOTIFY_STATUS_OK))
         XCTAssertTrue(element(app, "agent-row-w1:p3").exists(within: 15), "the fresh roster never replaced the kept one")
         XCTAssertTrue(app.staticTexts["fresh-alfa"].exists(within: 2))
         XCTAssertFalse(app.staticTexts["kept-alfa"].exists)

@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import HerdrKit
+import notify
 
 /// The cold-start mock (`HERDR_SCREENSHOT_MOCK=cachedhome`, slow-network fix 4). The cache
 /// holds last launch's roster (`kept-alfa`, `kept-bravo`) and the last screen of
@@ -16,6 +17,12 @@ import HerdrKit
 /// connection to a broken machine does: a comma-separated list of `daemonUnavailable`
 /// (herdr is not running) and `incompatible` (herdr is too old), one per request in order.
 /// The last one repeats, so a background poll cannot run out of failures before a Retry.
+///
+/// `HERDR_MOCK_LIST_HELD=1` holds every `agent.list` until the UI test sets the state of the
+/// Darwin notification `releaseListName` to 1, then waits the delay as usual: the test, not a
+/// clock started at launch, says when the daemon answers. (Main run 50077591562: XCTest took
+/// longer than the 8 s delay to finish launching the app, so the fresh roster had already
+/// replaced the kept one when the test first looked.)
 enum CachedHomeMock {
     static let keptList = #"{"id":"mock","result":{"type":"agent_list","agents":[{"pane_id":"w1:p1","name":"kept-alfa","agent":"omp","agent_status":"working","cwd":"/root/alfa"},{"pane_id":"w1:p2","name":"kept-bravo","agent":"claude","agent_status":"blocked","cwd":"/root/bravo"}]}}"#
     static let freshList = #"{"id":"mock","result":{"type":"agent_list","agents":[{"pane_id":"w1:p1","name":"fresh-alfa","agent":"omp","agent_status":"working","cwd":"/root/alfa"},{"pane_id":"w1:p3","name":"fresh-charlie","agent":"codex","agent_status":"working","cwd":"/root/charlie"}]}}"#
@@ -30,6 +37,20 @@ enum CachedHomeMock {
     static var streamDelaySeconds: Double { seconds("HERDR_MOCK_STREAM_DELAY", default: 0) }
     /// The host a failing connection names in its guidance.
     static let host = "cachedhome"
+
+    static let releaseListName = "inc.simcast.herdrup.mock.cachedhome.release-list"
+    private static let listHeld = ProcessInfo.processInfo.environment["HERDR_MOCK_LIST_HELD"] == "1"
+    private static let releaseListToken: Int32? = {
+        var token: Int32 = 0
+        return notify_register_check(releaseListName, &token) == NOTIFY_STATUS_OK ? token : nil
+    }()
+
+    /// The test released `agent.list`. A failed registration or read says no, so the test fails.
+    private static var listReleased: Bool {
+        var state: UInt64 = 0
+        guard let token = releaseListToken, notify_get_state(token, &state) == NOTIFY_STATUS_OK else { return false }
+        return state == 1
+    }
 
     /// The failures `HERDR_MOCK_LIST_FAIL` asks for, served in order, the last one for good.
     private final class FailureSequence: @unchecked Sendable {
@@ -72,6 +93,9 @@ enum CachedHomeMock {
 
         func roundTrip(_ requestLine: String) async throws -> String {
             if requestLine.contains("agent.list") {
+                while CachedHomeMock.listHeld && !CachedHomeMock.listReleased {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
                 try await Task.sleep(nanoseconds: UInt64(CachedHomeMock.listDelaySeconds * 1e9))
                 if let failure = CachedHomeMock.listFailures.next() { throw failure }
                 return CachedHomeMock.freshList

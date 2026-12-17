@@ -199,8 +199,16 @@ final class ScrollTests: XCTestCase {
         let after = viewport.screenshot()
         attach(after, "kh-02-after-swipe")
         let movedDiff = pixelDiffFraction(before, after)
-        XCTAssertGreaterThan(movedDiff, 0.10,
+        // 0.05, not the other scroll tests' 0.10: this mock's screen already shows history rows
+        // above the live ones, so the rows the swipe reveals look like the rows it replaced.
+        // Main run 50077591562 measured 0.091 with history 138-177 on screen after the swipe;
+        // five local runs measured 0.090-0.101 (one under 0.10), and the same runs with the
+        // reconnect's history withheld (the RED this test guards) measured 0.0 every time.
+        XCTAssertGreaterThan(movedDiff, 0.05,
             "No history after an in-place reconnect: content unchanged after swiping (diff=\(movedDiff)). The reconnect's keyframe history did not reach SwiftTerm's scrollback.")
+        // The swipe left the tail, which it can only do into scrollback (false in that RED too).
+        XCTAssertTrue(app.buttons["terminal-jump-latest"].exists,
+            "The swipe did not leave the tail: no scrollback above the reconnect's screen.")
     }
 
     /// The REDUNDANT-HISTORY-READ receipt (#459). On a current server (herdr#301) every keyframe

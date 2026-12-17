@@ -61,6 +61,7 @@ SIMULATOR_DAEMONS = {
     "mediaanalysisd",
     "rapportd",
     "cfprefsd",  # the same kill, main run 50055142652 (iphone-app)
+    "WidgetRenderer_Default",  # the same kill, main run 50077591562 (iphone-app)
     # Apple's Photos wallpaper extension, killed by FrontBoard's scene-update watchdog
     # (0x8BADF00D, over its 10 s) while the iPad 11-inch booted (main run 49976855972).
     "PhotosPosterProvider",
