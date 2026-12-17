@@ -436,7 +436,7 @@ case "$shard" in
     run_suite iPhoneChat "$IPHONE_UDID" 15m -only-testing:HerdrUITests/ChatViewTests || failed=1
     check_classes_ran TestReceipts/iPhoneChat-first.xcresult ChatViewTests || failed=1
     # Chat UX owns a separate round so its keyboard/history checks cannot consume
-    # the general app suite's existing 30-minute deadline. 20m, as on iPad: round 4 added
+    # the general app suite's existing 30-minute deadline. 20m (iPad's was 20m too, until main run 49889109316): round 4 added
     # three cases (colours 82 s, thought 36 s, SVG 50 s in run 40537708095) to the 478 s
     # the suite took in run 40470715282, and that run spent 874 s on 17 of its 19 cases,
     # so 15m ran out while the last case was launching.
