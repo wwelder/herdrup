@@ -827,18 +827,9 @@ struct GuestPaneView: View {
                 if reply.isEmpty { reply = clearedReply }
                 return
             }
-            // Before any file posts: a refused prompt must not leave its files delivered.
-            if AgentChatSupport.isAgy(agent?.agent) {
-                do {
-                    try await client.requireEmptyAgyInputBox(pane: access.agentTarget)
-                } catch {
-                    let refusal = error as? APIError ?? APIError.inputBoxUnread
-                    note = failureNote(refusal)
-                    chatModel.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
-                    if reply.isEmpty { reply = clearedReply }
-                    return
-                }
-            }
+            // The empty-box guard runs atomically via `agent.prompt_into_empty_box` in
+            // `guardedPrompt` below (avoiding client-side `SIGWINCH` redraw blackouts). On
+            // refusal, `GramAttachmentSender` retains posted `messageID`s so retry only re-prompts.
             do {
                 var prompt = text
                 if !batch.isEmpty {
@@ -847,10 +838,8 @@ struct GuestPaneView: View {
                 }
                 chatModel.updateOutgoing(outgoingID, state: .sending, wireText: prompt)
                 promptAttempted = true
-                // As the owner's composer does: a prompt would submit the box's text with it.
-                if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: access.agentTarget) }
-                let receipt = try await client.prompt(
-                    pane: access.agentTarget, text: prompt,
+                let receipt = try await client.guardedPrompt(
+                    pane: access.agentTarget, agentKind: agent?.agent, text: prompt,
                     waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
                 chatModel.updateOutgoing(outgoingID, state: receipt == .submitted ? .submitted : .unconfirmed)
                 // Each file's staged bytes went when its gram posted (the sender), and each

@@ -249,7 +249,7 @@ public actor HerdrClient {
         if let capabilityFlight { return try await capabilityFlight.value }
         let task = Task { () async throws -> ServerCapabilities? in
             defer { self.capabilityFlight = nil }
-            let capabilities = try await self.call("ping", EmptyParams(), as: PingResult.self).capabilities
+            let capabilities = try await self.call("ping", EmptyParams(), as: CapabilityPingResult.self).capabilities
             self.capabilityCache = .probed(capabilities)
             return capabilities
         }
@@ -651,6 +651,64 @@ public actor HerdrClient {
         let result = try await call(
             "agent.prompt", PromptParams(target: pane, text: text, wait: wait), as: PromptResult.self)
         return result.delivery
+    }
+
+    /// Submits prompt text only if the agent's input box is empty (`agent.prompt_into_empty_box`).
+    ///
+    /// The server atomically checks the input box (settling through post-resize redraws) before
+    /// writing to the PTY, refusing with `input_box_has_text` or `input_box_unread`. If an older
+    /// server does not recognize this RPC and replies `invalid_request`, fail closed as
+    /// `input_box_unread` rather than falling back to an unguarded prompt.
+    @discardableResult
+    public func promptIntoEmptyBox(
+        pane: String,
+        text: String,
+        waitUntil: [String]? = nil,
+        timeoutMs: Int? = nil
+    ) async throws -> PromptDelivery? {
+        let wait = waitUntil.map { PromptWaitOptions(until: $0, timeoutMs: timeoutMs) }
+        do {
+            let result = try await call(
+                "agent.prompt_into_empty_box",
+                PromptParams(target: pane, text: text, wait: wait),
+                as: PromptResult.self
+            )
+            return result.delivery
+        } catch let error as APIError where error.code == "invalid_request" {
+            throw APIError.inputBoxUnread
+        }
+    }
+
+    /// Sends a guarded prompt: calls `agent.prompt_into_empty_box` whenever `ping` advertises
+    /// `agent_prompt_into_empty_box == true` and includes `agentKind` in
+    /// `agent_prompt_into_empty_box_agents`, otherwise calls `agent.prompt`.
+    ///
+    /// If capabilities have not been probed yet and the `ping` fails with a non-API transport
+    /// error, fails closed as `input_box_unread` (before any PTY write) so a transient probe
+    /// failure never silently bypasses the empty-box guard.
+    @discardableResult
+    public func guardedPrompt(
+        pane: String,
+        agentKind: String?,
+        text: String,
+        waitUntil: [String]? = nil,
+        timeoutMs: Int? = nil
+    ) async throws -> PromptDelivery? {
+        if let agentKind, !agentKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let capabilities: ServerCapabilities?
+            do {
+                capabilities = try await knownCapabilities()
+            } catch let error as APIError {
+                throw error
+            } catch {
+                throw APIError.inputBoxUnread
+            }
+            if capabilities?.supportsPromptIntoEmptyBox(for: agentKind) == true {
+                return try await promptIntoEmptyBox(
+                    pane: pane, text: text, waitUntil: waitUntil, timeoutMs: timeoutMs)
+            }
+        }
+        return try await prompt(pane: pane, text: text, waitUntil: waitUntil, timeoutMs: timeoutMs)
     }
 
     struct SendTextParams: Encodable {
@@ -2013,10 +2071,17 @@ public actor HerdrClient {
     /// send_text into a not-ready agent. Absent pane, or an agent with no composer,
     /// is NOT promptable (false). `listSentAfter` is `agentListing(sentAfter:)`'s: a
     /// poller that just resolved the page passes a recent instant and shares that list.
+    /// Returns the `AgentInfo` for `pane` when it is promptable, or nil otherwise.
+    /// Shares `agentListing(sentAfter:)` with `isPromptable`.
+    public func promptableAgent(pane: String, listSentAfter: ContinuousClock.Instant = .now) async throws -> AgentInfo? {
+        guard let info = try await agentListing(sentAfter: listSentAfter).agents.first(where: { $0.paneID == pane }),
+              InputRouter().isPromptable(for: info)
+        else { return nil }
+        return info
+    }
+
     public func isPromptable(pane: String, listSentAfter: ContinuousClock.Instant = .now) async throws -> Bool {
-        guard let info = try await agentListing(sentAfter: listSentAfter).agents.first(where: { $0.paneID == pane })
-        else { return false }
-        return InputRouter().isPromptable(for: info)
+        try await promptableAgent(pane: pane, listSentAfter: listSentAfter) != nil
     }
 
     // MARK: - Events

@@ -6843,13 +6843,16 @@ struct TerminalPaneContent: View {
         Task {
             defer { switchingTui = false }
             do {
-                _ = try await client.prompt(pane: pane, text: "/tui default",
-                                            waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
+                _ = try await client.guardedPrompt(
+                    pane: pane, agentKind: agent?.agent ?? "claude", text: "/tui default",
+                    waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
                 tuiClassicPrompted = true
                 actionNote = "Switched. Claude Code will open in smooth-scroll mode from now on"
             } catch let error as APIError {
                 if PromptRejection(error).mayHaveReachedAgent {
                     tuiClassicPrompted = true
+                    actionNote = Self.promptRejectionNote(for: error)
+                } else if error.code == "input_box_has_text" || error.code == "input_box_unread" {
                     actionNote = Self.promptRejectionNote(for: error)
                 } else {
                     actionNote = "Couldn't switch. Tap Switch to try again"
@@ -7691,17 +7694,10 @@ struct TerminalPaneContent: View {
             defer { sending = false; replySendingAttachmentID = nil }
             if let outgoingModel, let outgoingID,
                !(await outgoingModel.prepareOutgoing(outgoingID, client: client)) { return }
-            // Before any file posts: a refused prompt must not leave its files delivered.
-            if AgentChatSupport.isAgy(agent?.agent) {
-                do {
-                    try await client.requireEmptyAgyInputBox(pane: paneID)
-                } catch {
-                    let refusal = error as? APIError ?? APIError.inputBoxUnread
-                    outgoingModel?.updateOutgoing(outgoingID, state: TranscriptSendState(rejection: refusal))
-                    actionNote = Self.promptRejectionNote(for: refusal)
-                    return
-                }
-            }
+            // The empty-box guard runs atomically in `submitPrompt` via `agent.prompt_into_empty_box`
+            // (there is no separate read-only check RPC, and a client-side `agent.read` would race
+            // `agy`'s SIGWINCH redraw blackout). If `submitPrompt` is refused, `GramAttachmentSender`
+            // keeps each posted attachment's `messageID` so tapping Send again retries only the prompt.
             let result = await sender.send(
                 attachments,
                 sending: { replySendingAttachmentID = $0.id }
@@ -7796,11 +7792,10 @@ struct TerminalPaneContent: View {
     private func submitPrompt(pane: String, text: String,
                               outgoingModel: ChatModel? = nil, outgoingID: String? = nil) async throws {
         outgoingModel?.updateOutgoing(outgoingID, state: .sending, wireText: text)
-        // A prompt submits what is already in the box with it; agy's box is not one herdr
-        // tracks, so look at it first (the fleet's `fleet-prompt` does the same).
-        if AgentChatSupport.isAgy(agent?.agent) { try await client.requireEmptyAgyInputBox(pane: pane) }
-        let result = try await client.prompt(
-            pane: pane, text: text,
+        // Guarded prompts use server-side `agent.prompt_into_empty_box` whenever the daemon
+        // advertises it for this agent kind; timeoutMs stays well above herdr's 500ms resize settle.
+        let result = try await client.guardedPrompt(
+            pane: pane, agentKind: agent?.agent, text: text,
             waitUntil: HerdrClient.anyAgentStatus, timeoutMs: 6000)
         switch result {
         case .submitted:
@@ -7932,11 +7927,13 @@ struct TerminalPaneContent: View {
     private func deliverPrefillOnce() async -> Bool {
         // A list sent within the last second is current enough: on the page's first tick
         // that is the one its status resolve just fetched, not a second ~55 KB list.
-        let ready = (try? await client.isPromptable(pane: paneID, listSentAfter: .now - .seconds(1))) == true
+        let promptable = try? await client.promptableAgent(pane: paneID, listSentAfter: .now - .seconds(1))
+        let ready = promptable != nil
         switch router.prefillDelivery(pendingPrefill: pendingPrefill, isPromptable: ready) {
         case .prompt:
             do {
-                try await client.prompt(pane: paneID, text: reply)
+                try await client.guardedPrompt(
+                    pane: paneID, agentKind: promptable?.agent ?? agent?.agent, text: reply)
                 reply = ""
                 pendingPrefill = false
                 actionNote = nil

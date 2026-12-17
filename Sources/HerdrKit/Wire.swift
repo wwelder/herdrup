@@ -1206,6 +1206,12 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
     /// the newest signed preview (jerryfane/herdr#336). False on older servers, which have to
     /// be updated once by hand.
     public let serverUpdate: Bool
+    /// `agent.prompt_into_empty_box` exists: atomically verifies the agent's input box is empty
+    /// (settling through post-resize redraws) before writing a prompt (wwelder/herdr#35).
+    public let agentPromptIntoEmptyBox: Bool
+    /// Agent kinds that `agent.prompt_into_empty_box` supports on this server
+    /// (e.g. `["claude", "codex", "agy"]`).
+    public let agentPromptIntoEmptyBoxAgents: [String]
 
     enum CodingKeys: String, CodingKey {
         case liveHandoff = "live_handoff"
@@ -1223,6 +1229,8 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         case agentAvatar = "agent_avatar"
         case agentGroups = "agent_groups"
         case serverUpdate = "server_update"
+        case agentPromptIntoEmptyBox = "agent_prompt_into_empty_box"
+        case agentPromptIntoEmptyBoxAgents = "agent_prompt_into_empty_box_agents"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1245,7 +1253,27 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         agentAvatar = try c.decodeIfPresent(Bool.self, forKey: .agentAvatar) ?? false
         agentGroups = try c.decodeIfPresent(Bool.self, forKey: .agentGroups) ?? false
         serverUpdate = try c.decodeIfPresent(Bool.self, forKey: .serverUpdate) ?? false
+        agentPromptIntoEmptyBox = try c.decodeIfPresent(Bool.self, forKey: .agentPromptIntoEmptyBox) ?? false
+        agentPromptIntoEmptyBoxAgents = try c.decodeIfPresent([String].self, forKey: .agentPromptIntoEmptyBoxAgents) ?? []
     }
+
+    /// True when the server advertises `agent.prompt_into_empty_box` and lists `agentKind`
+    /// among the agent kinds it guards.
+    public func supportsPromptIntoEmptyBox(for agentKind: String?) -> Bool {
+        guard agentPromptIntoEmptyBox,
+              let kind = agentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !kind.isEmpty
+        else { return false }
+        return agentPromptIntoEmptyBoxAgents.contains { advertised in
+            let entry = advertised.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !entry.isEmpty else { return false }
+            return kind == entry || kind.hasPrefix(entry + " ") || kind.hasPrefix(entry + "-")
+        }
+    }
+}
+
+struct CapabilityPingResult: Decodable {
+    let capabilities: ServerCapabilities?
 }
 
 struct PingResult: Decodable {

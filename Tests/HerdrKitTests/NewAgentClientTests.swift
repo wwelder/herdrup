@@ -179,7 +179,8 @@ final class PromptDeliveryTests: XCTestCase {
     /// cannot read, must still give the reader their text back.
     func testGenuineNonDeliveryIsNotTreatedAsReached() {
         for code in ["agent_prompt_not_received", "agent_not_ready", "agent_blocked",
-                     "agent_input_pending", "pane_not_found", "some_future_code"] {
+                     "agent_input_pending", "input_box_has_text", "input_box_unread",
+                     "pane_not_found", "some_future_code"] {
             XCTAssertFalse(PromptRejection(APIError(code: code, message: "")).mayHaveReachedAgent,
                            "'\(code)' did not land; the reader's text would be lost")
         }
