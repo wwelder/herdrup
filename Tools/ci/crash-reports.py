@@ -44,6 +44,7 @@ SIMULATOR_DAEMONS = {
     "hybridsearchd",
     "passwordbreachd",
     "siriactionsd",
+    "managedassetsd",  # iPad, the same run
 }
 IOS_SIMULATOR = 7
 MACOS = 1

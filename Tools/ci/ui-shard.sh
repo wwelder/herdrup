@@ -501,9 +501,10 @@ case "$shard" in
     # Agent folders in the sidebar (#552): a closed folder's counts, open in place, kept open.
     run_suite iPadAgentFolders "$IPAD_UDID" 5m \
       -only-testing:HerdrUITests/AgentFoldersTests/testClosedFolderShowsWaitingCountAndOpensOnTap || failed=1
-    # 20m: the chat-width tests (#523, ~100 s on iPad) took run 40289743354's slow runner to
-    # 848 s of tests, past the old 15m once xcodebuild's own start-up was added.
-    run_suite iPadChatUX "$IPAD_UDID" 20m -only-testing:HerdrUITests/ChatUXSmokeTests || failed=1
+    # 35m, as iPadControl: on the Xcode 27 image its 18 cases took 1,033 s of tests (main run
+    # 49833715993), and main run 49889109316 spent 1,117 s on the first 15, each existence check
+    # on the chat taking 7-11 s, so 20m cut off the 16th. Per-test limits are unchanged.
+    run_suite iPadChatUX "$IPAD_UDID" 35m -only-testing:HerdrUITests/ChatUXSmokeTests || failed=1
     check_classes_ran TestReceipts/iPadChatUX-first.xcresult ChatUXSmokeTests || failed=1
     # Herdrup Desktop's 13-inch references, before AgentListChrome leaves a window behind.
     desktop_reference_round iPadDesktopReference "$IPAD_UDID" || failed=1
