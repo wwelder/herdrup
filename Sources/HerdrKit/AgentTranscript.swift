@@ -260,16 +260,20 @@ public struct TranscriptEntry: Decodable, Sendable, Equatable, Identifiable {
     public let id: String
     public let tsMs: UInt64
     public let kind: Kind
+    /// A turn end's place in its conversation (herdr's `seq`): a later turn end has a higher
+    /// one, also after a reload or a rewind. 0 for other kinds, and from an older herdr.
+    public let seq: UInt64
 
-    public init(id: String, tsMs: UInt64, kind: Kind) {
+    public init(id: String, tsMs: UInt64, kind: Kind, seq: UInt64 = 0) {
         self.id = id
         self.tsMs = tsMs
         self.kind = kind
+        self.seq = seq
     }
 
     enum CodingKeys: String, CodingKey {
         case id, kind, text, author, final, tool, intent, status, detail, source, title, from, body
-        case items, questions, answer, error
+        case items, questions, answer, error, seq
         case tsMs = "ts_ms"
         case authorName = "author_name"
     }
@@ -278,6 +282,7 @@ public struct TranscriptEntry: Decodable, Sendable, Equatable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         tsMs = try c.decodeIfPresent(UInt64.self, forKey: .tsMs) ?? 0
+        seq = try c.decodeIfPresent(UInt64.self, forKey: .seq) ?? 0
         let kindName = try c.decode(String.self, forKey: .kind)
         func text() throws -> String { try c.decodeIfPresent(String.self, forKey: .text) ?? "" }
         switch kindName {

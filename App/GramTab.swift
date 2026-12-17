@@ -481,18 +481,15 @@ private struct OrchestratorPage: View {
                     answers = next
                 } else {
                     // The newest page, and older ones while the follower needs them to tell
-                    // what is new (back to the last turn end it saw, or a new conversation's start).
+                    // what is new: back to a turn end already taken, or the conversation's start.
                     let newest = try await client.agentTranscript(target: pane, limit: 20, cache: false)
                     var entries = newest.entries
                     var before = newest.before
-                    var pages = 1
-                    // ponytail: at most 10 pages (200 turns) back; past that nothing older is read.
-                    while let cursor = before, pages < 10, replies.needsOlder(entries, session: newest.sessionID, freshAgent: freshAgent) {
+                    while let cursor = before, replies.needsOlder(entries, session: newest.sessionID, freshAgent: freshAgent) {
                         let older = try await client.agentTranscript(target: pane, before: cursor, limit: 20, cache: false)
                         try Task.checkCancellation()
                         entries = older.entries + entries
                         before = older.before
-                        pages += 1
                     }
                     try Task.checkCancellation()
                     answers = replies.start(entries, session: newest.sessionID, after: newest.after, freshAgent: freshAgent)
@@ -507,7 +504,7 @@ private struct OrchestratorPage: View {
                 if replies.after == nil { freshAgent = true }
                 started = false
             } catch AgentTranscriptError.cursorExpired {
-                started = false   // restarts from the last turn end seen
+                started = false   // restarts after the last turn end taken
             } catch {
                 // Asked again at the next look, from the same cursor. Before the first contact
                 // nothing is followed yet: the speaker starts when it first reaches the agent.
