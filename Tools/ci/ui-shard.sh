@@ -433,7 +433,11 @@ case "$shard" in
   iphone-terminal)
     only=()
     for class in "${TERMINAL_CLASSES[@]}"; do only+=("-only-testing:HerdrUITests/$class"); done
-    run_suite iPhoneTerminal "$IPHONE_UDID" 40m "${only[@]}" || failed=1
+    # 50m: main run 50035031796 took 36.4 min for this round (xcodebuild started to last
+    # case); 50055142652 spent the same time per class (TerminalControlTests 1299 s in both)
+    # but waited 5.8 min for xcodebuild's first case instead of 1.7, needed ~40.7 min and
+    # ran out of the 40m in TerminalSelectionTests with every case passing.
+    run_suite iPhoneTerminal "$IPHONE_UDID" 50m "${only[@]}" || failed=1
     check_classes_ran TestReceipts/iPhoneTerminal-first.xcresult "${TERMINAL_CLASSES[@]}" || failed=1
     # GramTests run in settings-gram: after #445 this shard had ~40 min of tests against
     # ~26 (iphone-app) and ~24 (ipad), and settings-stack finished in ~13 min (runs
@@ -468,7 +472,11 @@ case "$shard" in
     # Round 4's agent-list classes own a round (#551, #552): with them in the app round, run
     # 40589424949 spent 1761 s on 84 cases (AgentFoldersTests 170 s, NeedsYouPillTests 122 s)
     # and ran out of the 30 m on the last class, every case passing.
-    run_suite iPhoneAgentList "$IPHONE_UDID" 10m -only-testing:HerdrUITests/AgentFoldersTests \
+    # 15m: main run 50016383903's round took ~8.5 min (34 s to the first case, 477 s of
+    # cases); 50055142652 waited 80 s for the first case, ran AgentFoldersTests in 377 s
+    # (324 s before), needed ~10.7 min and ran out of the 10m in NeedsYouPillTests with
+    # every case passing.
+    run_suite iPhoneAgentList "$IPHONE_UDID" 15m -only-testing:HerdrUITests/AgentFoldersTests \
       -only-testing:HerdrUITests/NeedsYouPillTests || failed=1
     check_classes_ran TestReceipts/iPhoneAgentList-first.xcresult AgentFoldersTests NeedsYouPillTests || failed=1
     skip=(-skip-testing:HerdrUITests/StatusMotionTests
