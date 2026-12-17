@@ -8,12 +8,17 @@ import XCTest
 final class TerminalSearchTests: TerminalInteractionTestCase {
     /// The `resize` fixture mounts TWO panes (`livePaneIDs: ["ix:a", "ix:b"]`) and
     /// PaneKeepAliveContainer keeps the offscreen one alive, so a bare identifier query
-    /// matches more than one header. The VISIBLE pane is the hittable one — tree order is
-    /// not a contract, hittability is.
-    private func headerButton(_ id: String) -> XCUIElement {
-        let matches = app.buttons.matching(identifier: id)
-        XCTAssertTrue(matches.firstMatch.waitForExistence(timeout: 10), "no \(id) in the header")
-        return matches.allElementsBoundByIndex.first(where: { $0.isHittable }) ?? matches.firstMatch
+    /// matches more than one header, all at the same frame (the panes share a ZStack).
+    /// Taps that frame instead of picking a match by `isHittable`: in main run 50035031796
+    /// XCTest recorded "Failed to determine hittability ... Activation point invalid" for
+    /// one of the two find buttons instead of answering false, which failed the test before
+    /// it searched (a local run answers false for the hidden one and true for the front
+    /// one). The tap needs no hittability answer: only the front pane takes hits (the
+    /// others are opacity 0 with hit-testing off), so the app delivers it to the front one.
+    private func tapHeaderButton(_ id: String) {
+        let button = app.buttons.matching(identifier: id).firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 10), "no \(id) in the header")
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     private func findField() -> XCUIElement {
@@ -31,7 +36,7 @@ final class TerminalSearchTests: TerminalInteractionTestCase {
     }
 
     private func openFind() {
-        headerButton("terminal-find").tap()
+        tapHeaderButton("terminal-find")
         XCTAssertTrue(findField().waitForExistence(timeout: 5),
                       "tapping the magnifier must reveal the field")
     }
@@ -124,7 +129,7 @@ final class TerminalSearchTests: TerminalInteractionTestCase {
         }
         let atMatch = probe()["top"] as? String
 
-        headerButton("terminal-find").tap()   // close
+        tapHeaderButton("terminal-find")   // close
         XCTAssertFalse(findField().isHittable)
         XCTAssertEqual(probe()["top"] as? String, atMatch,
                        "closing the find bar must not jump back to the newest output")
@@ -146,11 +151,11 @@ final class TerminalSearchTests: TerminalInteractionTestCase {
         // on the counter rather than the top row keeps this about the interaction and not
         // about how far a particular match happened to be from the viewport edge.
         let first = count.label
-        headerButton("terminal-find-next").tap()
+        tapHeaderButton("terminal-find-next")
         XCTAssertTrue(waitForLabelChange(count, from: first), "next must move to another match")
 
         let second = count.label
-        headerButton("terminal-find-previous").tap()
+        tapHeaderButton("terminal-find-previous")
         XCTAssertTrue(waitForLabelChange(count, from: second), "previous must move back")
     }
 
@@ -158,7 +163,7 @@ final class TerminalSearchTests: TerminalInteractionTestCase {
     /// the header edit did not break the control it was added next to.
     func testRefreshStillReconnects() {
         launch("resize")
-        headerButton("terminal-refresh").tap()
+        tapHeaderButton("terminal-refresh")
         wait { ($0["opens"] as? Int ?? 0) >= 2 }
     }
 }
