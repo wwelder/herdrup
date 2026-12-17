@@ -436,7 +436,7 @@ case "$shard" in
     run_suite iPhoneChat "$IPHONE_UDID" 15m -only-testing:HerdrUITests/ChatViewTests || failed=1
     check_classes_ran TestReceipts/iPhoneChat-first.xcresult ChatViewTests || failed=1
     # Chat UX owns a separate round so its keyboard/history checks cannot consume
-    # the general app suite's existing 30-minute deadline. 20m, as on iPad: round 4 added
+    # the general app suite's existing 30-minute deadline. 20m (iPad's was 20m too, until main run 49889109316): round 4 added
     # three cases (colours 82 s, thought 36 s, SVG 50 s in run 40537708095) to the 478 s
     # the suite took in run 40470715282, and that run spent 874 s on 17 of its 19 cases,
     # so 15m ran out while the last case was launching.
@@ -501,9 +501,10 @@ case "$shard" in
     # Agent folders in the sidebar (#552): a closed folder's counts, open in place, kept open.
     run_suite iPadAgentFolders "$IPAD_UDID" 5m \
       -only-testing:HerdrUITests/AgentFoldersTests/testClosedFolderShowsWaitingCountAndOpensOnTap || failed=1
-    # 20m: the chat-width tests (#523, ~100 s on iPad) took run 40289743354's slow runner to
-    # 848 s of tests, past the old 15m once xcodebuild's own start-up was added.
-    run_suite iPadChatUX "$IPAD_UDID" 20m -only-testing:HerdrUITests/ChatUXSmokeTests || failed=1
+    # 35m, as iPadControl: on the Xcode 27 image its 18 cases took 1,033 s of tests (main run
+    # 49833715993), and main run 49889109316 spent 1,117 s on the first 15, each existence check
+    # on the chat taking 7-11 s, so 20m cut off the 16th. Per-test limits are unchanged.
+    run_suite iPadChatUX "$IPAD_UDID" 35m -only-testing:HerdrUITests/ChatUXSmokeTests || failed=1
     check_classes_ran TestReceipts/iPadChatUX-first.xcresult ChatUXSmokeTests || failed=1
     # Herdrup Desktop's 13-inch references, before AgentListChrome leaves a window behind.
     desktop_reference_round iPadDesktopReference "$IPAD_UDID" || failed=1

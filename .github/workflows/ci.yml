@@ -140,13 +140,13 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(github.event.inputs.only_suite == '' && '["iphone-terminal","iphone-app","ipad","settings-gram"]' || '["focused"]') }}
-    # Worst case, the ipad shard: app rounds 25 + 35 + 5 + 5 + 5 + 20 + 15 (desktop
-    # references) + 5 = 115m; a 10m diagnostic rerun after each of those eight = 80m; SwiftTerm
-    # build 10 + test 15 + its diagnostic 15 = 40m; 235m in all. At most nine boot checks
-    # (first 10m, next eight 5m, each with 15s kill grace) add <53m: <288m, leaving >22m for
-    # setup, build and upload inside the 310m ceiling.
+    # Worst case, the ipad shard: app rounds 25 + 35 + 5 + 5 + 5 + 35 + 15 (desktop
+    # references) + 5 = 130m; a 10m diagnostic rerun after each of those eight = 80m; SwiftTerm
+    # build 10 + test 15 + its diagnostic 15 = 40m; 250m in all. At most nine boot checks
+    # (first 10m, next eight 5m, each with 15s kill grace) add <53m: <303m, leaving >22m for
+    # setup, build and upload inside the 325m ceiling.
     # The deadline is a failure ceiling, not the expected green-run duration.
-    timeout-minutes: 310
+    timeout-minutes: 325
     env:
       SHARD: ${{ matrix.shard }}
       ONLY_SUITE: ${{ github.event.inputs.only_suite }}
