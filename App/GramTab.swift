@@ -466,8 +466,8 @@ private struct OrchestratorPage: View {
         let reader = GramReadAloud.shared
         var replies = FinishedReplies()
         var started = false
-        // The agent had no transcript when the speaker began: its first turns are all new.
-        var freshAgent = false
+        // Where listening began is dated on the machine's clock, by how long the phone has listened.
+        let began = ContinuousClock.now
         while !Task.isCancelled {
             do {
                 var answers: [String]
@@ -481,33 +481,33 @@ private struct OrchestratorPage: View {
                     answers = next
                 } else {
                     // The newest page, and older ones while the follower needs them to tell
-                    // what is new (back to the last turn end it saw, or a new conversation's start).
+                    // what is new: back to a turn end already taken, or the conversation's start.
+                    // How long it had listened when it asked: herdr's clock is read after that.
+                    let listened = began.duration(to: .now).components
                     let newest = try await client.agentTranscript(target: pane, limit: 20, cache: false)
+                    replies.meet(newest, listenedMs: UInt64(max(0, listened.seconds)) * 1000
+                                 + UInt64(max(0, listened.attoseconds)) / 1_000_000_000_000_000)
                     var entries = newest.entries
                     var before = newest.before
-                    var pages = 1
-                    // ponytail: at most 10 pages (200 turns) back; past that nothing older is read.
-                    while let cursor = before, pages < 10, replies.needsOlder(entries, session: newest.sessionID, freshAgent: freshAgent) {
+                    while let cursor = before, replies.needsOlder(entries, session: newest.sessionID) {
                         let older = try await client.agentTranscript(target: pane, before: cursor, limit: 20, cache: false)
                         try Task.checkCancellation()
                         entries = older.entries + entries
                         before = older.before
-                        pages += 1
                     }
                     try Task.checkCancellation()
-                    answers = replies.start(entries, session: newest.sessionID, after: newest.after, freshAgent: freshAgent)
+                    answers = replies.start(entries, session: newest.sessionID, after: newest.after)
                     started = true
                     reader.available(owner)
                 }
                 for answer in answers { reader.say(answer, owner: owner) }
             } catch AgentTranscriptError.unsupported {
                 // A fresh agent may have no transcript yet: asked again, and its first turns
-                // are read once it has one.
+                // are read once it has one (they end after listening began).
                 reader.unavailable(owner)
-                if replies.after == nil { freshAgent = true }
                 started = false
             } catch AgentTranscriptError.cursorExpired {
-                started = false   // restarts from the last turn end seen
+                started = false   // restarts after the last turn end taken
             } catch {
                 // Asked again at the next look, from the same cursor. Before the first contact
                 // nothing is followed yet: the speaker starts when it first reaches the agent.

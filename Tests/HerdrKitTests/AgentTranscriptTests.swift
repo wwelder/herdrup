@@ -24,7 +24,7 @@ final class AgentTranscriptDecodingTests: XCTestCase {
           {"id":"p1","ts_ms":1007,"kind":"plan","items":[{"text":"Build","done":true},{"text":"Ship","done":false}]},
           {"id":"a1","ts_ms":1008,"kind":"ask","questions":[{"question":"Ship it?","options":["Yes","No"],"multi":false,"recommended":0}],"answer":["Yes"]},
           {"id":"r1","ts_ms":1009,"kind":"reply","text":"**Done.**","final":true},
-          {"id":"e1","ts_ms":1010,"kind":"turn_end","status":"error","error":"rate limited"},
+          {"id":"e1","ts_ms":1010,"kind":"turn_end","status":"error","error":"rate limited","seq":42},
           {"id":"c1","ts_ms":1011,"kind":"summary","text":"Earlier messages were summarised"},
           {"id":"x1","ts_ms":1012,"kind":"hologram","text":"from the future"}
          ],
@@ -57,6 +57,7 @@ final class AgentTranscriptDecodingTests: XCTestCase {
             .unknown("hologram"),
         ])
         XCTAssertEqual(page.entries.map(\.tsMs), Array(1000...1012).map(UInt64.init))
+        XCTAssertEqual(page.entries.map(\.seq), Array(repeating: 0, count: 10) + [42, 0, 0], "a turn end's seq")
         XCTAssertEqual(page.pendingAsk, TranscriptPendingAsk(
             id: "a2", questions: [TranscriptQuestion(question: "Merge?", options: ["Yes", "Not yet"])],
             answerable: true))

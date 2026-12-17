@@ -100,8 +100,15 @@ speaker on sends `--warm`.
 
 What is a new reply is the machine's to say: while the page is shown, the app fetches every
 3 s what herdr appended to the agent's transcript after its cursor, and reads each turn that
-ended `done` there, once, however many ended meanwhile. A new conversation in the same pane is
-followed from its start, and an agent without a transcript yet is asked again until it has one.
+ended `done` after listening began, once, however many ended meanwhile. herdr numbers each
+conversation's turn ends (`turn_end.seq`) and reports its clock on every page (`now_unix_ms`):
+listening begins at herdr's clock at the first page read minus the time the phone has listened.
+So a restart after a lost cursor or a failed fetch reads what it missed, a new conversation in
+the same pane is followed from its start, an old one resumed there is not read again, and an
+agent without a transcript yet is asked again until it has one.
+
+With an older herdr (no `seq`), only what its `after` pages bring is read: a restart, a
+conversation switch or a fresh agent's first answers are not.
 Leaving the page, or switching the speaker off, drops what is queued and playing at once.
 
 Ours is **penthouse** (RTX 3090): Qwen3-TTS (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, voice
