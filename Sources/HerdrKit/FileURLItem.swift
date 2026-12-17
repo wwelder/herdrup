@@ -5,19 +5,23 @@ import Foundation
 /// URL object, which can answer with a web link offered beside the file, and as the exact
 /// type's data. Each answer naming a file is STAGED inside its own callback (the url may be
 /// readable only there) until one staging succeeds; `done` is called once, with the first
-/// success, or once every request answered, with the last failure (nil when none named a
-/// file). Answers arrive on any queue; one stages at a time.
+/// success, or once every request answered, with a failure (nil when none named a file): the
+/// last one that says why (`informative`: a folder, a file not downloaded yet), else the last.
+/// Answers arrive on any queue; one stages at a time.
 public final class FileURLItem<Staged>: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: Int
     private var finished = false
     private var lastFailure: Staged?
     private let succeeded: (Staged) -> Bool
+    private let informative: (Staged) -> Bool
     private let done: (Staged?) -> Void
 
-    public init(requests: Int = 2, succeeded: @escaping (Staged) -> Bool, done: @escaping (Staged?) -> Void) {
+    public init(requests: Int = 2, succeeded: @escaping (Staged) -> Bool,
+                informative: @escaping (Staged) -> Bool = { _ in false }, done: @escaping (Staged?) -> Void) {
         waiting = requests
         self.succeeded = succeeded
+        self.informative = informative
         self.done = done
     }
 
@@ -34,7 +38,7 @@ public final class FileURLItem<Staged>: @unchecked Sendable {
                 done(staged)
                 return
             }
-            lastFailure = staged
+            if informative(staged) || !(lastFailure.map(informative) ?? false) { lastFailure = staged }
         }
         if waiting == 0 {
             finished = true

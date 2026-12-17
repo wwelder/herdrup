@@ -981,12 +981,34 @@ final class TerminalInteractionHarness: ObservableObject {
                 UTType.fileURL.identifier: doc as NSURL,
                 UTType.utf8PlainText.identifier: doc.path,
             ]]
+        case "files-text-pasteboard":
+            // What COPY IN FILES on an iPad puts on the pasteboard for a text file: Files' mark
+            // (undeclared), then the file's own type, here text. Recorded on the iPad
+            // simulator (runs/2026-12-16-herdrup-composer-classification/corpus).
+            UIPasteboard.general.items = [[
+                PastedTypes.filesItem: Data(),
+                UTType.plainText.identifier: "the text file's contents",
+            ]]
+        case "link-metadata-drop":
+            // A dropped link with its title and LinkPresentation metadata, data types no file
+            // can have: the link is typed in, nothing is attached.
+            let provider = NSItemProvider(object: URL(string: "https://example.com/linked-page")! as NSURL)
+            for (type, data) in [("public.url-name", Data("Linked page".utf8)),
+                                 ("com.apple.linkpresentation.metadata", Data([0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]))] {
+                provider.registerDataRepresentation(forTypeIdentifier: type, visibility: .all) { load in
+                    load(data, nil)
+                    return nil
+                }
+            }
+            NotificationCenter.default.post(name: Self.replyDropNotification, object: [provider])
         case "file-behind-link-drop":
             // A DROPPED item whose URL object is its web link (registered first) and whose
-            // file url only its exact type's data names: the file must still stage.
+            // file url only its exact type's data names: the file must still stage. Like a real
+            // drag's, its data is readable only while the drop is handled: a request made
+            // after that is refused.
             let doc = FileManager.default.temporaryDirectory.appendingPathComponent("behind-link.txt")
             try? Data("named only by the file url's data".utf8).write(to: doc, options: .atomic)
-            let provider = NSItemProvider()
+            let provider = DropSessionItemProvider()
             func plist(_ url: URL) -> Data? {
                 try? PropertyListSerialization.data(fromPropertyList: [url.absoluteString, ""],
                                                     format: .binary, options: 0)
@@ -1060,6 +1082,7 @@ private struct TerminalInteractionControls: View {
          "reset", "server", "switch", "close", "bounce", "paste-batch", "photo-pasteboard",
          "reply-multiline-pasteboard", "reply-dictation", "newline-pasteboard", "file-pasteboard",
          "file-url-pasteboard", "finder-document-pasteboard", "file-and-link-pasteboard",
+         "files-text-pasteboard", "link-metadata-drop",
          "file-behind-link-drop",
          "batch-insert", "ime-commit", "keyboard-show", "keyboard-hide", "keyboard-nudge",
          "keyboard-show-live",
@@ -1086,4 +1109,22 @@ private struct TerminalInteractionControls: View {
         .onReceive(ticks) { _ in harness.tick() }
     }
 }
+
+/// A dragged item: its data can be requested only while the drop is being handled (a real
+/// drag's items are readable only inside the drop's callback). The pane sets `dropEnded`
+/// once it has handled the drop; a request made after that fails, so a fixture built on it catches a data request moved out of the callback.
+final class DropSessionItemProvider: NSItemProvider, @unchecked Sendable {
+    var dropEnded = false
+
+    override func loadDataRepresentation(forTypeIdentifier typeIdentifier: String,
+                                         completionHandler: @escaping @Sendable (Data?, (any Error)?) -> Void) -> Progress {
+        guard !dropEnded else {
+            completionHandler(nil, CocoaError(.fileReadNoPermission))
+            return Progress(totalUnitCount: 0)
+        }
+        return super.loadDataRepresentation(forTypeIdentifier: typeIdentifier, completionHandler: completionHandler)
+    }
+}
+
 #endif
+
