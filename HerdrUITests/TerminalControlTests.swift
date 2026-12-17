@@ -491,6 +491,35 @@ func testDictationStartDisarmsEvenIfPermissionIsDenied() throws {
         XCTAssertEqual(field.value as? String ?? "", "", "and neither its path nor its link is pasted")
     }
 
+    /// A TEXT FILE COPIED IN FILES on an iPad carries no file url: Files marks the item as a
+    /// file, then offers the file's own type, text. It used to paste the file's contents.
+    func testATextFileCopiedInFilesAttachesTheFile() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("files-text-pasteboard")
+
+        XCTAssertTrue(pasteIntoReply(field), "a copied file should offer Paste")
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertTrue(replyAttachmentChip.waitForExistence(timeout: 10),
+                      "the file should stage — note=\(note.exists ? note.label : "none")")
+        XCTAssertEqual(field.value as? String ?? "", "", "and its contents must not be pasted")
+    }
+
+    /// A DROPPED LINK WITH ITS TITLE AND METADATA (data types no file can have) is typed in
+    /// as its link; the metadata used to make it a file.
+    func testADroppedLinkWithItsMetadataIsTypedIn() {
+        launch("control")
+        let field = app.textViews["terminal-reply-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        command("link-metadata-drop")
+
+        let note = app.staticTexts["terminal-action-note"]
+        XCTAssertTrue(poll(10, every: 0.25) { (field.value as? String ?? "").contains("example.com/linked-page") },
+                      "the link should be typed in — note=\(note.exists ? note.label : "none")")
+        XCTAssertFalse(replyAttachmentChip.exists, "and nothing attached")
+    }
+
     /// A DROPPED item whose URL object answers with its web link: the file url is read from
     /// the exact type's data, requested inside the drop callback (#53 review). The provider
     /// names the file ONLY there, so this fails if that request is removed or late.

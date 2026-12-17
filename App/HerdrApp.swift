@@ -19,6 +19,7 @@ struct HerdrApp: App {
         // Chat's column width became the width Chat and Gram share (#541): keep the reader's.
         ConversationColumnWidth.migrate(.standard)
         #if DEBUG
+        PastedFile.Log.install()
         // A mock run starts with no downloaded gram files, so what a test sees (the image
         // card's fetched preview) comes from this run's canned replies, not an earlier one's.
         if ScreenshotMock.mode != nil { GramView.Downloads.invalidate() }
@@ -5284,68 +5285,79 @@ struct EdgeSwipeBack: UIViewRepresentable {
 /// the pane (which stages the item), so the two can never disagree about what "a pasted
 /// file" is.
 private enum PastedFile {
-    /// Concrete bytes, or a package like an .rtfd bundle — but never text, a web link or
-    /// a contact card, which are ordinary pastes the reader expects to land as
-    /// characters.
-    ///
-    /// A FILE URL is the exception, and it is the whole reason Copy in Finder or Files
-    /// used to paste a path instead of attaching the file: `public.file-url` conforms to
-    /// `public.url`, so the link exclusion swallowed it. A file url names bytes; a web
-    /// url names a page.
-    static func isAttachment(_ type: UTType) -> Bool {
-        if type.conforms(to: .fileURL) { return true }
-        guard type.conforms(to: .data) || type.conforms(to: .package) else { return false }
-        return !type.conforms(to: .text) && !type.conforms(to: .url)
-            && !type.conforms(to: .vCard) && type != .rtf && type != .flatRTFD && type != .webArchive
-    }
-
-    /// The first attachable type on the general pasteboard, read from TYPE METADATA ONLY.
+    /// The type to stage of the general pasteboard, read from TYPE METADATA ONLY.
     ///
     /// `UIPasteboard.types` never touches the items, so this is safe to call while UIKit
     /// builds an edit menu. Reading `itemProviders` there instead is a content read, which
     /// raises the system "Allow Paste?" prompt for anything copied in another app.
-    ///
-    /// A file url wins the LOOKUP when both are advertised — it is the representation
-    /// that survives a cross-process copy with its name intact — but staging still
-    /// prefers the file's concrete type, because a url is a reference and bytes are not.
     static func pasteboardType() -> UTType? {
-        let types = UIPasteboard.general.types.lazy.compactMap { UTType($0) }
-        return types.first { $0.conforms(to: .fileURL) } ?? types.first(where: isAttachment)
+        PastedTypes.fileType(UIPasteboard.general.types)
     }
 
-    /// Whether the pasteboard names a FILE. Metadata only, and the one case where an
-    /// accompanying text representation must not win: Finder and Files put the path on
-    /// the pasteboard beside the file, and pasting that path is never what was meant.
+    /// Whether the pasteboard names a FILE: a file url (Finder, and Files on a Mac) or Files'
+    /// mark on a copied file (iPad). Metadata only, and the one case where an accompanying
+    /// text representation must not win: the path beside a file url, or a text file's own
+    /// contents, is never what was meant.
     static func pasteboardHasFileURL() -> Bool {
-        UIPasteboard.general.contains(pasteboardTypes: [UTType.fileURL.identifier])
+        UIPasteboard.general.contains(pasteboardTypes: [UTType.fileURL.identifier, PastedTypes.filesItem])
     }
 
     /// What one dragged or pasted item is, from its TYPE METADATA (readable before the
-    /// drop): any file url, image or document bytes make it a file, even beside its link,
-    /// its path or its text; otherwise an item that loads as a string or a link is text (a
-    /// page's selection: text, HTML, RTF, a web archive); otherwise it is neither.
+    /// drop): a file when `PastedTypes` finds one, even beside its link, its path or its
+    /// text; otherwise an item that loads as a string or a link is text (a page's
+    /// selection: text, HTML, RTF, a web archive); otherwise it is neither.
     static func kind(of provider: NSItemProvider) -> ComposerDrop.Kind {
-        if provider.registeredTypeIdentifiers.contains(where: { UTType($0).map(isAttachment) ?? false }) {
-            return .file
-        }
+        if primaryFileType(of: provider) != nil { return .file }
         if provider.canLoadObject(ofClass: NSString.self) || provider.canLoadObject(ofClass: URL.self) {
             return .text
         }
         return .other
     }
 
-    /// The one representation of a file item to stage, in the provider's own order
-    /// (highest fidelity first): a file url wins (a reference to the real file, whatever
-    /// else is offered beside it); then the first document type (a PDF, a ZIP, a movie),
-    /// over the previews and artwork registered as images beside it; then the first image,
-    /// a Finder icon (ICNS) only when nothing else is offered.
+    /// The one representation of a file item to stage (`PastedTypes.fileType`).
     static func primaryFileType(of provider: NSItemProvider) -> UTType? {
-        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter(isAttachment)
-        return types.first { $0.conforms(to: .fileURL) }
-            ?? types.first { !$0.conforms(to: .image) }
-            ?? types.first { $0 != .icns }
-            ?? types.first
+        PastedTypes.fileType(provider.registeredTypeIdentifiers)
     }
+
+    #if DEBUG
+    /// For recording what other apps put on a copy or a drag, the corpus the classifier is
+    /// tested against: `HERDR_DEBUG_PASTEBOARD_LOG=<Mac path>` appends one JSON line per
+    /// event, types in order and `suggestedName`, never contents. On becoming active it logs
+    /// the pasteboard's TYPES (metadata, no "Allow Paste" prompt), which is how a copy is
+    /// recorded; a paste or a drop is logged with its item providers only when the
+    /// attachment pipeline takes it (`takeReplyItems`), not when UIKit pastes or drops text.
+    enum Log {
+        static let path = ProcessInfo.processInfo.environment["HERDR_DEBUG_PASTEBOARD_LOG"]
+
+        static func install() {
+            guard path != nil else { return }
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                   object: nil, queue: .main) { _ in
+                let pasteboard = UIPasteboard.general
+                let items = (0..<pasteboard.numberOfItems).map {
+                    pasteboard.types(forItemSet: IndexSet(integer: $0))?.first ?? []
+                }
+                write(["via": "pasteboard", "change": pasteboard.changeCount, "items": items])
+            }
+        }
+
+        static func providers(_ via: String, _ providers: [NSItemProvider]) {
+            guard path != nil else { return }
+            write(["via": via, "items": providers.map(\.registeredTypeIdentifiers),
+                   "names": providers.map { $0.suggestedName ?? "" }])
+        }
+
+        private static func write(_ event: [String: Any]) {
+            guard let path, var line = try? JSONSerialization.data(withJSONObject: event, options: .sortedKeys) else { return }
+            line.append(0x0A)
+            if let handle = FileHandle(forWritingAtPath: path) {
+                handle.seekToEndOfFile(); handle.write(line); try? handle.close()
+            } else {
+                FileManager.default.createFile(atPath: path, contents: line)
+            }
+        }
+    }
+    #endif
 }
 
 struct ComposerTextField: UIViewRepresentable {
@@ -6382,6 +6394,8 @@ struct TerminalPaneContent: View {
         .onReceive(NotificationCenter.default.publisher(for: TerminalInteractionHarness.replyDropNotification)) { note in
             guard ScreenshotMock.mode == .control, let providers = note.object as? [NSItemProvider] else { return }
             takeReplyItems(providers, textAt: nil, perform: true)
+            // The drop's callback has returned: a fixture's item refuses later requests.
+            for case let provider as DropSessionItemProvider in providers { provider.dropEnded = true }
         }
         #endif
         // Hardware-keyboard shortcuts for this pane. Foreground only: N keep-mounted panes
@@ -7187,6 +7201,9 @@ struct TerminalPaneContent: View {
     @discardableResult
     private func takeReplyItems(_ providers: [NSItemProvider], textAt offset: Int?, perform: Bool,
                                 pasted: Bool = false) -> Bool {
+        #if DEBUG
+        if perform { PastedFile.Log.providers(pasted ? "paste" : "drop", providers) }
+        #endif
         if let busy = composerBusyNote {
             if perform { actionNote = busy }
             return false
@@ -7299,7 +7316,8 @@ struct TerminalPaneContent: View {
         // which can answer with a web link offered beside the file; and as the exact type's
         // data. Each file url is staged inside its own callback until one copy succeeds
         // (`FileURLItem`): an unscoped url from the data can fail where the object's works.
-        let item = FileURLItem<ReplyItem>(succeeded: { if case .file = $0 { true } else { false } }) {
+        let item = FileURLItem<ReplyItem>(succeeded: { if case .file = $0 { true } else { false } },
+                                          informative: { if case .refused = $0 { true } else { false } }) {
             done($0 ?? .failed(provider.suggestedName ?? "1 file"))
         }
         _ = provider.loadObject(ofClass: URL.self) { url, _ in

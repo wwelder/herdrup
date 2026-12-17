@@ -54,4 +54,17 @@ final class FileURLItemTests: XCTestCase {
         XCTAssertNil(FileURLData.url(from: try plist([web.absoluteString, ""])), "a web link is no file")
         XCTAssertEqual(FileURLData.url(from: Data(file.absoluteString.utf8)), file, "the url's own bytes")
     }
+
+    /// A refusal that says why (a folder, a file not downloaded yet) is kept over a later
+    /// generic failure of the other answer, in either order (#53 review).
+    func testAnInformativeRefusalOutlivesALaterGenericFailure() {
+        for refusedFirst in [true, false] {
+            var results: [String?] = []
+            let item = FileURLItem<String>(succeeded: { $0.hasPrefix("ok") }, informative: { $0.hasPrefix("refused") },
+                                           done: { results.append($0) })
+            let answers: [(URL, String)] = [(file, "refused:folder"), (other, "failed:unreadable")]
+            for (url, staged) in refusedFirst ? answers : answers.reversed() { item.offer(url) { _ in staged } }
+            XCTAssertEqual(results, ["refused:folder"], "refused first: \(refusedFirst)")
+        }
+    }
 }
