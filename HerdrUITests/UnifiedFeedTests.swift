@@ -1,8 +1,8 @@
 import XCTest
 
 /// The Unified Feed (#106) over the `feed` mock listing (FeedMock): the four buckets in the
-/// owner's order and no Board, a card's timeline with its (text) discussion, and workstreams
-/// in the publisher's priority order.
+/// owner's order and no Board, a card's timeline with its (text) discussion, workstreams in
+/// the publisher's priority order with the owner's order over it, and a new card.
 final class UnifiedFeedTests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
@@ -71,7 +71,32 @@ final class UnifiedFeedTests: XCTestCase {
         let wait = element(app, "feed-work-q-wait")
         XCTAssertTrue(wait.waitForExistence(timeout: 5))
         XCTAssertLessThan(vendor.frame.minY, wait.frame.minY, "#2 is not above #3")
-        // Reorder and new cards wait for herdr's feed.order and feed.create (#106 part B).
-        XCTAssertFalse(element(app, "feed-new-card").exists, "a New card button is there before herdr takes feed.create")
+        // The owner's order goes over it: #3 moved up stays above #2.
+        wait.press(forDuration: 1.2)
+        let up = app.buttons["Move up"]
+        XCTAssertTrue(up.waitForExistence(timeout: 5), "no Move up on a workstream its herdr can order")
+        up.tap()
+        let moved = NSPredicate { _, _ in wait.frame.minY < vendor.frame.minY }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 5), .completed,
+                       "#3 did not move above #2")
+        attach(app, "unified-feed-reordered")
+    }
+
+    func testANewCardGoesToASourceOfTheMachine() {
+        let app = launch()
+        let new = element(app, "feed-new-card")
+        XCTAssertTrue(new.waitForExistence(timeout: 5), "no New card on a herdr that takes feed.create")
+        new.tap()
+        let title = element(app, "feed-create-title")
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        let send = app.buttons["feed-create-send"].firstMatch
+        XCTAssertFalse(send.isEnabled, "a card without a title can be sent")
+        title.tap()
+        title.typeText("Rotate the staging certificates")
+        XCTAssertTrue(labelled(app, "fleet").exists, "the source is not the machine's fleet")
+        attach(app, "unified-feed-new-card")
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5), "the sheet stayed open after the card was sent")
     }
 }
