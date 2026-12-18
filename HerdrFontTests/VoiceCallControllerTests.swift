@@ -60,4 +60,13 @@ final class VoiceCallControllerTests: XCTestCase {
         XCTAssertEqual(steps(start: nil, prior: 10), ["next", "running"])
         XCTAssertEqual(steps(start: nil, prior: nil), ["running"])
     }
+
+    func testInspectorLeavesRoomForConversationAndEndButton() {
+        XCTAssertNil(VoiceCallLayout.inspectorWidth(available: 320, regular: true))
+        XCTAssertNil(VoiceCallLayout.inspectorWidth(available: 627, regular: true))
+        XCTAssertNil(VoiceCallLayout.inspectorWidth(available: 800, regular: false))
+        XCTAssertEqual(VoiceCallLayout.inspectorWidth(available: 628, regular: true), 260)
+        XCTAssertEqual(VoiceCallLayout.inspectorWidth(available: 680, regular: true), 312)
+        XCTAssertEqual(VoiceCallLayout.inspectorWidth(available: 1024, regular: true), 340)
+    }
 }

@@ -9,39 +9,48 @@ struct VoiceCallLayout: ViewModifier {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var focusAfterDismiss = false
     private var call: VoiceCallController { .shared }
-    private var inspector: Bool { ProcessInfo.processInfo.isOnMac || sizeClass == .regular }
     private var showing: Bool { isActive && call.owns(target) && call.expanded }
 
+    /// A Mac or regular-width device can still have a 320 pt detail column.
+    /// Leave 360 pt for chat and 8 pt for the inspector's trailing padding.
+    static func inspectorWidth(available: CGFloat, regular: Bool) -> CGFloat? {
+        let room = available - 360 - 8
+        guard regular, room >= 260 else { return nil }
+        return min(340, room)
+    }
+
     func body(content: Content) -> some View {
-        let showSheet = showing && !inspector
-        return GeometryReader { bounds in
+        GeometryReader { bounds in
+            let regular = ProcessInfo.processInfo.isOnMac || sizeClass == .regular
+            let width = Self.inspectorWidth(available: bounds.size.width, regular: regular)
+            let showSheet = showing && width == nil
             HStack(spacing: 0) {
-                content.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if inspector && showing {
+                content.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                if let width, showing {
                     VoiceCallPanel(inspector: true) { call.type(on: target) }
-                        .frame(width: min(340, max(260, bounds.size.width * 0.44)))
+                        .frame(width: width)
                         .clipShape(RoundedRectangle(cornerRadius: 22))
                         .overlay(RoundedRectangle(cornerRadius: 22).stroke(Palette.hairline))
                         .padding([.vertical, .trailing], 8)
                         .transition(.move(edge: .trailing))
                 }
             }
-        }
-        .sheet(isPresented: Binding(get: { showSheet }, set: { presented in
-            if !presented { call.expanded = false }
-        }), onDismiss: {
-            // UIKit can only give the field focus after the sheet lets go of it.
-            if focusAfterDismiss { call.type(on: target) }
-            focusAfterDismiss = false
-        }) {
-            VoiceCallPanel(inspector: false) {
-                focusAfterDismiss = true
-                call.expanded = false
+            .sheet(isPresented: Binding(get: { showSheet }, set: { presented in
+                if !presented && showSheet { call.expanded = false }
+            }), onDismiss: {
+                // UIKit can only give the field focus after the sheet lets go of it.
+                if focusAfterDismiss { call.type(on: target) }
+                focusAfterDismiss = false
+            }) {
+                VoiceCallPanel(inspector: false) {
+                    focusAfterDismiss = true
+                    call.expanded = false
+                }
+                .presentationDetents([.fraction(0.45)])
+                .presentationCornerRadius(40)
+                .presentationDragIndicator(.hidden)
+                .presentationBackground(Palette.surface)
             }
-            .presentationDetents([.fraction(0.45)])
-            .presentationCornerRadius(40)
-            .presentationDragIndicator(.hidden)
-            .presentationBackground(Palette.surface)
         }
         .overlay(alignment: .top) {
             if let message = call.notice {
