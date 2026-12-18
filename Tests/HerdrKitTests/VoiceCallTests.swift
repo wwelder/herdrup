@@ -72,7 +72,7 @@ final class VoiceCallTests: XCTestCase {
     }
 
     func testVoiceNoteAndFallbacks() throws {
-        func note(_ extra: String, source: String = "voice_call") throws -> TranscriptNote {
+        func note(_ extra: String, source: String = "other") throws -> TranscriptNote {
             let json = #"{"id":"n","kind":"note","source":"\#(source)","title":"Voice call","body":"hello"\#(extra)}"#
             let entry = try JSONDecoder().decode(TranscriptEntry.self, from: Data(json.utf8))
             guard case .note(let note) = entry.kind else { throw TestFailure() }
@@ -82,11 +82,26 @@ final class VoiceCallTests: XCTestCase {
         ,"voice_lines":[{"role":"user","at":"2026-12-17T17:59:55-08:00","text":"Hello, how can I help you today?"},
         {"role":"talker","at":"2026-12-17T18:00:01-08:00","text":"One. Two.-"}]
         """#)
-        XCTAssertEqual(call.source, .voiceCall)
+        XCTAssertEqual(call.source, .other)
+        XCTAssertTrue(call.isVoiceCall)
         XCTAssertEqual(call.voiceLines?.map(\.role), [.user, .talker])
         XCTAssertEqual(call.voiceLines?.first?.at, "2026-12-17T17:59:55-08:00")
         XCTAssertEqual(call.voiceLines?.last?.text, "One. Two.-")
-        XCTAssertNil(try note("").voiceLines)
+        XCTAssertEqual(call.voiceText, "Hello, how can I help you today?\nOne. Two.-")
+        let literal = try note(#","voice_lines":[{"role":"talker","at":"2026-12-17T18:00:01Z","text":"**One. Two.-**"}]"#)
+        let row = TranscriptSearchRow(id: "n", text: literal.voiceText)
+        XCTAssertEqual(TranscriptSearch.search([row], query: "**One. Two.-**").hits.count, 1)
+        XCTAssertTrue(TranscriptSearch.search([row], query: "hello").hits.isEmpty)
+        XCTAssertTrue(TranscriptSearch.search([row], query: "Voice call").hits.isEmpty)
+        let empty = try note(#","voice_lines":[]"#)
+        XCTAssertTrue(empty.isVoiceCall)
+        XCTAssertEqual(empty.voiceText, "hello")
+        let legacy = try note("", source: "voice_call")
+        XCTAssertTrue(legacy.isVoiceCall)
+        XCTAssertEqual(legacy.voiceText, "hello")
+        XCTAssertEqual(TranscriptNote(source: .other, title: "Voice call", body: "", voiceLines: []).voiceText,
+                       "Voice call")
+        XCTAssertFalse(try note("").isVoiceCall)
         XCTAssertEqual(try note(#","voice_lines":[{"role":"new"}]"#).body, "hello")
         XCTAssertEqual(try note("", source: "future").source, .other)
     }

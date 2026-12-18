@@ -402,7 +402,7 @@ private enum ChatRow: Identifiable, Equatable {
             case .work(let work):
                 return (work.thoughts + work.steps.map { $0.intent + "\n" + ($0.detail ?? "") }).joined(separator: "\n")
             case .reply(_, let reply, _), .summary(_, let reply): return reply
-            case .note(_, _, let note): return note.title + "\n" + note.body
+            case .note(_, _, let note): return note.isVoiceCall ? note.voiceText : note.title + "\n" + note.body
             case .plan(_, let items):
                 return items.map { [$0.phase, $0.text].compactMap { $0 }.joined(separator: "\n") }.joined(separator: "\n")
             case .ask(_, let ask, _):
@@ -429,6 +429,10 @@ private final class ChatSearchTextCache {
 
     func row(for row: ChatRow) -> TranscriptSearchRow {
         let source = row.searchSource
+        if case .item(.note(_, _, let note)) = row, note.isVoiceCall {
+            // Voice bubbles use Text(verbatim:), including Markdown punctuation.
+            return TranscriptSearchRow(id: row.id, text: source)
+        }
         if let entry = entries[row.id], entry.source == source {
             return TranscriptSearchRow(id: row.id, text: entry.text)
         }
@@ -1827,7 +1831,7 @@ private struct ChatRowView: View, Equatable {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("chat-reply")
         case .note(_, let tsMs, let note):
-            if note.source == .voiceCall {
+            if note.isVoiceCall {
                 voiceNote(note)
             } else {
                 noteCard(note, tsMs: tsMs)
@@ -2139,7 +2143,7 @@ private struct ChatRowView: View, Equatable {
                 }
             }
         } else {
-            voiceBubble(note.body.isEmpty ? note.title : note.body, user: false, at: nil)
+            voiceBubble(note.voiceText, user: false, at: nil)
         }
     }
 

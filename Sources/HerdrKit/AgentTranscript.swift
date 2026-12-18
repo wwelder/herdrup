@@ -95,6 +95,17 @@ public struct TranscriptNote: Sendable, Equatable {
     public let body: String
     public let voiceLines: [TranscriptVoiceLine]?
 
+    /// Current daemons keep source "other" for compatibility. The first
+    /// branch builds used a dedicated source, including for body-only notes.
+    public var isVoiceCall: Bool { voiceLines != nil || source == .voiceCall }
+
+    /// Literal bubble text, in display order. The cleaned body is only a
+    /// fallback and may differ from the structured exchange.
+    public var voiceText: String {
+        guard let voiceLines, !voiceLines.isEmpty else { return body.isEmpty ? title : body }
+        return voiceLines.map(\.text).joined(separator: "\n")
+    }
+
     public init(source: TranscriptNoteSource, title: String, from: String? = nil, body: String,
                 voiceLines: [TranscriptVoiceLine]? = nil) {
         self.source = source
