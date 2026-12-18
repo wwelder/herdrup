@@ -199,6 +199,9 @@ struct GramTab: View {
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
     /// The pages opened since Gram's machine was picked, by destination.
     @State private var opened: [String] = []
+    @State private var callTarget: VoiceCallTarget?
+    private var call: VoiceCallController { .shared }
+    private var shownKey: String? { (try? current?.get())?.key }
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
     private var tabs: [OrchestratorTab] { store.tabs(for: machine?.connectionKey ?? "") }
@@ -244,10 +247,14 @@ struct GramTab: View {
                 HStack(spacing: 0) {
                     // Even one: its pill names the orchestrator the file put in place of Settings' one.
                     if showsPills, !tabs.isEmpty { pills } else { Spacer() }
-                    GramReadAloudButton().padding(.trailing, 8)
+                    callButton
+                    GramReadAloudButton()
+                        .disabled(call.active)
+                        .opacity(call.active ? 0.45 : 1)
+                        .padding(.trailing, 8)
                 }
                 .padding(.vertical, showsPills && !tabs.isEmpty ? 8 : 2)
-                if let note = reader.note {
+                if !call.active, let note = reader.note {
                     Text(verbatim: note)
                         .font(Typography.app(12))
                         .foregroundStyle(Palette.textFaint)
@@ -255,6 +262,7 @@ struct GramTab: View {
                         .padding(.bottom, 6)
                 }
             }
+            if call.active, call.destination != shownKey { returnToCall }
             if let problem = store.problem(for: machine?.connectionKey ?? "") {
                 Text(verbatim: problem)
                     .font(Typography.app(12))
@@ -281,6 +289,11 @@ struct GramTab: View {
             }
         }
         .background(Palette.groundMachine.ignoresSafeArea())
+        .onPreferenceChange(VoiceCallTargetKey.self) { target in
+            callTarget = target
+            call.adopt(target)
+        }
+        .modifier(VoiceCallLayout(isActive: isActive, destination: shownKey))
         .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
         .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
             if let key, !opened.contains(key) { opened.append(key) }
@@ -289,6 +302,66 @@ struct GramTab: View {
             guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
             await store.refresh(machine, from: client)
         }
+    }
+
+    @ViewBuilder private var callButton: some View {
+        if call.active, call.destination == shownKey {
+            Button { call.expanded = true } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Palette.orchestrator)
+                    .frame(width: 40, height: 34).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show call with \(call.name)")
+        } else if !call.active, let target = callTarget, target.destination == shownKey {
+            let label = selected?.name ?? agentName
+            Button { call.start(target, name: label) } label: {
+                Image(systemName: "phone.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.orchestrator)
+                    .frame(width: 40, height: 34).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Call \(label)")
+            .accessibilityIdentifier("gram-call-start")
+        }
+    }
+
+    private func key(for tab: OrchestratorTab) -> String? {
+        guard let machine, let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts)
+        else { return nil }
+        return host.connectionKey + "/" + tab.agentName
+    }
+
+    private var returnToCall: some View {
+        let tab = tabs.first { key(for: $0) == call.destination }
+        return HStack(spacing: 10) {
+            Button {
+                if let tab { selectedName = tab.name }
+                call.expanded = true
+            } label: {
+                Label("In a call with \(call.name)" + (tab == nil ? "" : " · Return"), systemImage: "waveform")
+                    .font(Typography.app(13, .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(tab == nil)
+            .accessibilityIdentifier("gram-call-return")
+            // End remains available even if the tabs file or saved machine changes.
+            Button { call.hangup() } label: {
+                Image(systemName: "phone.down.fill").foregroundStyle(Palette.died)
+                    .frame(width: 40, height: 34).contentShape(Rectangle())
+            }
+            .accessibilityLabel("End call")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.orchestrator)
+        .padding(.leading, 14).padding(.trailing, 4)
+        .background(Palette.orchestrator.opacity(0.1), in: Capsule())
+        .padding(.horizontal, 12).padding(.bottom, 6)
     }
 
     private var pills: some View {
@@ -300,14 +373,19 @@ struct GramTab: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         selectedName = tab.name
                     } label: {
-                        Text(verbatim: tab.name)
-                            .font(Typography.app(15, .medium))
-                            .foregroundStyle(on ? Palette.ground : Palette.text)
-                            .lineLimit(1)
-                            .padding(.horizontal, 13)
-                            .frame(minHeight: 34)
-                            .background(Capsule().fill(on ? Palette.text : Palette.surface))
-                            .contentShape(Capsule())
+                        HStack(spacing: 6) {
+                            if call.active, key(for: tab) == call.destination {
+                                Circle().fill(Palette.done).frame(width: 7, height: 7)
+                            }
+                            Text(verbatim: tab.name)
+                        }
+                        .font(Typography.app(15, .medium))
+                        .foregroundStyle(on ? Palette.ground : Palette.text)
+                        .lineLimit(1)
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 34)
+                        .background(Capsule().fill(on ? Palette.text : Palette.surface))
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
@@ -432,6 +510,7 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true,
+                                    voiceDestination: destination,
                                     transcriptSeenAgent: agentName,
                                     onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
@@ -699,6 +778,11 @@ struct GramOrchestratorList: View {
                         .font(Typography.app(15, .semibold))
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .overlay(alignment: .trailing) {
+                            if let key = row.key, key == VoiceCallController.shared.destination {
+                                Circle().fill(Palette.orchestrator).frame(width: 7, height: 7).offset(x: 13)
+                            }
+                        }
                     Text(verbatim: row.host?.label ?? "“\(row.machineName ?? "")” not saved here")
                         .font(Typography.app(12))
                         .foregroundStyle(Palette.textDim)

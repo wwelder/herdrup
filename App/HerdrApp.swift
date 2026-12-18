@@ -5809,6 +5809,8 @@ struct TerminalPaneContent: View {
     /// is no list to go back to, so it has no back button or edge swipe, and it does not
     /// offer to close the agent.
     let embedded: Bool
+    /// Machine and orchestrator name of this Gram page. Other panes never offer calls.
+    let voiceDestination: String?
     /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
     /// the chat is in front and the app is active, from live pages only (see
     /// `followTranscriptSeen`). Gram's unread marks advance from this alone.
@@ -6020,9 +6022,10 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false, transcriptSeenAgent: String? = nil,
+         embedded: Bool = false, voiceDestination: String? = nil, transcriptSeenAgent: String? = nil,
          onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
+        self.voiceDestination = voiceDestination
         self.transcriptSeenAgent = transcriptSeenAgent
         self.onTranscriptSeen = onTranscriptSeen
         self.client = client
@@ -6042,6 +6045,24 @@ struct TerminalPaneContent: View {
         _autoDelivering = State(initialValue: hasPrefill)
         _chatModel = StateObject(wrappedValue: ChatModel(target: paneID))
         _showsChat = State(initialValue: !sideQuestions && ChatPreference.showsChat(paneID: paneID))
+    }
+
+    private var liveCallTarget: VoiceCallTarget? {
+        guard isForeground, let voiceDestination, let agent, agent.name == transcriptSeenAgent,
+              ChatPreference.isAgy(agent.agent), client.isSSHMachine,
+              agent.machineID == nil, PaneInputChannel.canStream(pane: paneID) else { return nil }
+        return VoiceCallTarget(destination: voiceDestination, client: client, agent: agent, model: chatModel)
+    }
+
+    private var ownsCall: Bool {
+        guard let voiceDestination else { return false }
+        return VoiceCallController.shared.destination == voiceDestination
+    }
+
+    @ViewBuilder private var callPill: some View {
+        if ownsCall, !VoiceCallController.shared.expanded {
+            VoiceCallPill().conversationColumn(showingChat)
+        }
     }
 
     private var group: AgentGroup? { agent.map { AgentRow(info: $0).group } }
@@ -6356,6 +6377,7 @@ struct TerminalPaneContent: View {
                                         // reporting only that nothing happened.
                                         .accessibilityIdentifier("terminal-action-note")
                                 }
+                                callPill
                                 // Chat hides the key row: the composer is its only input.
                                 if !showingChat {
                                     controlBar
@@ -6428,6 +6450,16 @@ struct TerminalPaneContent: View {
             await deliverPrefillIfNeeded()
         }
         .task(id: paneID) { await adoptVirtualMic() }
+        .preference(key: VoiceCallTargetKey.self, value: liveCallTarget)
+        .onChange(of: ownsCall && VoiceCallController.shared.expanded) { _, expanded in
+            if expanded { replyFocused = false; terminalInputFocused = false }
+        }
+        .onChange(of: VoiceCallController.shared.focusRequest) { _, _ in
+            guard isForeground, ownsCall else { return }
+            if findOpen { toggleFind() }
+            terminalInputFocused = false
+            replyFocused = true
+        }
         // Gram's unread mark. Restarted whenever what is on screen changes, so the loop
         // never reads a stale front, chat or scene state; every live page is checked as it lands.
         .task(id: [isForeground ? "front" : "", showingChat ? "chat" : "", scenePhase == .active ? "active" : ""]) {
