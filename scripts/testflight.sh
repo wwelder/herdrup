@@ -76,9 +76,13 @@ esac
 UPLOAD="${TESTFLIGHT_UPLOAD:-0}"
 
 # Each TestFlight build needs a unique, monotonic build number. Default to a
-# second-precision timestamp; for rapid successive uploads or reproducibility pass
-# a durable CI counter via BUILD_NUMBER (the caller owns uniqueness then).
-BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M%S)}"
+# second-precision timestamp, always in Pacific time whatever the Mac's own zone,
+# so every upload sorts on one clock. For rapid successive uploads or
+# reproducibility pass a durable CI counter via BUILD_NUMBER (the caller owns
+# uniqueness then).
+# ponytail: wall clock, so the hour repeated when daylight saving ends can sort a
+# later upload below an earlier one; pass BUILD_NUMBER by hand in that hour.
+BUILD_NUMBER="${BUILD_NUMBER:-$(TZ=America/Los_Angeles date +%Y%m%d%H%M%S)}"
 
 command -v xcodegen >/dev/null || { echo "error: xcodegen not found (brew install xcodegen)" >&2; exit 1; }
 
