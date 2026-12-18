@@ -10,7 +10,9 @@ final class FakeRelaySocket: RelaySocket, @unchecked Sendable {
     private var queue: [Result<RelaySocketEvent, Error>] = []
     private var waiters: [CheckedContinuation<RelaySocketEvent, Error>] = []
     private(set) var sent: [Data] = []
-    private(set) var closed = false
+    private var isClosed = false
+    /// Read under the lock `close()` writes it under: tests poll it from another task.
+    var closed: Bool { lock.withLock { isClosed } }
     var onSend: ((Data, FakeRelaySocket) throws -> Void)?
 
     func push(_ event: RelaySocketEvent) { deliver(.success(event)) }
@@ -41,7 +43,7 @@ final class FakeRelaySocket: RelaySocket, @unchecked Sendable {
 
     func close() {
         let pending: [CheckedContinuation<RelaySocketEvent, Error>] = lock.withLock {
-            closed = true
+            isClosed = true
             defer { waiters.removeAll() }
             return waiters
         }
@@ -52,8 +54,10 @@ final class FakeRelaySocket: RelaySocket, @unchecked Sendable {
 final class FakeConnector: RelaySocketConnector, @unchecked Sendable {
     private let lock = NSLock()
     private let make: () -> FakeRelaySocket
-    private(set) var urls: [URL] = []
-    private(set) var sockets: [FakeRelaySocket] = []
+    private var connectedURLs: [URL] = []
+    private var connectedSockets: [FakeRelaySocket] = []
+    var urls: [URL] { lock.withLock { connectedURLs } }
+    var sockets: [FakeRelaySocket] { lock.withLock { connectedSockets } }
     let roundTripLimit: Duration
 
     init(roundTripLimit: Duration = .seconds(60), make: @escaping () -> FakeRelaySocket) {
@@ -64,8 +68,8 @@ final class FakeConnector: RelaySocketConnector, @unchecked Sendable {
     func connect(to url: URL) -> RelaySocket {
         let socket = make()
         lock.withLock {
-            urls.append(url)
-            sockets.append(socket)
+            connectedURLs.append(url)
+            connectedSockets.append(socket)
         }
         return socket
     }
