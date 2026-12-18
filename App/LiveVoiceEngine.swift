@@ -19,7 +19,13 @@ final class LiveVoiceEngine {
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var player: AVAudioPlayerNode?
     @ObservationIgnored private var micWriter: Task<Void, Never>?
+    private typealias Route = VoiceAudioRoute<AVAudioFormat>
+    @ObservationIgnored private var runningRoute: Route?
+    @ObservationIgnored private var configuring = false
+    @ObservationIgnored private var quietUntil = ContinuousClock.now
     @ObservationIgnored private var recovery: Task<Void, Never>?
+    @ObservationIgnored private var pendingRoute: Route.Reason?
+    @ObservationIgnored private var rebuilds: [ContinuousClock.Instant] = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var speakerRate = 24_000
     @ObservationIgnored private var queuedFrames = 0
@@ -38,6 +44,11 @@ final class LiveVoiceEngine {
 
     private func prepare() throws {
         guard let channel, !interrupted else { return }
+        configuring = true
+        defer {
+            configuring = false
+            quietUntil = .now + .milliseconds(400)
+        }
         tearDownGraph()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat,
@@ -95,18 +106,20 @@ final class LiveVoiceEngine {
         channel.microphone.bindSource { [weak input] policy in
             input?.isVoiceProcessingInputMuted = policy.sourceMuted
         }
+        runningRoute = hardwareRoute(engine)
         updateRoute()
     }
 
     func useSpeakerRate(_ rate: Int) {
         guard rate != speakerRate, (8_000...96_000).contains(rate) else { return }
         speakerRate = rate
-        resume()
+        requestRecovery()
     }
 
     func play(_ bytes: Data) {
         guard !bytes.isEmpty, bytes.count.isMultiple(of: 2),
-              let player, engine?.isRunning == true, !interrupted else { return }
+              let player, engine?.isRunning == true, !interrupted,
+              player.outputFormat(forBus: 0).sampleRate == Double(speakerRate) else { return }
         let count = bytes.count / 2
         // A normally paced burst never queues more than ~600 ms. Bound a
         // backlog after a stalled network or UI, so barge-in stays responsive.
@@ -154,6 +167,7 @@ final class LiveVoiceEngine {
         stopObserving()
         tearDownGraph()
         channel = nil
+        rebuilds.removeAll()
         interrupted = false
         speakerRate = 24_000
         route = "Speaker"
@@ -163,9 +177,14 @@ final class LiveVoiceEngine {
         }
     }
 
-    private func stopObserving() {
+    private func cancelRecovery() {
         recovery?.cancel()
         recovery = nil
+        pendingRoute = nil
+    }
+
+    private func stopObserving() {
+        cancelRecovery()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
     }
@@ -186,6 +205,7 @@ final class LiveVoiceEngine {
         player?.stop()
         player = nil
         engine = nil
+        runningRoute = nil
         queuedFrames = 0
         playback.end()
     }
@@ -214,38 +234,100 @@ final class LiveVoiceEngine {
             if kind == .began {
                 interrupted = true
                 onHold?(true)
-                recovery?.cancel()
+                cancelRecovery()
                 tearDownGraph()
-            } else if kind == .ended {
+            } else if kind == .ended, interrupted {
                 interrupted = false
-                resume()
+                requestRecovery()
             }
         case AVAudioSession.mediaServicesWereResetNotification:
-            // A reset doesn't end an interruption. In that case the graph
-            // was already discarded and the interruption end will rebuild it.
-            resume()
-        default:
-            if note.name == .AVAudioEngineConfigurationChange {
-                guard let changed = note.object as? AVAudioEngine, changed === engine, !changed.isRunning else { return }
-            } else {
-                updateRoute()
-                // Setting our own category also posts a route notification.
-                if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                   AVAudioSession.RouteChangeReason(rawValue: raw) == .categoryChange { return }
-            }
-            guard !interrupted else { return }
-            // Revoke the old tap immediately, before coalescing route changes.
-            channel?.microphone.resetInput()
-            recovery?.cancel()
-            recovery = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                self?.resume()
-            }
+            // A reset during an interruption leaves recovery to its end.
+            requestRecovery()
+        case AVAudioSession.routeChangeNotification:
+            updateRoute()
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            requestRecovery(for: Self.reason(raw))
+        case .AVAudioEngineConfigurationChange:
+            guard let changed = note.object as? AVAudioEngine, changed === engine else { return }
+            requestRecovery(for: .routeConfigurationChange)
+        default: break
         }
     }
 
-    private func resume() {
+    private static func reason(_ raw: UInt?) -> Route.Reason {
+        guard let raw, let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return .unknown }
+        switch reason {
+        case .newDeviceAvailable: return .newDeviceAvailable
+        case .oldDeviceUnavailable: return .oldDeviceUnavailable
+        case .override: return .override
+        case .noSuitableRouteForCategory: return .noSuitableRouteForCategory
+        case .routeConfigurationChange: return .routeConfigurationChange
+        case .categoryChange: return .categoryChange
+        case .wakeFromSleep: return .wakeFromSleep
+        default: return .unknown
+        }
+    }
+
+    private func hardwareRoute(_ engine: AVAudioEngine) -> Route {
+        let active = AVAudioSession.sharedInstance().currentRoute
+        return Route(input: engine.inputNode.inputFormat(forBus: 0),
+                     output: engine.outputNode.outputFormat(forBus: 0),
+                     inputs: active.inputs.map(\.uid), outputs: active.outputs.map(\.uid))
+    }
+
+    private func requiresRebuild(_ reason: Route.Reason) -> Bool {
+        let running = engine?.isRunning == true
+        return Route.shouldRebuild(reason: reason, engineRunning: running, previous: runningRoute,
+                                   current: running ? engine.map(hardwareRoute) : nil,
+                                   ownConfiguration: configuring || .now < quietUntil)
+    }
+
+    // A nil reason is a required rebuild (media reset, interruption end or
+    // new host rate). Route events can only request a settled hardware check.
+    // Keep a single deadline even under continuous notifications.
+    private func requestRecovery(for reason: Route.Reason? = nil) {
+        guard channel != nil, !interrupted, !configuring else { return }
+        let now = ContinuousClock.now
+        var check = reason
+        if let reason, !requiresRebuild(reason) {
+            // Don't lose a real hardware stop during startup. Check again
+            // after our own notifications have settled, without muting.
+            guard now < quietUntil else { return }
+            // Our own speaker override is not evidence of a device switch.
+            if reason == .override { check = .routeConfigurationChange }
+        }
+        if recovery != nil {
+            if check == nil || (pendingRoute != nil && check?.deviceSwitch == true) {
+                pendingRoute = check
+            }
+            return
+        }
+        pendingRoute = check
+        let earliest = rebuilds.last.map { $0 + .seconds(1) } ?? now
+        let deadline = reason == nil ? earliest : max(earliest, quietUntil, now + .milliseconds(150))
+        if deadline <= now { return recover() }
+        recovery = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.recover()
+        }
+    }
+
+    private func recover() {
+        let reason = pendingRoute
+        pendingRoute = nil
+        recovery = nil
         guard channel != nil, !interrupted else { return }
+        if let reason, !requiresRebuild(reason) { return }
+        // A driver that keeps stopping even fresh graphs must not run
+        // an unending rebuild loop. Fail through normal call cleanup.
+        let now = ContinuousClock.now
+        rebuilds.removeAll { now - $0 >= .seconds(10) }
+        guard rebuilds.count < 6 else {
+            onFailure?("Call audio kept stopping. Check the microphone and audio output.")
+            return
+        }
+        rebuilds.append(now)
         do {
             try prepare()
             onHold?(false)
