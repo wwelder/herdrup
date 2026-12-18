@@ -183,4 +183,40 @@ final class VoiceCallTests: XCTestCase {
         let old = try JSONDecoder().decode(ServerCapabilities.self, from: Data("{}".utf8))
         XCTAssertFalse(old.voiceCall)
     }
+
+    func testVoiceGateRecoversAndTracksDaemonChangesOnSameClient() async throws {
+        actor Probe: VoiceCallTransport {
+            let supportsVoiceCalls = true
+            private var attempts = 0
+            func roundTrip(_ requestLine: String) async throws -> String {
+                attempts += 1
+                if attempts == 1 { throw TransportError.closedBeforeResponse }
+                let on = attempts == 2
+                return #"{"id":"p","result":{"type":"pong","capabilities":{"voice_call":\#(on)}}}"#
+            }
+            nonisolated func stream(_ requestLine: String) -> AsyncThrowingStream<String, Error> {
+                XCTFail("Unexpected stream")
+                return AsyncThrowingStream { $0.finish() }
+            }
+            func voiceCallChannel(callID: String, version: String,
+                                  stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                throw TestFailure()
+            }
+        }
+        let client = HerdrClient(transport: Probe())
+        do {
+            _ = try await client.voiceCallAvailable(listed: nil)
+            XCTFail("Failed ping must not stick")
+        } catch TransportError.closedBeforeResponse {}
+        let recovered = try await client.voiceCallAvailable(listed: nil)
+        XCTAssertTrue(recovered)
+        let off = try JSONDecoder().decode(ServerCapabilities.self, from: Data("{}".utf8))
+        let listed = try await client.voiceCallAvailable(listed: off)
+        XCTAssertFalse(listed)
+        let downgraded = try await client.voiceCallAvailable(listed: nil)
+        XCTAssertFalse(downgraded)
+        let on = try JSONDecoder().decode(ServerCapabilities.self, from: Data(#"{"voice_call":true}"#.utf8))
+        let upgraded = try await client.voiceCallAvailable(listed: on)
+        XCTAssertTrue(upgraded)
+    }
 }

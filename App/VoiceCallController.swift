@@ -101,12 +101,13 @@ final class VoiceCallController {
         do {
             // Permission can sit open indefinitely. Resolve the original name
             // and pane again on the original session before starting the host.
-            let agents = try await client.agentList()
+            let listing = try await client.agentListing()
             guard session == token else { return }
-            guard selected == identity, agents.contains(where: {
+            guard selected == identity, listing.agents.contains(where: {
                 identity.matches(agent: $0.name, paneID: $0.paneID) && $0.archived == nil &&
                     $0.machineID == nil && AgentChatSupport.isAgy($0.agent)
             }) else { return finish(changed) }
+            if listing.originCapabilities?.voiceCall == false { throw VoiceCallError.unsupported }
             call = try await client.voiceCallStart(target: identity.paneID)
         } catch {
             guard session == token else { return }
@@ -300,6 +301,7 @@ final class VoiceCallController {
 
     private func startError(_ error: Error, client: HerdrClient) async -> String {
         switch error {
+        case VoiceCallError.unsupported: return "This connection doesn't support live calls."
         case VoiceCallError.needsRestart:
             return "\(name)'s agy must be restarted once to enable voice."
         case VoiceCallError.busy(let id, let pane):

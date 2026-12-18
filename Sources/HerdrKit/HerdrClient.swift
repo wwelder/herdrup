@@ -771,6 +771,14 @@ public actor HerdrClient {
         (transport as? VoiceCallTransport)?.supportsVoiceCalls == true
     }
 
+    /// A daemon can change underneath a long-lived Gram client. Prefer the
+    /// current agent listing and bypass the capability cache if it omitted flags.
+    public func voiceCallAvailable(listed: ServerCapabilities?) async throws -> Bool {
+        guard canMakeVoiceCalls else { return false }
+        if let listed { return listed.voiceCall }
+        return try await serverCapabilities()?.voiceCall == true
+    }
+
     /// Start a live call on this session. A caller attaches separately with the returned ID.
     public func voiceCallStart(target: String) async throws -> VoiceCallStart {
         guard canMakeVoiceCalls else { throw VoiceCallError.unsupported }

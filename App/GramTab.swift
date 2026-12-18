@@ -445,20 +445,28 @@ final class OrchestratorReadMarks: ObservableObject {
 
 /// Finds an orchestrator's agent on its machine, for its page and for Gram's sidebar.
 enum OrchestratorLookup {
+    struct Match {
+        let client: HerdrClient
+        let agent: AgentInfo
+        let capabilities: ServerCapabilities?
+    }
+
     /// The session it was found in last first, then every other running one (the default
     /// first). Agent names are the machine's, so the first live match is the agent. A session
     /// that could not be asked makes the search fail rather than say the agent is gone, so
     /// the page in use stays.
     // ponytail: a miss costs a session listing and one agent list per running session.
-    static func locate(_ agentName: String, on client: HerdrClient, last: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+    static func locate(_ agentName: String, on client: HerdrClient, last: String) async throws -> Match? {
         // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
         // belong to the machine open in Agents, which may not be this one, under pane ids
         // that can repeat across machines, so the page does not offer them.
-        func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+        func look(_ session: String) async throws -> Match? {
             guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
-            return try await sessionClient.agentList()
+            let listing = try await sessionClient.agentListing()
+            return listing.agents
                 .first { $0.name == agentName && $0.archived == nil && !$0.paneID.isEmpty }
-                .map { (sessionClient, $0.inSession(session)) }
+                .map { Match(client: sessionClient, agent: $0.inSession(session),
+                             capabilities: listing.originCapabilities) }
         }
         var failure: Error?
         do {
@@ -501,7 +509,8 @@ private struct OrchestratorPage: View {
     let picksMachine: Bool
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(GramReadAloud.onKey) private var readAloud = false
-    @State private var found: (client: HerdrClient, agent: AgentInfo)?
+    @State private var found: OrchestratorLookup.Match?
+    @State private var voiceCallCapable = false
     @State private var problem: String?
 
     private var destination: String { machine.connectionKey + "/" + agentName }
@@ -514,7 +523,7 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true,
-                                    voiceDestination: destination,
+                                    voiceDestination: destination, voiceCallCapable: voiceCallCapable,
                                     transcriptSeenAgent: agentName,
                                     onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
@@ -603,21 +612,38 @@ private struct OrchestratorPage: View {
     /// that was restarted comes back in another pane, maybe in another session.
     private func follow() async {
         guard isActive else { return }
+        voiceCallCapable = false
         guard let client = FleetClients.shared.client(for: machine) else {
             problem = "This device holds no key or password for \(machine.label)."
             return
         }
         while !Task.isCancelled {
+            var retrySoon = false
             do {
                 let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
+                guard !Task.isCancelled else { return }
                 if match?.agent.paneID != found?.agent.paneID || match?.agent.session != found?.agent.session {
+                    voiceCallCapable = false
                     found = match
                 }
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
+                // The FleetClients connection can outlive a daemon update.
+                // Read every fresh listing, even for an unchanged pane. Older
+                // listings need a fresh ping on this same session instead.
+                if let match, AgentChatSupport.isAgy(match.agent.agent) {
+                    let available = try await match.client.voiceCallAvailable(listed: match.capabilities)
+                    guard !Task.isCancelled else { return }
+                    voiceCallCapable = available
+                } else {
+                    voiceCallCapable = false
+                }
             } catch {
+                guard !Task.isCancelled else { return }
+                voiceCallCapable = false
+                retrySoon = true
                 if found == nil { problem = error.localizedDescription }
             }
-            try? await Task.sleep(nanoseconds: (found == nil ? 5 : 15) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: (found == nil || retrySoon ? 5 : 15) * 1_000_000_000)
         }
     }
 

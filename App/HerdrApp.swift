@@ -5817,6 +5817,7 @@ struct TerminalPaneContent: View {
     let embedded: Bool
     /// Machine and orchestrator name of this Gram page. Other panes never offer calls.
     let voiceDestination: String?
+    let voiceCallCapable: Bool
     /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
     /// the chat is in front and the app is active, from live pages only (see
     /// `followTranscriptSeen`). Gram's unread marks advance from this alone.
@@ -5874,8 +5875,6 @@ struct TerminalPaneContent: View {
     @State private var keyRowHeight: CGFloat = ChatPaneLayout.lastKeyRowHeight
     /// The machine also serves agy conversations (ping `transcript_agy`, upstream #880).
     @State private var transcriptAgyCapable = false
-    /// The machine hosts live voice calls with agy (ping `voice_call`, wwelder/herdr#40).
-    @State private var voiceCallCapable = false
     /// `transcriptCapable` has its answer (or the capability check failed).
     @State private var capabilitiesResolved = false
     /// The terminal has been mounted once: from then on it stays (`mountsTerminal`).
@@ -6030,10 +6029,12 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false, voiceDestination: String? = nil, transcriptSeenAgent: String? = nil,
+         embedded: Bool = false, voiceDestination: String? = nil, voiceCallCapable: Bool = false,
+         transcriptSeenAgent: String? = nil,
          onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
         self.voiceDestination = voiceDestination
+        self.voiceCallCapable = voiceCallCapable
         self.transcriptSeenAgent = transcriptSeenAgent
         self.onTranscriptSeen = onTranscriptSeen
         self.client = client
@@ -6492,7 +6493,6 @@ struct TerminalPaneContent: View {
                 let capabilities = try await client.knownCapabilities()
                 transcriptCapable = capabilities?.agentTranscript ?? false
                 transcriptAgyCapable = capabilities?.transcriptAgy ?? false
-                voiceCallCapable = capabilities?.voiceCall ?? false
             } catch {}
             capabilitiesResolved = true
         }
