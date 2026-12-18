@@ -101,6 +101,8 @@ final class TerminalPiP: NSObject, ObservableObject {
     /// PiP needs a playback session to start; mixing leaves the owner's music alone.
     /// Re-asserted on the way out, since dictation sets its own category and ends it.
     private func activateAudioSession() {
+        // A live call already has background audio. Keep its recording category.
+        guard !VoiceCallController.shared.active else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: .mixWithOthers)
         try? session.setActive(true)

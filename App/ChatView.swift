@@ -226,7 +226,9 @@ final class ChatModel: ObservableObject {
             let woken = await waitForPoll()
             guard !Task.isCancelled else { return }
             // A send woke the sleep: start over at the send's faster interval.
-            if woken { continue }
+            // A live call polls this same store every second, even while
+            // its page is hidden. Keep the event stream, skip duplicate polls.
+            if woken || VoiceCallController.shared.polls(self) { continue }
             await store.refresh(client: client)
         }
     }

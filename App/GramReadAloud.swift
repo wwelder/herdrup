@@ -64,6 +64,13 @@ final class GramReadAloud: ObservableObject {
 
     private static let noTranscript = "This orchestrator's replies can't be read aloud yet: its agent has no transcript."
 
+    /// Stop current and queued speech without changing the speaker preference.
+    /// Gram starts a new listener at the end of the call.
+    func pauseForCall() {
+        owner = nil
+        drop()
+    }
+
     /// A dictation took the mic: the reply playing stops, and the next waits for the mic.
     func micTaken() {
         player?.stop()
@@ -166,7 +173,11 @@ final class GramReadAloud: ObservableObject {
         try? session.setCategory(.playback, mode: .spokenAudio)
         try? session.setActive(true)
         // The mic may have taken the session meanwhile; it is then the mic's to end.
-        defer { if !SpeechDictator.micInUse { try? session.setActive(false, options: .notifyOthersOnDeactivation) } }
+        defer {
+            if !SpeechDictator.micInUse, !VoiceCallController.shared.active {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         let player = try AVAudioPlayer(data: audio)
         self.player = player
         player.play()

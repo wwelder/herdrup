@@ -1,0 +1,239 @@
+import AVFoundation
+import Foundation
+import HerdrKit
+import Observation
+
+/// Full duplex for one live call. Keep the graph and its lifecycle on the main
+/// actor. The input tap owns the converter and never waits for SSH or the UI.
+@MainActor @Observable
+final class LiveVoiceEngine {
+    let mic = VoiceLevelMeter()
+    let playback = VoiceLevelMeter()
+    private(set) var route = "Speaker"
+    private(set) var interrupted = false
+    var onHold: ((Bool) -> Void)?
+    var onFailure: ((String) -> Void)?
+
+    @ObservationIgnored private var channel: VoiceCallChannel?
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var player: AVAudioPlayerNode?
+    @ObservationIgnored private var micWriter: Task<Void, Never>?
+    @ObservationIgnored private var recovery: Task<Void, Never>?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var speakerRate = 24_000
+    @ObservationIgnored private var queuedFrames = 0
+
+    static func permission() async -> Bool {
+        await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { continuation.resume(returning: $0) }
+        }
+    }
+
+    func start(channel: VoiceCallChannel) throws {
+        self.channel = channel
+        observeSession()
+        try prepare()
+    }
+
+    private func prepare() throws {
+        guard let channel, !interrupted else { return }
+        tearDownGraph()
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        try session.setActive(true)
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        try input.setVoiceProcessingEnabled(true)
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              engine.outputNode.inputFormat(forBus: 0).channelCount > 0,
+              let converter = PCM16k(from: inputFormat),
+              let speaker = AVAudioFormat(standardFormatWithSampleRate: Double(speakerRate), channels: 1)
+        else { throw CocoaError(.featureUnsupported) }
+
+        // The mixer converts mono Float32 at the host rate to the device's
+        // output format, including when switching to a Bluetooth headset.
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: speaker)
+        self.engine = engine
+        self.player = player
+        mic.begin()
+        playback.begin()
+        let inputLevel = VoiceLevelRelay()
+        let outputLevel = VoiceLevelRelay()
+        inputLevel.handler = { [weak self] in self?.mic.push($0) }
+        outputLevel.handler = { [weak self] in self?.playback.push($0) }
+        player.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            outputLevel.publish(VoiceLevelRelay.rms(of: buffer))
+        }
+
+        let (audio, sink) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        let tap = CallInputTap(converter: converter, sink: sink)
+        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
+                         format: inputFormat) { buffer, _ in
+            inputLevel.publish(VoiceLevelRelay.rms(of: buffer))
+            tap.append(buffer)
+        }
+        micWriter = Task.detached {
+            for await chunk in audio {
+                guard !Task.isCancelled else { return }
+                await channel.send(mic: chunk)
+            }
+        }
+        engine.prepare()
+        try engine.start()
+        updateRoute()
+    }
+
+    func useSpeakerRate(_ rate: Int) {
+        guard rate != speakerRate, (8_000...96_000).contains(rate) else { return }
+        speakerRate = rate
+        resume()
+    }
+
+    func play(_ bytes: Data) {
+        guard !bytes.isEmpty, bytes.count.isMultiple(of: 2),
+              let player, engine?.isRunning == true, !interrupted else { return }
+        let count = bytes.count / 2
+        // A normally paced burst never queues more than ~600 ms. Bound a
+        // backlog after a stalled network or UI, so barge-in stays responsive.
+        guard queuedFrames < speakerRate, count <= speakerRate else { return }
+        let lead = queuedFrames == 0 ? speakerRate * 150 / 1000 : 0
+        let length = AVAudioFrameCount(lead + count)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: player.outputFormat(forBus: 0), frameCapacity: length),
+              let samples = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = length
+        // The first buffer after each gap carries the jitter allowance. Even
+        // a single short utterance plays without waiting for another packet.
+        samples.initialize(repeating: 0, count: lead)
+        bytes.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let value = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                samples[lead + i] = Float(Int16(littleEndian: value)) / 32768
+            }
+        }
+        queuedFrames += Int(length)
+        player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self, weak player] _ in
+            Task { @MainActor in
+                guard let self, let player, self.player === player else { return }
+                self.queuedFrames -= Int(length)
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+
+    func stop() {
+        guard channel != nil else { return }
+        channel = nil
+        recovery?.cancel()
+        recovery = nil
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        tearDownGraph()
+        interrupted = false
+        speakerRate = 24_000
+        route = "Speaker"
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func tearDownGraph() {
+        micWriter?.cancel()
+        micWriter = nil
+        engine?.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        player?.removeTap(onBus: 0)
+        player?.stop()
+        player = nil
+        engine = nil
+        queuedFrames = 0
+        mic.end()
+        playback.end()
+    }
+
+    private func updateRoute() {
+        let output = AVAudioSession.sharedInstance().currentRoute.outputs.first
+        route = output?.portType == .builtInSpeaker ? "Speaker" : (output?.portName ?? "System")
+    }
+
+    private func observeSession() {
+        let center = NotificationCenter.default
+        for name in [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification,
+                     AVAudioSession.mediaServicesWereResetNotification, .AVAudioEngineConfigurationChange] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated { self?.handle(note) }
+            })
+        }
+    }
+
+    private func handle(_ note: Notification) {
+        guard channel != nil else { return }
+        switch note.name {
+        case AVAudioSession.interruptionNotification:
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if kind == .began {
+                interrupted = true
+                onHold?(true)
+                recovery?.cancel()
+                tearDownGraph()
+            } else if kind == .ended {
+                interrupted = false
+                resume()
+            }
+        case AVAudioSession.mediaServicesWereResetNotification:
+            // Discard and rebuild every AV object after a media server restart.
+            interrupted = false
+            resume()
+        default:
+            if note.name == .AVAudioEngineConfigurationChange {
+                guard let changed = note.object as? AVAudioEngine, changed === engine, !changed.isRunning else { return }
+            } else {
+                updateRoute()
+                // Setting our own category also posts a route notification.
+                if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                   AVAudioSession.RouteChangeReason(rawValue: raw) == .categoryChange { return }
+            }
+            guard !interrupted else { return }
+            // Route and hardware format notifications often arrive together.
+            recovery?.cancel()
+            recovery = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                self?.resume()
+            }
+        }
+    }
+
+    private func resume() {
+        guard channel != nil, !interrupted else { return }
+        do {
+            try prepare()
+            onHold?(false)
+        } catch {
+            onFailure?("Couldn't resume call audio. Check the microphone and audio output.")
+        }
+    }
+}
+
+/// Used exclusively by this graph's serial input tap. Hardware tap sizes
+/// can vary, so keep the tail between conversions and only emit 320 samples.
+private final class CallInputTap: @unchecked Sendable {
+    private let converter: PCM16k
+    private let sink: AsyncStream<Data>.Continuation
+    private var pending = Data()
+
+    init(converter: PCM16k, sink: AsyncStream<Data>.Continuation) {
+        self.converter = converter
+        self.sink = sink
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard let bytes = converter.convert(buffer) else { return }
+        pending.append(bytes)
+        while pending.count >= 640 {
+            sink.yield(Data(pending.prefix(640)))
+            pending.removeFirst(640)
+        }
+    }
+}

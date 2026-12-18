@@ -440,7 +440,7 @@ private struct OrchestratorPage: View {
             }
         }
         .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
-        .task(id: "\(destination)/\(isActive)/\(readAloud)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
+        .task(id: "\(destination)/\(isActive)/\(readAloud)/\(VoiceCallController.shared.active)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
             await readReplies()
         }
     }
@@ -451,7 +451,7 @@ private struct OrchestratorPage: View {
     /// read whole, once, however many turns ended meanwhile. The page owns what is read until
     /// this ends, and gives it up the moment its task is cancelled, not when a fetch returns.
     private func readReplies() async {
-        guard readAloud, isActive, let found else { return }
+        guard readAloud, !VoiceCallController.shared.active, isActive, let found else { return }
         let reader = GramReadAloud.shared
         let owner = reader.listen()
         defer { reader.release(owner) }
