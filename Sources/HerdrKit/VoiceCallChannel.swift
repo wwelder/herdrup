@@ -1,0 +1,248 @@
+import Citadel
+import Foundation
+import NIOCore
+
+/// One call, possibly several SSH links. Only a current link that sent a state
+/// frame can take mic audio. A new link never inherits buffered speech.
+public actor VoiceCallChannel {
+    public enum Event: Equatable, Sendable {
+        case state(VoiceCallState)
+        case audio(Data)
+        case ended(String?)
+    }
+
+    public nonisolated let events: AsyncStream<Event>
+    private let output: AsyncStream<Event>.Continuation
+    private let callID: String
+    private let client: String
+    private let openLink: @Sendable () -> RequestChannelLink
+    private let stop: @Sendable () async -> Void
+    private let timings: Timings
+
+    struct Timings: Sendable {
+        var ping: Duration = .seconds(2)
+        var silence: Duration = .seconds(6)
+        var initialRetry: Duration = .milliseconds(500)
+        var maximumRetry: Duration = .seconds(2)
+        var grace: Duration = .seconds(20)
+    }
+
+    private var stdin: AsyncStream<ByteBuffer>.Continuation?
+    private var runner: Task<Void, Never>?
+    private var heartbeat: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var decoder = VoiceCallFrame.Decoder()
+    private var generation = 0
+    private var retry: Duration
+    private var lastState = ContinuousClock.now
+    private var attached = false
+    private var muted: Bool?
+    private var hangingUp = false
+    private var ended = false
+
+    init(callID: String, version: String, timings: Timings = Timings(),
+         openLink: @escaping @Sendable () -> RequestChannelLink,
+         stop: @escaping @Sendable () async -> Void) {
+        self.callID = callID
+        client = "herdrup/" + version
+        self.timings = timings
+        retry = timings.initialRetry
+        self.openLink = openLink
+        self.stop = stop
+        (events, output) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingNewest(32))
+    }
+
+    deinit {
+        stdin?.finish()
+        runner?.cancel()
+        heartbeat?.cancel()
+        deadline?.cancel()
+        output.finish()
+    }
+
+    func start() {
+        guard generation == 0, !ended else { return }
+        output.onTermination = { [weak self] _ in
+            Task { await self?.finish(nil) }
+        }
+        startDeadline()
+        attach()
+    }
+
+    /// The host supplies silence while detached or muted. Drop live samples
+    /// under backpressure instead of queuing seconds of stale audio.
+    public func send(mic: Data) {
+        guard attached, !hangingUp, muted != true, !mic.isEmpty,
+              let frame = try? VoiceCallFrame(kind: .mic, payload: mic) else { return }
+        stdin?.yield(ByteBuffer(bytes: frame.encoded()))
+    }
+
+    public func mute() { setMute(true) }
+    public func unmute() { setMute(false) }
+
+    private func setMute(_ value: Bool) {
+        guard !ended, !hangingUp else { return }
+        muted = value
+        if attached { control(value ? "mute" : "unmute") }
+    }
+
+    /// Give the host time to send its final state. If the link is missing
+    /// or dies before the acknowledgement, fall back to the idempotent RPC.
+    public func hangup() {
+        guard !ended, !hangingUp else { return }
+        hangingUp = true
+        guard attached else { return stopViaAPI() }
+        control("hangup")
+        guard !ended else { return }
+        heartbeat?.cancel()
+        heartbeat = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            await self?.stopViaAPI()
+        }
+    }
+
+    private func stopViaAPI() {
+        guard !ended else { return }
+        Task { [stop] in await stop() }
+        finish("hangup")
+    }
+
+    private struct Control: Encodable {
+        let op: String
+        let client: String?
+        let t: UInt64?
+    }
+
+    private func control(_ op: String, t: UInt64? = nil) {
+        let message = Control(op: op, client: op == "hello" ? client : nil, t: t)
+        guard let stdin, let data = try? JSONEncoder().encode(message),
+              let frame = try? VoiceCallFrame(kind: .control, payload: data) else { return }
+        // Unlike PCM a control must not be dropped. Re-apply mute on the
+        // next attach, or use the stop RPC for a hangup.
+        if case .dropped = stdin.yield(ByteBuffer(bytes: frame.encoded())) { lost(generation) }
+    }
+
+    private func attach() {
+        guard !ended else { return }
+        generation += 1
+        let current = generation
+        let (stream, sink) = AsyncStream<ByteBuffer>.makeStream(bufferingPolicy: .bufferingOldest(30))
+        stdin = sink
+        decoder = VoiceCallFrame.Decoder()
+        lastState = .now
+        control("hello")
+        let link = openLink()
+        runner = Task { [weak self] in
+            do {
+                try await link.run(stdin: stream) { [weak self] chunk in
+                    if case .stdout(let bytes) = chunk {
+                        await self?.receive(Data(bytes.readableBytesView), current)
+                    }
+                }
+            } catch {
+                // A clean EOF without a terminal state needs the same recovery.
+            }
+            await self?.lost(current)
+        }
+        heartbeat = Task { [weak self, timings] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: timings.ping) } catch { return }
+                await self?.ping(current)
+            }
+        }
+    }
+
+    private func ping(_ current: Int) {
+        guard current == generation, !hangingUp else { return }
+        // S arrives every second even in silence. Half-open TCP may never
+        // report EOF, including when moving from Wi-Fi to cellular.
+        guard lastState.duration(to: .now) < timings.silence else { return lost(current) }
+        control("ping", t: UInt64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    private func receive(_ data: Data, _ current: Int) {
+        guard current == generation, !ended else { return }
+        do {
+            for frame in try decoder.append(data) {
+                switch frame.kind {
+                case .audio:
+                    if !hangingUp { output.yield(.audio(frame.payload)) }
+                case .state:
+                    let status = try JSONDecoder().decode(VoiceCallState.self, from: frame.payload)
+                    guard status.callID == callID else { return finish("error:wrong call") }
+                    if status.state == .ended { return finish(status.reason) }
+                    guard !hangingUp else { continue }
+                    lastState = .now
+                    if !attached {
+                        attached = true
+                        deadline?.cancel()
+                        deadline = nil
+                        retry = timings.initialRetry
+                        if let muted, muted != status.muted {
+                            control(muted ? "mute" : "unmute")
+                            guard current == generation else { return }
+                        } else {
+                            muted = status.muted
+                        }
+                    }
+                    output.yield(.state(status))
+                case .pong: break
+                case .mic, .control: return finish("error:unexpected voice frame")
+                }
+            }
+        } catch {
+            finish("error:invalid voice frame")
+        }
+    }
+
+    private func disconnect() {
+        generation += 1
+        attached = false
+        stdin?.finish()
+        stdin = nil
+        heartbeat?.cancel()
+        heartbeat = nil
+        runner?.cancel()
+        runner = nil
+    }
+
+    private func lost(_ current: Int) {
+        guard current == generation, !ended else { return }
+        if hangingUp { return stopViaAPI() }
+        disconnect()
+        if deadline == nil { startDeadline() }
+        output.yield(.state(VoiceCallState(v: 1, callID: callID, paneID: nil, agent: nil,
+                                         state: .reconnecting, muted: muted, userCaption: nil,
+                                         agentCaption: nil, elapsedMs: nil, micRate: nil,
+                                         speakerRate: nil, reason: nil)))
+        let delay = retry
+        retry = min(retry * 2, timings.maximumRetry)
+        runner = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.attach()
+        }
+    }
+
+    /// Independent of the SSH connect timeout. A connect can outlast the
+    /// host's entire grace period and a succession of failed opens must not reset it.
+    private func startDeadline() {
+        deadline = Task { [weak self, timings] in
+            do { try await Task.sleep(for: timings.grace) } catch { return }
+            await self?.expire()
+        }
+    }
+
+    private func expire() {
+        if !Task.isCancelled, !attached { finish("connection_lost") }
+    }
+
+    private func finish(_ reason: String?) {
+        guard !ended else { return }
+        ended = true
+        disconnect()
+        deadline?.cancel()
+        deadline = nil
+        output.yield(.ended(reason))
+        output.finish()
+    }
+}

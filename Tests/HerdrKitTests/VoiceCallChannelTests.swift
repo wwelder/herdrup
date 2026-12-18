@@ -1,0 +1,144 @@
+import Citadel
+import Foundation
+import NIOCore
+import XCTest
+@testable import HerdrKit
+
+final class VoiceCallChannelTests: XCTestCase {
+    private struct Link: RequestChannelLink {
+        typealias Output = @Sendable (ExecCommandOutput) async -> Void
+        let script: @Sendable (AsyncStream<ByteBuffer>, @escaping Output) async throws -> Void
+        func run(stdin: AsyncStream<ByteBuffer>, onOutput: @escaping Output) async throws {
+            try await script(stdin, onOutput)
+        }
+    }
+
+    private final class Recorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() -> Int { lock.withLock { count += 1; return count } }
+    }
+
+    private static func state(_ phase: String, muted: Bool = false) throws -> Data {
+        let json = #"{"v":1,"call_id":"id","state":"\#(phase)","muted":\#(muted),"reason":"hangup"}"#
+        return try VoiceCallFrame(kind: .state, payload: Data(json.utf8)).encoded()
+    }
+
+    private let fast = VoiceCallChannel.Timings(ping: .milliseconds(15), silence: .seconds(1),
+                                                initialRetry: .milliseconds(5), maximumRetry: .milliseconds(20),
+                                                grace: .seconds(2))
+
+    func testDuplexPingControlsAndEnd() async {
+        let link = Link { stdin, output in
+            var decoder = VoiceCallFrame.Decoder()
+            var controls: [String] = []
+            var mics: [Data] = []
+            for await buffer in stdin {
+                for frame in try decoder.append(Data(buffer.readableBytesView)) {
+                    if frame.kind == .mic { mics.append(frame.payload); continue }
+                    XCTAssertEqual(frame.kind, .control)
+                    let object = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                    let op = try XCTUnwrap(object?["op"] as? String)
+                    if op != "ping" { controls.append(op) }
+                    switch op {
+                    case "hello":
+                        XCTAssertEqual(object?["client"] as? String, "herdrup/2")
+                        let state = try Self.state("listening")
+                        await output(.stdout(ByteBuffer(bytes: state.prefix(3))))
+                        await output(.stdout(ByteBuffer(bytes: state.dropFirst(3))))
+                    case "ping":
+                        XCTAssertNotNil(object?["t"] as? NSNumber)
+                        let audio = try VoiceCallFrame(kind: .audio, payload: Data([3, 4]))
+                        await output(.stdout(ByteBuffer(bytes: audio.encoded())))
+                    case "hangup":
+                        XCTAssertEqual(controls, ["hello", "mute", "unmute", "hangup"])
+                        XCTAssertEqual(mics, [Data([1, 2]), Data([5, 6])])
+                        await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                        return
+                    default: break
+                    }
+                }
+            }
+        }
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { link },
+                                       stop: { XCTFail("Hangup was acknowledged") })
+        await channel.start()
+        var gotAudio = false, ended = false
+        for await event in channel.events {
+            switch event {
+            case .state(let state):
+                XCTAssertEqual(state.state, .listening)
+                await channel.send(mic: Data([1, 2]))
+                await channel.mute()
+                await channel.send(mic: Data([9, 9]))
+                await channel.unmute()
+                await channel.send(mic: Data([5, 6]))
+            case .audio(let data):
+                XCTAssertEqual(data, Data([3, 4]))
+                gotAudio = true
+                await channel.hangup()
+            case .ended(let reason):
+                XCTAssertEqual(reason, "hangup")
+                ended = true
+            }
+        }
+        XCTAssertTrue(gotAudio && ended)
+    }
+
+    func testFreshAttachAfterEOFAndFailedOpen() async {
+        let count = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            let attempt = count.increment()
+            return Link { stdin, output in
+                var iterator = stdin.makeAsyncIterator()
+                let first = await iterator.next()
+                XCTAssertNotNil(first)
+                if attempt == 2 { throw TransportError.closedBeforeResponse }
+                let bytes = try Self.state(attempt == 1 ? "thinking" : "speaking")
+                await output(.stdout(ByteBuffer(bytes: bytes)))
+                if attempt > 1 {
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                }
+            }
+        }, stop: {})
+        await channel.start()
+        var phases: [VoiceCallPhase] = []
+        var last: String?
+        for await event in channel.events {
+            if case .state(let state) = event { phases.append(state.state) }
+            if case .ended(let reason) = event { last = reason }
+        }
+        XCTAssertEqual(phases.first, .thinking)
+        XCTAssertTrue(phases.contains(.reconnecting))
+        XCTAssertEqual(phases.last, .speaking)
+        XCTAssertEqual(last, "hangup")
+    }
+
+    func testDeadlineIncludesSilentLinksAndBackoff() async {
+        var timings = fast
+        timings.grace = .milliseconds(180)
+        timings.silence = .milliseconds(30)
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+            Link { stdin, _ in for await _ in stdin {} }
+        }, stop: {})
+        await channel.start()
+        var endings: [String?] = []
+        var reconnecting = false
+        for await event in channel.events {
+            if case .state(let state) = event { reconnecting = state.state == .reconnecting }
+            if case .ended(let reason) = event { endings.append(reason) }
+        }
+        XCTAssertTrue(reconnecting)
+        XCTAssertEqual(endings, ["connection_lost"])
+    }
+
+    func testProtocolErrorClosesTheLink() async {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            Link { _, output in await output(.stdout(ByteBuffer(bytes: [0x41, 1, 0, 16, 0]))) }
+        }, stop: {})
+        await channel.start()
+        var events: [VoiceCallChannel.Event] = []
+        for await event in channel.events { events.append(event) }
+        XCTAssertEqual(events, [.ended("error:invalid voice frame")])
+    }
+}

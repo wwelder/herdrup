@@ -778,6 +778,16 @@ public actor HerdrClient {
         return try await call("voice.call.status", params, as: VoiceCallStatus.self)
     }
 
+    /// Attach to a call on the same SSH machine and session that started it.
+    public func voiceCallChannel(callID: String, version: String) async throws -> VoiceCallChannel {
+        guard let citadel = transport as? CitadelTransport else {
+            throw TransportError.machineCommandFailed(stderr: "Voice calls need an SSH machine.")
+        }
+        return try await citadel.voiceCallChannel(callID: callID, version: version) { [self] in
+            _ = try? await voiceCallStop(callID: callID)
+        }
+    }
+
     /// Whether `streamAgentVoice` can reach `pane`: an SSH machine and a local pane.
     /// Reads only the immutable transport, so a view can ask without awaiting the actor.
     public nonisolated func canStreamAgentVoice(pane: String) -> Bool {

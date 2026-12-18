@@ -480,6 +480,21 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return channel
     }
 
+    /// Always build the command here. The start reply's attach array is
+    /// descriptive, never shell input. Each attempt leases one shared stream
+    /// slot (or a dedicated connection at the six-channel limit).
+    func voiceCallChannel(callID: String, version: String,
+                          stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+        guard !callID.isEmpty, Self.isShellLiteral(callID), !callID.utf8.contains(0) else {
+            throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
+        }
+        let command = Self.herdrCommand(["voice-attach", "--call"], payload: callID, session: credentials.session)
+        let channel = VoiceCallChannel(callID: callID, version: version,
+                                       openLink: { [backend] in backend.openStreamLink(command) }, stop: stop)
+        await channel.start()
+        return channel
+    }
+
     /// Claude Code's own voice dictation, fed from the phone: stdin is 16 kHz mono s16le
     /// PCM. On the host it plays into a PulseAudio/PipeWire null sink whose monitor is the
     /// default mic (made on first use), and holds Space in the pane through herdr, which is
