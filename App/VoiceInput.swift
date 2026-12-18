@@ -495,8 +495,6 @@ final class PCM16k: @unchecked Sendable {
         self.converter = converter
     }
 
-    func reset() { converter.reset() }
-
     func convert(_ buffer: AVAudioPCMBuffer) -> Data? {
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16_000 / buffer.format.sampleRate) + 32
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }

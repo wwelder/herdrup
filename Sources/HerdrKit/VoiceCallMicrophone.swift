@@ -22,69 +22,89 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
         let generation: UUID
     }
 
+    /// A running input. Only the main actor touches these closures. Each
+    /// installed tap captures its own immutable ID and converter.
+    private struct Source {
+        let mute: @MainActor (Bool) -> Void
+        let removeTap: @MainActor () -> Void
+        let installTap: @MainActor (UUID) -> Bool
+    }
+
+    @MainActor private var source: Source?
+    @MainActor private var hasTap = false
     private let lock = NSLock()
-    // Serialize source writes with graph replacement, including when loss
-    // is detected on the channel actor. The audio tap only takes "lock".
-    private let control = NSLock()
     private var policy = VoiceCaptureSourcePolicy()
-    private var source: (@MainActor (VoiceCaptureSourcePolicy) -> Void)?
     private var needsSourceUpdate = false
-    private var needsSilence = false
-    private var inputID = UUID()
+    // The tap ID is also the generation carried through conversion and SSH.
     private var generation: UUID?
     private var pending = Data()
 
     var captureGeneration: UUID? { lock.withLock { generation } }
 
-    var localMuteIntent: Bool { control.withLock { policy.userMuted || policy.interruptionHold } }
+    var localMuteIntent: Bool { lock.withLock { policy.userMuted || policy.interruptionHold } }
 
-    /// Bind only a running, initially silenced input. Apply the current policy
-    /// synchronously, even if attachment changed while the engine started.
-    @MainActor public func bindSource(_ apply: @escaping @MainActor (VoiceCaptureSourcePolicy) -> Void) {
-        control.withLock {
-            source = apply
-            apply(policy)
-        }
+    /// Bind only after the engine has started with the input physically muted.
+    @MainActor public func bindSource(mute: @escaping @MainActor (Bool) -> Void,
+                                      removeTap: @escaping @MainActor () -> Void,
+                                      installTap: @escaping @MainActor (UUID) -> Bool) {
+        resetInput()
+        source = Source(mute: mute, removeTap: removeTap, installTap: installTap)
+        lock.withLock { needsSourceUpdate = true }
+        applyPendingPolicy()
     }
 
-    // Invalidate PCM immediately on the calling actor. A bound input cannot
-    // resume capture until the main actor has applied the new policy.
+    // The channel actor can revoke a tap immediately, even while the main
+    // actor is busy in Core Audio. Never take the PCM lock across node calls.
     private func update(_ change: (inout VoiceCaptureSourcePolicy) -> Void) -> Bool {
-        control.withLock {
+        lock.withLock {
             let wasMuted = policy.sourceMuted
             change(&policy)
             guard wasMuted != policy.sourceMuted else { return false }
-            flush(open: source == nil && !policy.sourceMuted)
-            guard source != nil else { return false }
+            closeGate()
             needsSourceUpdate = true
-            if policy.sourceMuted { needsSilence = true }
             return true
         }
     }
 
-    // Never enqueue a node or a stale unmute. A loss and reattach can both
-    // arrive before this runs. Silence the unit first in that case. Only
-    // control is held across source writes, never the audio tap's lock.
-    @MainActor private func applyPendingPolicy() {
-        control.withLock {
-            guard needsSourceUpdate, let source else { return }
-            if needsSilence && !policy.sourceMuted {
-                var closed = policy
-                closed.attached = false
-                source(closed)
-            }
-            source(policy)
-            if !policy.sourceMuted { flush(open: true) }
-            needsSourceUpdate = false
-            needsSilence = false
-        }
+    // Called under lock. No unbound or off-main path can open the gate.
+    private func closeGate() {
+        generation = nil
+        pending.removeAll(keepingCapacity: true)
     }
 
-    private func flush(open: Bool) {
-        lock.withLock {
-            pending.removeAll(keepingCapacity: true)
-            generation = open ? UUID() : nil
+    @MainActor private func applyPendingPolicy() {
+        guard let source else { return }
+        let open: Bool? = lock.withLock {
+            guard needsSourceUpdate else { return nil }
+            needsSourceUpdate = false
+            return !policy.sourceMuted
         }
+        guard let open else { return }
+
+        // Even if loss and reattach both happened while the main actor was
+        // busy, apply the physical close FIRST. Audio captured while closed
+        // can only reach the old tap, whose callbacks are discarded. The new
+        // tap is installed while the source is silent and cannot carry earlier
+        // audio, including pre-mute buffers after a quick mute/unmute.
+        source.mute(true)
+        guard open else { return }
+        if hasTap {
+            source.removeTap()
+            hasTap = false
+        }
+        let id = UUID()
+        guard source.installTap(id) else { return }
+        hasTap = true
+        // A loss (even followed by reattachment) during installation or
+        // unmute requires another fresh tap. Its queued update will retry.
+        guard lock.withLock({ !needsSourceUpdate }) else { return }
+        source.mute(false)
+        let opened = lock.withLock {
+            guard !needsSourceUpdate, !policy.sourceMuted else { return false }
+            generation = id
+            return true
+        }
+        if !opened { source.mute(true) }
     }
 
     @MainActor func setMuted(_ value: Bool) {
@@ -110,28 +130,21 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
         }
     }
 
-    /// Silence and unbind before teardown. Retire the previous tap, including
-    /// callbacks that have yet to run, and invalidate pending source writes.
-    @discardableResult
-    @MainActor public func resetInput() -> UUID {
-        control.withLock {
-            flush(open: false)
-            var retired = policy
-            retired.callActive = false
-            source?(retired)
-            source = nil
+    /// Revoke the tap before tearing down the graph. A pending main-actor
+    /// task consults the current binding and cannot revive this source.
+    @MainActor public func resetInput() {
+        lock.withLock {
+            closeGate()
             needsSourceUpdate = false
-            needsSilence = false
-            return lock.withLock {
-                inputID = UUID()
-                generation = policy.sourceMuted ? nil : UUID()
-                return inputID
-            }
         }
+        source?.mute(true)
+        if hasTap { source?.removeTap() }
+        hasTap = false
+        source = nil
     }
 
-    public func captureGeneration(for input: UUID) -> UUID? {
-        lock.withLock { input == inputID ? generation : nil }
+    public func isCapturing(tapID: UUID) -> Bool {
+        lock.withLock { generation == tapID }
     }
 
     /// A transition during conversion discards the whole buffer. Tap sizes

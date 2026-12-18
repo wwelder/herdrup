@@ -69,6 +69,8 @@ final class VoiceCallChannelTests: XCTestCase {
         }
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in link },
                                        stop: { XCTFail("Hangup was acknowledged") })
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var gotAudio = false, ended = false
         for await event in channel.events {
@@ -76,6 +78,7 @@ final class VoiceCallChannelTests: XCTestCase {
             case .state(let state):
                 XCTAssertEqual(state.state, .listening)
                 let mic = channel.microphone
+                await source.waitForCapture(mic)
                 guard let first = mic.captureGeneration else { return XCTFail("Missing capture") }
                 let queued = mic.append(Data(repeating: 1, count: 1282), generation: first)
                 XCTAssertEqual(queued.count, 2)
@@ -104,7 +107,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNil(channel.microphone.captureGeneration)
     }
 
-    func testFuturePhaseIsLiveAndReconnectingStillDropsTheLink() async {
+    @MainActor func testFuturePhaseIsLiveAndReconnectingStillDropsTheLink() async {
         let (resume, gate) = AsyncStream<Void>.makeStream()
         let attempts = Recorder()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
@@ -121,12 +124,15 @@ final class VoiceCallChannelTests: XCTestCase {
                 }
             }
         }, stop: { XCTFail("Unexpected stop") })
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var phases: [VoiceCallPhase] = []
         for await event in channel.events {
             guard case .state(let state) = event else { continue }
             phases.append(state.state)
             if state.state == .unknown {
+                await source.waitForCapture(channel.microphone)
                 XCTAssertNotNil(channel.microphone.captureGeneration)
             } else {
                 XCTAssertNil(channel.microphone.captureGeneration)
@@ -137,7 +143,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(attempts.value, 2)
     }
 
-    func testReattachRejectsOldFramesAndPartialSamples() async throws {
+    @MainActor func testReattachRejectsOldFramesAndPartialSamples() async throws {
         let attempts = Recorder()
         let (drop, gate) = AsyncStream<Void>.makeStream()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
@@ -160,12 +166,15 @@ final class VoiceCallChannelTests: XCTestCase {
         }, stop: { XCTFail("Host ended the call") })
         let mic = channel.microphone
         XCTAssertNil(mic.captureGeneration)
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var queued: VoiceCallMicrophone.Chunk?
         var last: String?
         for await event in channel.events {
             if case .ended(let reason) = event { last = reason }
             guard case .state(let state) = event, state.state == .listening else { continue }
+            await source.waitForCapture(mic)
             let generation = try XCTUnwrap(mic.captureGeneration)
             if let queued {
                 await channel.send(mic: queued)
@@ -190,10 +199,47 @@ final class VoiceCallChannelTests: XCTestCase {
     @MainActor private final class Source {
         var writes: [Bool] = []
         var muted: Bool? { writes.last }
-        func apply(_ policy: VoiceCaptureSourcePolicy) {
-            MainActor.preconditionIsolated()
-            XCTAssertTrue(Thread.isMainThread)
-            writes.append(policy.sourceMuted)
+        var events: [String] = []
+        var installed = Set<UUID>()
+        var tap: ((Data) -> [VoiceCallMicrophone.Chunk])?
+        var onInstall: (() -> Void)?
+
+        func bind(to mic: VoiceCallMicrophone) {
+            mic.bindSource(mute: { [self, weak mic] muted in
+                MainActor.preconditionIsolated()
+                XCTAssertTrue(Thread.isMainThread)
+                XCTAssertNil(mic?.captureGeneration)
+                if !muted { XCTAssertNotNil(tap) }
+                events.append(muted ? "mute" : "unmute")
+                writes.append(muted)
+            }, removeTap: { [self] in
+                MainActor.preconditionIsolated()
+                XCTAssertEqual(muted, true)
+                XCTAssertNotNil(tap)
+                events.append("remove")
+                tap = nil
+            }, installTap: { [self, weak mic] id in
+                MainActor.preconditionIsolated()
+                XCTAssertEqual(muted, true)
+                XCTAssertNil(tap)
+                XCTAssertTrue(installed.insert(id).inserted)
+                events.append("install")
+                tap = { [weak mic] data in
+                    guard let mic, mic.isCapturing(tapID: id) else { return [] }
+                    return mic.append(data, generation: id)
+                }
+                onInstall?()
+                return true
+            })
+        }
+
+        func waitForCapture(_ mic: VoiceCallMicrophone) async {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while mic.captureGeneration == nil && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertNotNil(mic.captureGeneration)
+            XCTAssertEqual(muted, false)
         }
 
         func waitForWrites(_ count: Int) async {
@@ -210,10 +256,10 @@ final class VoiceCallChannelTests: XCTestCase {
             openLink: { _ in throw TransportError.closedBeforeResponse }, stop: {})
         let mic = channel.microphone
         let first = Source()
-        mic.bindSource { first.apply($0) }
+        first.bind(to: mic)
         XCTAssertEqual(first.muted, true)
         mic.setChannelReady(true)
-        await first.waitForWrites(2)
+        await first.waitForWrites(3)
         XCTAssertEqual(first.muted, false)
         let before = try XCTUnwrap(mic.captureGeneration)
         channel.setInterruptionHold(true)
@@ -228,46 +274,48 @@ final class VoiceCallChannelTests: XCTestCase {
         mic.setChannelReady(false)
         XCTAssertNil(mic.captureGeneration)
         mic.resetInput()
-        XCTAssertEqual(first.writes, [true, false, true, false, true])
+        XCTAssertEqual(first.writes, [true, true, false, true, true, false, true])
         let replacement = Source()
         mic.setChannelReady(true) // S while the replacement is starting
         XCTAssertTrue(replacement.writes.isEmpty)
-        mic.bindSource { replacement.apply($0) }
-        XCTAssertEqual(replacement.writes, [false])
+        replacement.bind(to: mic)
+        XCTAssertEqual(replacement.writes, [true, false])
         mic.endCapture()
         mic.setChannelReady(false)
         mic.setChannelReady(true)
         channel.unmute()
         XCTAssertNil(mic.captureGeneration)
-        await replacement.waitForWrites(2)
-        XCTAssertEqual(replacement.writes, [false, true])
-        XCTAssertEqual(first.writes, [true, false, true, false, true])
+        await replacement.waitForWrites(3)
+        XCTAssertEqual(replacement.writes, [true, false, true])
+        XCTAssertEqual(first.writes, [true, true, false, true, true, false, true])
     }
 
     @MainActor func testSourceClosesOnLossBeforeAConsumerDrainsEvents() async {
         let source = Source()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
-            await source.waitForWrites(path == .shared ? 1 : 3)
+            await source.waitForWrites(path == .shared ? 1 : 4)
             return Link { _, output in
                 await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
-                await source.waitForWrites(path == .shared ? 2 : 4)
+                await source.waitForWrites(path == .shared ? 3 : 6)
                 if path == .dedicated {
                     await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
-                    await source.waitForWrites(5)
+                    await source.waitForWrites(7)
                 }
             }
         }, stop: { XCTFail("Unexpected stop") })
-        channel.microphone.bindSource { source.apply($0) }
+        source.bind(to: channel.microphone)
         await channel.start()
         var last: VoiceCallChannel.Event?
         for await event in channel.events { last = event }
         XCTAssertEqual(last, .ended("hangup"))
-        XCTAssertEqual(source.writes, [true, false, true, false, true])
+        XCTAssertEqual(source.writes, [true, true, false, true, true, false, true])
     }
 
     @MainActor func testLocalMuteClosesCaptureBeforeChannelProcessesControl() async throws {
         let mic = VoiceCallMicrophone()
         mic.setChannelReady(true)
+        let source = Source()
+        source.bind(to: mic)
         let initial = try XCTUnwrap(mic.captureGeneration)
         XCTAssertTrue(mic.append(Data(count: 638), generation: initial).isEmpty)
         mic.setMuted(true)
@@ -277,41 +325,117 @@ final class VoiceCallChannelTests: XCTestCase {
         mic.setMuted(false)
         XCTAssertNil(mic.captureGeneration)
         mic.setChannelReady(true)
+        await source.waitForCapture(mic)
         let next = try XCTUnwrap(mic.captureGeneration)
         XCTAssertNotEqual(initial, next)
         XCTAssertTrue(mic.append(Data(count: 2), generation: next).isEmpty)
     }
 
-    func testChannelReleaseClosesARetainedTap() throws {
+    @MainActor func testChannelReleaseClosesARetainedTap() throws {
         var channel: VoiceCallChannel? = VoiceCallChannel(callID: "id", version: "2",
             openLink: { _ in Link { _, _ in XCTFail("Unexpected attachment") } }, stop: {})
         let mic = try XCTUnwrap(channel?.microphone)
         mic.setChannelReady(true)
+        Source().bind(to: mic)
         let live = try XCTUnwrap(mic.captureGeneration)
         channel = nil
         XCTAssertNil(mic.captureGeneration)
         XCTAssertTrue(mic.append(Data(count: 640), generation: live).isEmpty)
     }
 
+    @MainActor func testLossAndReattachWhileMainActorBusyDropDelayedDetachedAudio() async throws {
+        let mic = VoiceCallMicrophone()
+        let source = Source()
+        mic.setChannelReady(true)
+        XCTAssertNil(mic.captureGeneration)
+        source.bind(to: mic)
+        let old = try XCTUnwrap(source.tap)
+        let speech = Data(repeating: 1, count: 640)
+        XCTAssertEqual(old(speech).count, 1)
+
+        // No suspension on main until both transitions have happened.
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            mic.setChannelReady(false)
+            XCTAssertNil(mic.captureGeneration)
+            mic.setChannelReady(true)
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(source.muted, false) // physical close still queued
+        let detached = try XCTUnwrap(source.tap)
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertTrue(detached(speech).isEmpty)
+        await source.waitForCapture(mic)
+        XCTAssertEqual(source.events, ["mute", "install", "unmute", "mute", "remove", "install", "unmute"])
+        XCTAssertTrue(old(speech).isEmpty)
+        XCTAssertTrue(detached(speech).isEmpty)
+        XCTAssertEqual(source.tap?(speech).count, 1)
+    }
+
+    @MainActor func testEveryUnmuteAndReleaseOfHoldRequiresAFreshTap() async throws {
+        let mic = VoiceCallMicrophone()
+        mic.setChannelReady(true)
+        let source = Source()
+        source.bind(to: mic)
+        let speech = Data(repeating: 2, count: 640)
+        for hold in [false, false, true, false, true] {
+            let before = try XCTUnwrap(source.tap)
+            XCTAssertTrue(before(Data(count: 638)).isEmpty)
+            if hold { mic.setHold(true) } else { mic.setMuted(true) }
+            XCTAssertNil(mic.captureGeneration)
+            let closed = try XCTUnwrap(source.tap)
+            if hold { mic.setHold(false) } else { mic.setMuted(false) }
+            XCTAssertEqual(source.events.suffix(5), ["mute", "mute", "remove", "install", "unmute"])
+            XCTAssertTrue(before(speech).isEmpty)
+            XCTAssertTrue(closed(speech).isEmpty)
+            XCTAssertEqual(source.tap?(speech).first?.bytes, speech)
+        }
+        XCTAssertEqual(source.installed.count, 6)
+    }
+
+    @MainActor func testLossDuringInstallCannotCommitAnObsoleteOpen() async throws {
+        let mic = VoiceCallMicrophone()
+        mic.setChannelReady(true)
+        let source = Source()
+        source.onInstall = { [weak source] in
+            source?.onInstall = nil
+            mic.setChannelReady(false)
+            mic.setChannelReady(true)
+        }
+        source.bind(to: mic)
+        let obsolete = try XCTUnwrap(source.tap)
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertEqual(source.muted, true)
+        await source.waitForCapture(mic)
+        XCTAssertTrue(obsolete(Data(count: 640)).isEmpty)
+        XCTAssertEqual(source.events, ["mute", "install", "mute", "remove", "install", "unmute"])
+    }
+
     @MainActor func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() async throws {
         let mic = VoiceCallMicrophone()
-        let initial = mic.resetInput()
         mic.setChannelReady(true)
-        let old = try XCTUnwrap(mic.captureGeneration(for: initial))
-        XCTAssertTrue(mic.append(Data(count: 638), generation: old).isEmpty)
-        let replacement = mic.resetInput()
-        XCTAssertNil(mic.captureGeneration(for: initial))
-        let fresh = try XCTUnwrap(mic.captureGeneration(for: replacement))
-        XCTAssertNotEqual(fresh, old)
-        XCTAssertTrue(mic.append(Data(count: 640), generation: old).isEmpty)
-        XCTAssertTrue(mic.append(Data(count: 2), generation: fresh).isEmpty)
+        let first = Source()
+        first.bind(to: mic)
+        let old = try XCTUnwrap(first.tap)
+        XCTAssertTrue(old(Data(count: 638)).isEmpty)
+        mic.resetInput()
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertNil(first.tap)
+        let replacement = Source()
+        replacement.bind(to: mic)
+        let fresh = try XCTUnwrap(replacement.tap)
+        XCTAssertTrue(old(Data(count: 640)).isEmpty)
+        XCTAssertTrue(fresh(Data(count: 2)).isEmpty)
         mic.setMuted(true)
-        let mutedInput = mic.resetInput()
+        let mutedInput = Source()
+        mutedInput.bind(to: mic)
         XCTAssertTrue(mic.localMuteIntent)
-        XCTAssertNil(mic.captureGeneration(for: mutedInput))
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertNil(mutedInput.tap)
         mic.setMuted(false)
-        XCTAssertNil(mic.captureGeneration(for: replacement))
-        XCTAssertNotNil(mic.captureGeneration(for: mutedInput))
+        XCTAssertTrue(fresh(Data(count: 640)).isEmpty)
+        XCTAssertEqual(mutedInput.tap?(Data(count: 640)).count, 1)
     }
 
     func testVoiceSetupAndHostGraceBudgets() {
@@ -800,6 +924,8 @@ final class VoiceCallChannelTests: XCTestCase {
             }
         }, stop: { XCTFail("Host ended the call") })
         channel.mute()
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var phases: [VoiceCallPhase] = []
         var ending: String?
@@ -823,7 +949,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(ending, "hangup")
     }
 
-    func testHostMuteDisagreementIsRateLimitedAndNeverClosesLocalInput() async {
+    @MainActor func testHostMuteDisagreementIsRateLimitedAndNeverClosesLocalInput() async {
         let link = Link { stdin, output in
             let mismatch = try Self.state("muted", muted: true)
             var decoder = VoiceCallFrame.Decoder()
@@ -852,11 +978,14 @@ final class VoiceCallChannelTests: XCTestCase {
         }
         let channel = VoiceCallChannel(callID: "id", version: "2",
                                        openLink: { _ in link }, stop: { XCTFail("Host ended the call") })
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var snapshots = 0
         for await event in channel.events {
             guard case .state(let state) = event else { continue }
             XCTAssertEqual(state.muted, true)
+            await source.waitForCapture(channel.microphone)
             XCTAssertFalse(channel.microphone.localMuteIntent)
             XCTAssertNotNil(channel.microphone.captureGeneration)
             snapshots += 1
@@ -889,6 +1018,8 @@ final class VoiceCallChannelTests: XCTestCase {
                 }
             }
         }, stop: {})
+        let source = Source()
+        source.bind(to: channel.microphone)
         await channel.start()
         var last: String?
         for await event in channel.events {

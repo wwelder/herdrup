@@ -94,7 +94,6 @@ final class LiveVoiceEngine {
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               engine.outputNode.inputFormat(forBus: 0).channelCount > 0,
-              let converter = PCM16k(from: inputFormat),
               let speaker = AVAudioFormat(standardFormatWithSampleRate: Double(speakerRate), channels: 1)
         else { throw CocoaError(.featureUnsupported) }
 
@@ -116,15 +115,6 @@ final class LiveVoiceEngine {
         }
 
         let (audio, sink) = AsyncStream<VoiceCallMicrophone.Chunk>.makeStream(bufferingPolicy: .bufferingNewest(10))
-        let tap = CallInputTap(converter: converter, microphone: channel.microphone, sink: sink)
-        // Only an active, attached call without user mute or hold can capture
-        // audible input. Delayed callbacks from closed intervals carry silence.
-        // Pre-mute speech delivered after a quick unmute is intentional speech
-        // captured with the mic open. Generations still discard queued PCM.
-        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
-                         format: inputFormat) { buffer, _ in
-            tap.append(buffer, level: inputLevel)
-        }
         micWriter = Task.detached {
             for await chunk in audio {
                 guard !Task.isCancelled else { return }
@@ -136,9 +126,31 @@ final class LiveVoiceEngine {
         // writes, on this same actor. resetInput unbinds it before teardown.
         input.isVoiceProcessingInputMuted = true
         try engine.start()
-        channel.microphone.bindSource { [weak input] policy in
-            input?.isVoiceProcessingInputMuted = policy.sourceMuted
-        }
+        let microphone = channel.microphone
+        microphone.bindSource(mute: { muted in
+            input.isVoiceProcessingInputMuted = muted
+        }, removeTap: {
+            input.removeTap(onBus: 0)
+        }, installTap: { [weak self, weak microphone] id in
+            // Fresh converter per tap. A delayed callback may still be using
+            // the previous converter when this one starts.
+            guard let converter = PCM16k(from: inputFormat) else {
+                // Avoid tearing down the graph reentrantly during bind.
+                Task { @MainActor [weak self, weak input] in
+                    guard let self, let input, self.engine?.inputNode === input else { return }
+                    self.onFailure?("Couldn't convert microphone audio.")
+                }
+                return false
+            }
+            input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
+                             format: inputFormat) { [weak microphone] buffer, _ in
+                guard let microphone, microphone.isCapturing(tapID: id) else { return }
+                inputLevel.publish(VoiceLevelRelay.rms(of: buffer))
+                guard let bytes = converter.convert(buffer) else { return }
+                for chunk in microphone.append(bytes, generation: id) { sink.yield(chunk) }
+            }
+            return true
+        })
         runningRoute = hardwareRoute(engine)
         updateRoute()
     }
@@ -227,7 +239,6 @@ final class LiveVoiceEngine {
         channel?.microphone.resetInput()
         micWriter.cancel()
         self.micWriter = nil
-        engine?.inputNode.removeTap(onBus: 0)
         mic.end()
     }
 
@@ -369,35 +380,5 @@ final class LiveVoiceEngine {
         } catch {
             onFailure?("Couldn't resume call audio. Check the microphone and audio output.")
         }
-    }
-}
-
-/// Only the serial input tap touches this converter. Reset its resampler
-/// history before accepting any samples from a new capture generation.
-private final class CallInputTap: @unchecked Sendable {
-    private let converter: PCM16k
-    private let microphone: VoiceCallMicrophone
-    private let sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation
-    private let inputID: UUID
-    private var generation: UUID?
-
-    @MainActor
-    init(converter: PCM16k, microphone: VoiceCallMicrophone,
-         sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation) {
-        self.converter = converter
-        self.microphone = microphone
-        self.sink = sink
-        inputID = microphone.resetInput()
-    }
-
-    func append(_ buffer: AVAudioPCMBuffer, level: VoiceLevelRelay) {
-        guard let current = microphone.captureGeneration(for: inputID) else { return }
-        if current != generation {
-            converter.reset()
-            generation = current
-        }
-        level.publish(VoiceLevelRelay.rms(of: buffer))
-        guard let bytes = converter.convert(buffer) else { return }
-        for chunk in microphone.append(bytes, generation: current) { sink.yield(chunk) }
     }
 }
