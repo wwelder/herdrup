@@ -133,6 +133,13 @@ final class GuestUploadResilienceTests: XCTestCase {
         }
         XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
         XCTAssertEqual(connector.sockets.count, 1)
+        // The deadline answers the call first, then closes the socket (RelayTransport's
+        // `end`), so the close can land just after the call returns: wait for it, as
+        // testCancellingAStreamClosesItsSocket does (main run 50185856293, Linux).
+        let deadline = Date().addingTimeInterval(2)
+        while !(connector.sockets.first?.closed ?? false), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertTrue(connector.sockets.first?.closed ?? false, "the stalled socket is closed")
     }
 
