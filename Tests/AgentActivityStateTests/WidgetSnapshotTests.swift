@@ -57,6 +57,14 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertTrue(snapshot.isReplaced(by: usage, from: "me@fleet:22", readAt: now.addingTimeInterval(60)))
         // An older answer never does.
         XCTAssertFalse(snapshot.isReplaced(by: usage, from: "me@fleet:22", readAt: now.addingTimeInterval(-1)))
+
+        // The other way round: the machine on screen saved its empty answer after the look
+        // at the machine with accounts began. That machine's usage still lands.
+        var empty = WidgetSnapshot(apm: 2, usage: [], pendingCards: nil, updatedAt: now)
+        empty.machine = "me@fleet:22"
+        XCTAssertTrue(empty.isReplaced(by: usage, from: "me@accounts:22#work", readAt: now.addingTimeInterval(-3)))
+        // An older empty answer from the same machine still loses to a newer one.
+        XCTAssertFalse(empty.isReplaced(by: [], from: "me@fleet:22", readAt: now.addingTimeInterval(-3)))
     }
 
     func testAnOlderBuildsSnapshotStillDecodes() throws {

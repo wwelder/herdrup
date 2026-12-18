@@ -1789,7 +1789,8 @@ struct TerminalHomeView: View {
     /// Canonical `host:port` key that scopes saved terminals to THIS connection (a terminal is a pane
     /// on one daemon). Empty only in the DEBUG mock, which has no real terminals.
     var hostKey: String = ""
-    /// `user@host:port#session`: where the home-screen widget's own refresh asks (WidgetRefresh).
+    /// `user@host:port#session`: where the home-screen widget's numbers come from, unless this
+    /// machine reports no account usage (`syncWidgets`).
     var widgetMachine: String = ""
     /// The herdr session this home shows (#347); nil is the default session.
     var session: String? = nil

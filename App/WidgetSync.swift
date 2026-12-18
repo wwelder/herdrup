@@ -5,7 +5,8 @@ import HerdrKit
 /// Keeps the home-screen widgets' snapshot (`WidgetSnapshot`) in step with the machine. Usage and
 /// APM are exactly one `accounts.list` answer (`MachineNumbers`) and the time it was read, whoever
 /// asked: the app's roster poll while it is open, or the widget's own refresh (`WidgetRefresh`)
-/// while it is not. Nothing from an earlier answer or another source is carried over, so the time
+/// while it is not. When the machine open in the app reports no account usage, the answer is
+/// another saved machine's that does (`updateUsage`), APM included. Nothing from an earlier answer or another source is carried over, so the time
 /// on the widget is the age of every number beside it. The card count is the Feed's
 /// (`update(pendingCards:byMachine:)`): it covers the machines the Feed reads, which one answer
 /// does not. While the app is closed the widget's refresh replaces the part of the machine it
@@ -13,13 +14,15 @@ import HerdrKit
 /// Each machine's count carries the time it was read, and an older reading never replaces it.
 ///
 /// The app and the widget extension both write, from different processes: every write runs
-/// under one file lock in the app group, and the answer read last wins.
+/// under one file lock in the app group, and the answer read last wins, but for the usage rule
+/// of `WidgetSnapshot.isReplaced`.
 /// Compiled into the app and the widget extension.
 @MainActor
 enum WidgetSync {
     /// One `accounts.list` answer from `machine` (`SessionChoice.widgetKey`), read at `readAt`.
-    /// Dropped if a newer answer is already saved, or, with `onlyFor`, if the snapshot has since
-    /// moved to another machine. Returns the snapshot as saved.
+    /// Dropped if `WidgetSnapshot.isReplaced` says so (a newer answer is saved, or this one
+    /// would empty the usage another machine reported), or, with `onlyFor`, if the snapshot has
+    /// since moved to another machine. Returns the snapshot as saved.
     @discardableResult
     static func update(_ numbers: MachineNumbers, readAt: Date, machine: String, onlyFor expected: String? = nil,
                        reload: Bool = true) -> WidgetSnapshot? {
@@ -51,14 +54,18 @@ enum WidgetSync {
     static func updateUsage(notFrom shown: String) async {
         guard Date().timeIntervalSince(lookedElsewhere) >= 2 * 60 else { return }
         lookedElsewhere = Date()
-        let current = WidgetSnapshot.load()?.machine?.split(separator: "#").first.map(String.init)
+        let parts = WidgetSnapshot.load()?.machine?.split(separator: "#", maxSplits: 1).map(String.init) ?? []
+        let current = parts.first
         let saved: [(host: SavedHost, creds: SSHCredentials)] = SavedHostsStore.shared.hosts.compactMap { host in
             SavedHostsStore.shared.credentials(for: host).map { (host, $0) }
         }.filter { SessionChoice.machineKey($0.creds) != shown }
         let first = saved.filter { SessionChoice.machineKey($0.creds) == current }
         for (host, var creds) in first + saved.filter({ SessionChoice.machineKey($0.creds) != current }) {
             guard let base = FleetClients.shared.client(for: host) else { continue }
-            creds.session = SessionChoice.remembered(for: creds)
+            // The widget's machine in the session it reads (as `WidgetRefresh` does), so its
+            // answer counts as the same machine's; any other in the one this device opens.
+            let isCurrent = SessionChoice.machineKey(creds) == current
+            creds.session = isCurrent ? parts.dropFirst().first : SessionChoice.remembered(for: creds)
             let started = Date()
             var numbers: MachineNumbers?
             do {
@@ -71,9 +78,14 @@ enum WidgetSync {
             } catch {
                 continue
             }
-            guard let numbers, !accountUsage(accounts: numbers.accounts).isEmpty else { continue }
-            update(numbers, readAt: started, machine: SessionChoice.widgetKey(creds))
-            return
+            guard let numbers else { continue }
+            let hasUsage = !accountUsage(accounts: numbers.accounts).isEmpty
+            // The widget's own machine reporting none any more is saved too, so the widget
+            // does not keep usage that is gone; the look goes on to the next machine.
+            if hasUsage || isCurrent {
+                update(numbers, readAt: started, machine: SessionChoice.widgetKey(creds))
+            }
+            if hasUsage { return }
         }
     }
     #endif
