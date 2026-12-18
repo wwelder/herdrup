@@ -173,6 +173,55 @@ final class VoiceCallTests: XCTestCase {
         _ = try await filtered.voiceCallStatus(callID: "gone")
     }
 
+    func testMalformedStartStopsOnlyTheAllocatedCallBeforeThrowing() async throws {
+        actor Host: VoiceCallTransport {
+            let supportsVoiceCalls = true
+            let result: String
+            private(set) var stops: [String] = []
+            init(_ result: String) { self.result = result }
+
+            func roundTrip(_ line: String) async throws -> String {
+                let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                switch request?["method"] as? String {
+                case "voice.call.start": return #"{"result":\#(result)}"#
+                case "voice.call.stop":
+                    let params = try XCTUnwrap(request?["params"] as? [String: String])
+                    stops.append(try XCTUnwrap(params["call_id"]))
+                    return #"{"result":{"call_id":"allocated","state":"ended"}}"#
+                default: throw TestFailure()
+                }
+            }
+
+            nonisolated func stream(_ line: String) -> AsyncThrowingStream<String, Error> {
+                XCTFail("Unexpected stream")
+                return AsyncThrowingStream { $0.finish() }
+            }
+
+            func voiceCallChannel(callID: String, version: String,
+                                  stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                XCTFail("Unexpected attachment")
+                throw TestFailure()
+            }
+        }
+
+        let start = #""call_id":"allocated","pane_id":"w1:p1","agent":"demo","port":47130,"state":"starting""#
+        for (result, expected) in [
+            ("{" + start + "}", ["allocated"]),
+            ("{" + start + #","attach":[123]}"#, ["allocated"]),
+            (#"{"call_id":"allocated","attach":[]}"#, ["allocated"]),
+            (#"{"call_id":""}"#, []),
+            (#"{"agent":"demo"}"#, [])
+        ] {
+            let host = Host(result)
+            do {
+                _ = try await HerdrClient(transport: host).voiceCallStart(target: "demo")
+                XCTFail("Accepted malformed start metadata")
+            } catch is DecodingError {}
+            let stopped = await host.stops
+            XCTAssertEqual(stopped, expected)
+        }
+    }
+
     func testVoiceErrorsKeepBusyData() async {
         let cases: [String: VoiceCallError] = [
             "voice_not_agy": .notAgy, "voice_needs_restart": .needsRestart, "voice_port_in_use": .portInUse,

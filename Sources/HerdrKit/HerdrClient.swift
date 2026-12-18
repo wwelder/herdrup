@@ -779,10 +779,32 @@ public actor HerdrClient {
         return try await serverCapabilities()?.voiceCall == true
     }
 
+    /// A successful start reserves the host even if the rest of the reply
+    /// is malformed. Keep its ID independently of the typed metadata.
+    private struct VoiceAllocation: Decodable {
+        let callID: String
+        let start: Result<VoiceCallStart, Error>
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: VoiceCallStart.CodingKeys.self)
+            callID = try values.decode(String.self, forKey: .callID)
+            guard !callID.isEmpty else {
+                throw DecodingError.dataCorruptedError(forKey: .callID, in: values, debugDescription: "Empty voice call ID")
+            }
+            start = Result { try VoiceCallStart(from: decoder) }
+        }
+    }
+
     /// Start a live call on this session. A caller attaches separately with the returned ID.
     public func voiceCallStart(target: String) async throws -> VoiceCallStart {
         guard canMakeVoiceCalls else { throw VoiceCallError.unsupported }
-        return try await call("voice.call.start", ["target": target], as: VoiceCallStart.self)
+        let allocation = try await call("voice.call.start", ["target": target], as: VoiceAllocation.self)
+        do {
+            return try allocation.start.get()
+        } catch {
+            _ = try? await voiceCallStop(callID: allocation.callID)
+            throw error
+        }
     }
 
     @discardableResult
