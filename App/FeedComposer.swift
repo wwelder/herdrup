@@ -52,13 +52,23 @@ struct FeedAttachment: Identifiable, Equatable {
     }
 }
 
-/// What the owner is writing to a card's agent, kept per card so that paging, switching
-/// between deciding and discussing, or an image still loading never moves it to another card.
+/// Images attached to one message, and how many are still loading: nothing is sent while one is.
+struct FeedAttached {
+    var images: [FeedAttachment] = []
+    var loading = 0
+    var ready: Bool { loading == 0 }
+}
+
+/// What the owner is writing about one card as it reads now (`FeedReaderView.draftKey`), so
+/// that paging, switching between deciding and discussing, a card rewritten under its id, or
+/// an image still loading never moves it to another question.
 struct FeedDraft {
     var text = ""
-    var images: [FeedAttachment] = []
+    var images = FeedAttached()
     /// Images attached to the answer (the decide bar).
-    var answerImages: [FeedAttachment] = []
+    var answerImages = FeedAttached()
+    /// A discussion message is on its way: not sent again meanwhile.
+    var sending = false
 }
 
 /// The thumbnails of what is attached, each with a remove button.
@@ -98,12 +108,12 @@ struct FeedAttachmentStrip: View {
 /// Attach images: Photos, Files, Paste (and ⌘V on a keyboard, when what is copied is an
 /// image). At most `FeedAttachment.maxCount`.
 struct FeedAttachButton: View {
-    @Binding var images: [FeedAttachment]
+    @Binding var attached: FeedAttached
     @State private var picked: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var problem: String?
 
-    private var room: Int { FeedAttachment.maxCount - images.count }
+    private var room: Int { FeedAttachment.maxCount - attached.images.count - attached.loading }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -140,9 +150,14 @@ struct FeedAttachButton: View {
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
+            let items = Array(items.prefix(room))
+            let attached = $attached   // this card's, wherever the owner is when it loads
+            attached.wrappedValue.loading += items.count
             Task {
-                for item in items.prefix(room) {
-                    if let data = try? await item.loadTransferable(type: Data.self) { append(data, name: "photo") }
+                for item in items {
+                    let data = try? await item.loadTransferable(type: Data.self)
+                    attached.wrappedValue.loading -= 1
+                    append(data, name: "photo", to: attached)
                 }
             }
         }
@@ -151,7 +166,7 @@ struct FeedAttachButton: View {
             for url in urls.prefix(room) {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) { append(data, name: url.lastPathComponent) }
+                append(try? Data(contentsOf: url), name: url.lastPathComponent, to: $attached)
             }
         }
         .alert("Couldn't attach", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
@@ -160,18 +175,26 @@ struct FeedAttachButton: View {
     }
 
     private func add(_ providers: [NSItemProvider]) async {
-        for provider in providers.prefix(room) where provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+        let images = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }.prefix(room)
+        let attached = $attached
+        attached.wrappedValue.loading += images.count
+        for provider in images {
             let data: Data? = await withCheckedContinuation { done in
                 _ = provider.loadDataRepresentation(for: .image) { data, _ in done.resume(returning: data) }
             }
-            if let data { append(data, name: provider.suggestedName ?? "pasted") }
+            attached.wrappedValue.loading -= 1
+            append(data, name: provider.suggestedName ?? "pasted", to: attached)
         }
     }
 
-    private func append(_ data: Data, name: String) {
-        guard images.count < FeedAttachment.maxCount else { return }
+    private func append(_ data: Data?, name: String, to attached: Binding<FeedAttached>) {
+        guard let data else {
+            problem = "An image could not be loaded, so it was not attached."
+            return
+        }
+        guard attached.wrappedValue.images.count < FeedAttachment.maxCount else { return }
         if let image = FeedAttachment.make(data, name: name) {
-            images.append(image)
+            attached.wrappedValue.images.append(image)
         } else {
             problem = "That isn't an image this device can attach."
         }
@@ -185,7 +208,6 @@ struct FeedDiscussBar: View {
     @ObservedObject private var store = FeedStore.shared
     /// This card's draft: a binding to it alone, so whatever finishes after paging lands here.
     @Binding var draft: FeedDraft
-    @State private var sending = false
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -195,9 +217,9 @@ struct FeedDiscussBar: View {
             Label(open ? "讨论 · 不作决定" : "继续补充 · Follow up", systemImage: "bubble.left.and.text.bubble.right")
                 .font(Typography.app(12, .semibold))
                 .foregroundStyle(Palette.brand)
-            FeedAttachmentStrip(images: $draft.images)
+            FeedAttachmentStrip(images: $draft.images.images)
             HStack(alignment: .bottom, spacing: 6) {
-                FeedAttachButton(images: $draft.images)
+                FeedAttachButton(attached: $draft.images)
                 TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $draft.text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
@@ -209,20 +231,22 @@ struct FeedDiscussBar: View {
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Palette.brand.opacity(0.5)))
                     .accessibilityIdentifier("feed-discuss-field")
                 Button {
-                    sending = true
-                    let (typed, images) = (draft.text, draft.images)
+                    let (typed, images) = (draft.text, draft.images.images)
+                    // The draft's own state, not the bar's: paging away and back, or switching
+                    // to Decide and back, can't send it twice.
                     let draft = $draft
+                    draft.wrappedValue.sending = true
                     Task {
                         if await store.discuss(entry, text: typed.trimmingCharacters(in: .whitespacesAndNewlines), images: images) {
                             // Only what went: what was written or attached meanwhile stays.
                             if draft.wrappedValue.text == typed { draft.wrappedValue.text = "" }
                             let sent = Set(images.map(\.id))
-                            draft.wrappedValue.images.removeAll { sent.contains($0.id) }
+                            draft.wrappedValue.images.images.removeAll { sent.contains($0.id) }
                         }
-                        sending = false
+                        draft.wrappedValue.sending = false
                     }
                 } label: {
-                    Image(systemName: sending ? "ellipsis" : "paperplane.fill")
+                    Image(systemName: draft.sending ? "ellipsis" : "paperplane.fill")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(Palette.ground)
                         .frame(width: 36, height: 36)
@@ -230,7 +254,7 @@ struct FeedDiscussBar: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(note.isEmpty || sending)
+                .disabled(note.isEmpty || draft.sending || !draft.images.ready)
                 .accessibilityLabel(open ? "Send to the agent" : "Send follow-up")
                 .accessibilityIdentifier("feed-discuss-send")
             }
@@ -248,14 +272,16 @@ struct FeedCreateSheet: View {
     @State private var source = "fleet"
     /// The machine it goes to (`SavedHost.id.uuidString`): a source is a publisher on one machine.
     @State private var machine: String? = FeedStore.shared.createHosts.first?.id.uuidString
-    @State private var images: [FeedAttachment] = []
+    @State private var images = FeedAttached()
     @State private var sending = false
 
     /// The orchestrators a card can go to; `fleet` first, the default.
     static let targets = ["fleet", "feature", "sre", "cherry-growth", "safety", "cherry-api", "content", "trading"]
 
     var body: some View {
-        let ready = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending
+        let options = Self.targets + store.sources(on: machine).filter { !Self.targets.contains($0) }.sorted()
+        let ready = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending && images.ready
+            && options.contains(source)
         NavigationStack {
             Form {
                 Section {
@@ -272,26 +298,27 @@ struct FeedCreateSheet: View {
                         }
                     }
                     Picker("Orchestrator", selection: $source) {
-                        ForEach(Self.targets + store.sources(on: machine).filter { !Self.targets.contains($0) }.sorted(), id: \.self) {
+                        ForEach(options, id: \.self) {
                             Text(verbatim: $0).tag($0)
                         }
                     }
                 }
                 Section("Images") {
-                    FeedAttachmentStrip(images: $images)
-                    FeedAttachButton(images: $images)
+                    FeedAttachmentStrip(images: $images.images)
+                    FeedAttachButton(attached: $images)
                 }
             }
             .navigationTitle("New card")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                // Once sent it goes on to the machine: no Cancel that would only look like one.
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(sending) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(sending ? "Sending…" : "Create") {
                         sending = true
                         Task {
                             let made = await store.create(machine: machine, source: source, title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                          body: bodyText, images: images)
+                                                          body: bodyText, images: images.images)
                             sending = false
                             if made { dismiss() }
                         }
@@ -300,6 +327,14 @@ struct FeedCreateSheet: View {
                     .disabled(!ready)
                     .accessibilityIdentifier("feed-create-send")
                 }
+            }
+            .interactiveDismissDisabled(sending)
+            // The machine picked is one that still serves the Feed, and the source one it offers.
+            .onChange(of: store.createHosts.map(\.id), initial: true) { _, hosts in
+                if machine.flatMap(UUID.init(uuidString:)).map(hosts.contains) != true { machine = hosts.first?.uuidString }
+            }
+            .onChange(of: machine) { _, now in
+                if !Self.targets.contains(source) && !store.sources(on: now).contains(source) { source = "fleet" }
             }
             .alert(Text(verbatim: store.failure?.title ?? ""),
                    isPresented: Binding(get: { store.failure != nil }, set: { if !$0 { store.failure = nil } })) {

@@ -131,12 +131,32 @@ final class FeedThreadTests: XCTestCase {
     func testNamesAreTheirBytesAndPrioritiesStayShowable() throws {
         // "café" composed and decomposed: two cards to herdr, so two threads here.
         let list = try entries([file("caf\u{E9}", #"{"title":"one"}"#), file("cafe\u{301}", #"{"title":"two"}"#)])
-        XCTAssertEqual(FeedThreads.threads(list, at: now).count, 2)
+        let two = FeedThreads.threads(list, at: now)
+        XCTAssertEqual(Set(two.map(\.id)).count, 2)   // two rows to SwiftUI and to a drag
+        // Two replies whose `re` differ only by normalization stay two steps.
+        let steps = [FeedStep(at: "2026-12-18T10:00:00Z", kind: "reply", re: "caf\u{E9}"),
+                     FeedStep(at: "2026-12-18T10:00:00Z", kind: "reply", re: "cafe\u{301}")]
+        let replied = try entries([file("q", #"{"title":"q"}"#, steps: steps)])
+        XCTAssertEqual(FeedThreads.threads(replied, at: now).first?.steps.count, 2)
         XCTAssertNotEqual(FeedThreads.exact("caf\u{E9}"), FeedThreads.exact("cafe\u{301}"))
         // A priority no badge can show (1e20 traps an Int) is no priority.
         let huge = try entries([file("a", #"{"title":"a","work":{"state":"moving","priority":1e20}}"#)])
         XCTAssertNil(huge[0].work?.priority)
         XCTAssertEqual(huge[0].work?.state, .moving)
+    }
+
+    func testRoundsWithOneDateGoByTheirAnswersAndTheLiveCardLast() throws {
+        let card = #"{"title":"t","date":"2026-12-17T09:00:00Z"}"#
+        // Listed newest first, all under one card date.
+        let list = try entries([
+            file("q-a/2", card, state: .done, reply: #"{"text":"two","at":"2026-12-17T11:00:00Z"}"#,
+                 question: FeedQuestion(id: "q-a", generation: "g2")),
+            file("q-a/1", card, state: .done, reply: #"{"text":"one","at":"2026-12-17T10:00:00Z"}"#,
+                 question: FeedQuestion(id: "q-a", generation: "g1")),
+        ])
+        let thread = try XCTUnwrap(FeedThreads.threads(list, at: now).first)
+        XCTAssertEqual(thread.head.cardID, "q-a/2")
+        XCTAssertEqual(thread.previous?.cardID, "q-a/1")
     }
 
     func testTheOwnersOrderHoldsUntilThePublisherAppliesIt() throws {

@@ -97,6 +97,12 @@ public struct FeedStep: Codable, Sendable, Hashable {
     }
 
     public var date: Date? { FeedCards.parseDate(at) }
+
+    /// The step by its bytes: two steps Swift's `==` takes for one (a `re` token composed or
+    /// decomposed) stay two.
+    var exact: String {
+        [at, kind, text ?? "\u{0}", by ?? "\u{0}", generation ?? "\u{0}", re ?? "\u{0}"].map(FeedThreads.exact).joined(separator: ".")
+    }
 }
 
 /// Something the owner said about a card without answering it (`feed.discuss`): written once
@@ -184,7 +190,8 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     /// The newest activity: what orders bucket 4.
     public let updatedAt: Date?
 
-    public var id: String { head.id }
+    /// The thread by the bytes of its machine, source and id (`key`), for lists and moves.
+    public var id: String { key }
     /// `machine|source/id` of the card itself: what its messages and order go by.
     public var key: String { FeedThreads.key(head) }
     /// How many questions the card has asked (rounds), each under its own generation.
@@ -199,8 +206,8 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     }
     /// The publisher's steps, the newest list (the head's) first in line.
     public var steps: [FeedStep] {
-        var seen = Set<FeedStep>()
-        return ([head] + members).flatMap { $0.history ?? [] }.filter { seen.insert($0).inserted }
+        var seen = Set<String>()
+        return ([head] + members).flatMap { $0.history ?? [] }.filter { seen.insert($0.exact).inserted }
     }
 }
 
@@ -266,8 +273,7 @@ public enum FeedThreads {
         // The owner's order counts while no card of its source says it applied it.
         let applied = applied(entries)
         let threads = firstSeen.map { key -> FeedThread in
-            // Rounds in the order they were asked; one not dated yet is the newest.
-            let members = groups[key]!.sorted { askedAt($0) ?? .distantFuture < askedAt($1) ?? .distantFuture }
+            let members = groups[key]!.sorted(by: roundOrder)
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
             let head = members.last { !$0.cardID.contains("/") } ?? members.last!
@@ -329,6 +335,16 @@ public enum FeedThreads {
             }
         }
         return result
+    }
+
+    /// Rounds in the order they were asked: by the card's date (one not dated yet is newest),
+    /// then by when each was answered (unanswered after), the live card last of all.
+    static func roundOrder(_ a: FeedEntry, _ b: FeedEntry) -> Bool {
+        func rank(_ e: FeedEntry) -> (Date, Date, Int) {
+            (askedAt(e) ?? .distantFuture, e.reply?.at ?? .distantFuture, e.cardID.contains("/") ? 0 : 1)
+        }
+        let (x, y) = (rank(a), rank(b))
+        return x.0 != y.0 ? x.0 < y.0 : x.1 != y.1 ? x.1 < y.1 : x.2 < y.2
     }
 
     /// When an entry's question was asked: the card's date.
@@ -399,25 +415,25 @@ extension FeedThread {
                                             text: entry.title, round: r)))
             }
             if let reply = entry.reply, let summary = entry.replySummary {
-                events.append((1, FeedEvent(id: "answered:" + entry.id, at: reply.at, kind: .answered, by: "owner",
+                events.append((1, FeedEvent(id: "answered:" + FeedThreads.exact(entry.id), at: reply.at, kind: .answered, by: "owner",
                                             text: summary, round: r)))
             }
             if let receipt = entry.receipt {
                 let done = entry.state != .failed
-                events.append((3, FeedEvent(id: "receipt:" + entry.id, at: receipt.date, kind: .receipt(done: done),
+                events.append((3, FeedEvent(id: "receipt:" + FeedThreads.exact(entry.id), at: receipt.date, kind: .receipt(done: done),
                                             by: receipt.by, text: receipt.text, round: r)))
             }
         }
         let replied = Set(steps.compactMap(\.re).map(FeedThreads.exact))
         for message in messages {
-            var event = FeedEvent(id: "message:" + message.message, at: message.date, kind: .message, by: "owner",
+            var event = FeedEvent(id: "message:" + FeedThreads.exact(message.message), at: message.date, kind: .message, by: "owner",
                                   text: message.text, round: round(message.generation))
             event.message = message
             event.answered = replied.contains(FeedThreads.exact(message.message))
             events.append((2, event))
         }
         for (index, step) in steps.enumerated() {
-            events.append((4, FeedEvent(id: "step:\(index):\(step.at):\(step.kind)", at: step.date,
+            events.append((4, FeedEvent(id: "step:\(index):" + step.exact, at: step.date,
                                         kind: step.re == nil ? .step(step.kind) : .reply, by: step.by,
                                         text: step.text ?? step.kind, round: round(step.generation))))
         }
