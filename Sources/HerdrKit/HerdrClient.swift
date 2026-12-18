@@ -792,7 +792,8 @@ public actor HerdrClient {
 
     /// All call control bypasses the shared SSH transport. Only stop is
     /// retried, once on transport failure. Never replay a start or a host
-    /// refusal. Two attempts at 15 s for SSH + 5 s for the RPC cap cleanup.
+    /// refusal. Each attempt has a 20 s overall cap, including the SSH
+    /// handshake and up to 12 s for the RPC. Stop takes at most 40 s.
     private func voiceControl<R: Decodable>(
         _ method: String, _ params: [String: String], as type: R.Type
     ) async throws -> R {

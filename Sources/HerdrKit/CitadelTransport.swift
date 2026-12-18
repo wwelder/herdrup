@@ -491,9 +491,9 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     func voiceControlRoundTrip(_ requestLine: String) async throws -> String {
         let command = try Self.bridgeCommand(for: requestLine, session: credentials.session)
         let link = try await backend.openVoiceLink(command, .dedicated)
-        // makeConnection has its own 15 s deadline. Only start the RPC
-        // clock after the handshake. A stuck close cannot hold the caller.
-        return try await SerialDeadlineQueue.race(timeout: 5) { [host = credentials.host] in
+        // Start the RPC clock after the SSH handshake. Leave headroom
+        // for the host's five-second stop confirmation and the return trip.
+        return try await SerialDeadlineQueue.race(timeout: 12) { [host = credentials.host] in
             let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
             let (output, sink) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
             let runner = Task {

@@ -646,8 +646,8 @@ final class VoiceCallChannelTests: XCTestCase {
         let start = ContinuousClock.now
         let confirmed = await channel.hangup()
         XCTAssertTrue(confirmed)
-        XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .seconds(5))
-        XCTAssertLessThan(ContinuousClock.now - start, .seconds(8))
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .seconds(12))
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(16))
         await fulfillment(of: [closed], timeout: 1)
         XCTAssertEqual(attempts.value, 2)
     }
