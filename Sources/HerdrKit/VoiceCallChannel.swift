@@ -36,7 +36,8 @@ public actor VoiceCallChannel {
     private var retry: Duration
     private var lastState = ContinuousClock.now
     private var attached = false
-    private var muted: Bool?
+    private var muted = false
+    private var pendingMute: Bool?
     private var hangingUp = false
     private var ended = false
 
@@ -72,7 +73,7 @@ public actor VoiceCallChannel {
     /// The host supplies silence while detached or muted. Drop live samples
     /// under backpressure instead of queuing seconds of stale audio.
     public func send(mic: Data) {
-        guard attached, !hangingUp, muted != true, !mic.isEmpty,
+        guard attached, !hangingUp, !muted, !mic.isEmpty,
               let frame = try? VoiceCallFrame(kind: .mic, payload: mic) else { return }
         stdin?.yield(ByteBuffer(bytes: frame.encoded()))
     }
@@ -83,6 +84,7 @@ public actor VoiceCallChannel {
     private func setMute(_ value: Bool) {
         guard !ended, !hangingUp else { return }
         muted = value
+        pendingMute = value
         if attached { control(value ? "mute" : "unmute") }
     }
 
@@ -95,9 +97,11 @@ public actor VoiceCallChannel {
         control("hangup")
         guard !ended else { return }
         heartbeat?.cancel()
-        heartbeat = Task { [weak self] in
+        // The sheet and engine can release their last references immediately
+        // after End. Keep this actor alive until the acknowledgement or timeout.
+        heartbeat = Task {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            await self?.stopViaAPI()
+            stopViaAPI()
         }
     }
 
@@ -119,7 +123,8 @@ public actor VoiceCallChannel {
               let frame = try? VoiceCallFrame(kind: .control, payload: data) else { return }
         // Unlike PCM a control must not be dropped. Re-apply mute on the
         // next attach, or use the stop RPC for a hangup.
-        if case .dropped = stdin.yield(ByteBuffer(bytes: frame.encoded())) { lost(generation) }
+        if case .enqueued = stdin.yield(ByteBuffer(bytes: frame.encoded())) { return }
+        lost(generation)
     }
 
     private func attach() {
@@ -173,16 +178,18 @@ public actor VoiceCallChannel {
                     if status.state == .ended { return finish(status.reason) }
                     guard !hangingUp else { continue }
                     lastState = .now
+                    if let remote = status.muted {
+                        if pendingMute == remote { pendingMute = nil }
+                        if pendingMute == nil { muted = remote }
+                    }
                     if !attached {
                         attached = true
                         deadline?.cancel()
                         deadline = nil
                         retry = timings.initialRetry
-                        if let muted, muted != status.muted {
-                            control(muted ? "mute" : "unmute")
+                        if let pendingMute {
+                            control(pendingMute ? "mute" : "unmute")
                             guard current == generation else { return }
-                        } else {
-                            muted = status.muted
                         }
                     }
                     output.yield(.state(status))

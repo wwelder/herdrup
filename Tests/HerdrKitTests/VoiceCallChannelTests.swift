@@ -132,6 +132,91 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(endings, ["connection_lost"])
     }
 
+    func testEndWhileDetachedUsesStopInsteadOfOpeningAnotherLink() async {
+        let stopped = expectation(description: "stop RPC")
+        stopped.assertForOverFulfill = true
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            Link { _, _ in throw TransportError.closedBeforeResponse }
+        }, stop: { stopped.fulfill() })
+        await channel.start()
+        var last: String?
+        for await event in channel.events {
+            if case .state(let state) = event, state.state == .reconnecting {
+                await channel.hangup()
+                await channel.hangup()
+            }
+            if case .ended(let reason) = event { last = reason }
+        }
+        XCTAssertEqual(last, "hangup")
+        await fulfillment(of: [stopped], timeout: 1)
+    }
+
+    func testCitadelUsesSessionAndOnlyStreamBudget() async throws {
+        var credentials = SSHCredentials(host: "box", username: "u", password: "p", remoteSocketPath: "")
+        credentials.session = "work"
+        let connection = SSHConnectionCore(credentials: credentials, hostKeyValidator: .acceptAnything(),
+                                           connectTimeoutNanoseconds: 1_000_000)
+        let backend = ExecBackend(
+            execute: { _ in XCTFail("Unexpected exec"); throw TransportError.closedBeforeResponse },
+            openLink: { _ in XCTFail("Unexpected open"); throw TransportError.closedBeforeResponse },
+            openStreamLink: { command in
+                XCTAssertEqual(command, CitadelTransport.herdrCommand(["voice-attach", "--call"],
+                                                                     payload: "id", session: "work"))
+                return Link { _, output in
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                }
+            })
+        let client = HerdrClient(transport: CitadelTransport(credentials: credentials, connection: connection,
+                                                              backend: backend))
+        let channel = try await client.voiceCallChannel(callID: "id", version: "2")
+        var events: [VoiceCallChannel.Event] = []
+        for await event in channel.events { events.append(event) }
+        XCTAssertEqual(events, [.ended("hangup")])
+        do {
+            _ = try await client.voiceCallChannel(callID: "can't", version: "2")
+            XCTFail("Expected unsafe call ID to be rejected before exec")
+        } catch TransportError.machineCommandFailed {}
+    }
+
+    func testMutedDuringReconnectIsSentBeforeFreshMic() async {
+        let count = Recorder()
+        let (ready, gate) = AsyncStream<Void>.makeStream()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            let attempt = count.increment()
+            return Link { stdin, output in
+                if attempt == 1 { return }
+                for await _ in ready {}
+                var decoder = VoiceCallFrame.Decoder()
+                for await chunk in stdin {
+                    for frame in try decoder.append(Data(chunk.readableBytesView)) {
+                        XCTAssertEqual(frame.kind, .control)
+                        let object = try JSONSerialization.jsonObject(with: frame.payload) as? [String: String]
+                        if object?["op"] == "hello" {
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                        } else {
+                            XCTAssertEqual(object?["op"], "mute")
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                            return
+                        }
+                    }
+                }
+            }
+        }, stop: {})
+        await channel.start()
+        var last: String?
+        for await event in channel.events {
+            if case .state(let state) = event {
+                if state.state == .reconnecting {
+                    await channel.mute()
+                    gate.finish()
+                }
+                await channel.send(mic: Data([1, 2]))
+            }
+            if case .ended(let reason) = event { last = reason }
+        }
+        XCTAssertEqual(last, "hangup")
+    }
+
     func testProtocolErrorClosesTheLink() async {
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
             Link { _, output in await output(.stdout(ByteBuffer(bytes: [0x41, 1, 0, 16, 0]))) }

@@ -62,7 +62,6 @@ public actor HerdrClient {
     private func decodeResult<R: Decodable>(_ line: String, as: R.Type) throws -> R {
         let data = Data(line.utf8)
         if let err = try? decoder.decode(ErrorEnvelope.self, from: data) {
-            if let voice = VoiceCallError(err.error, response: data) { throw voice }
             throw err.error
         }
         return try decoder.decode(ResultEnvelope<R>.self, from: data).result
@@ -74,9 +73,14 @@ public actor HerdrClient {
     ) async throws -> R {
         let line = try encodeRequest(method, params)
         let response = try await transport.roundTrip(line)
-        let result = try decodeResult(response, as: type)
-        record?(response, result)
-        return result
+        do {
+            let result = try decodeResult(response, as: type)
+            record?(response, result)
+            return result
+        } catch let error as APIError where method.hasPrefix("voice.call.") {
+            if let voice = VoiceCallError(error, response: Data(response.utf8)) { throw voice }
+            throw error
+        }
     }
 
     // MARK: - Commands
