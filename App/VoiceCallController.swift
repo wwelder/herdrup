@@ -22,6 +22,22 @@ struct VoiceCallTarget: Equatable {
     let model: ChatModel
     let canStart: Bool
 
+    /// The call is confirmed over, but agy may append voice_call_context
+    /// a little later. Keep each read on this call's model and client even
+    /// if the controller is already handling another call.
+    @MainActor func refreshAfterCall() {
+        let ended = ContinuousClock.now
+        for offset in [0, 2, 6] {
+            Task {
+                if offset > 0 {
+                    do { try await Task.sleep(until: ended + .seconds(offset), clock: .continuous) }
+                    catch { return }
+                }
+                await model.refresh(client: client)
+            }
+        }
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.identity == rhs.identity && lhs.client === rhs.client && lhs.model === rhs.model
             && lhs.canStart == rhs.canStart
@@ -165,6 +181,9 @@ final class VoiceCallController {
             case .state(let state): update(state)
             case .ended(let reason):
                 phase = .ended
+                // Don't wait for the final speaker buffer to finish playing
+                // before following the host's terminal event.
+                completeChannel(refreshTranscript: true)
                 await engine.drainPlayback()
                 guard session == token else { return } // local End or another call won
                 finish(endMessage(reason), reason: reason)
@@ -222,15 +241,11 @@ final class VoiceCallController {
     }
 
     private func finish(_ message: String, reason: String? = nil, refreshTranscript: Bool = true) {
-        let old = target
-        let link = channel
         session = UUID()
         phase = .ended
         endedReason = reason
-        poll?.cancel()
-        poll = nil
         engine.stop()
-        channel = nil
+        completeChannel(refreshTranscript: refreshTranscript)
         target = nil
         selected = nil
         destination = nil
@@ -240,13 +255,21 @@ final class VoiceCallController {
         muted = false
         userCaption = nil
         agentCaption = nil
-        show(message)
-        // Local teardown is immediate. End, remote EOF and protocol errors
-        // all observe the same acknowledgement or fallback stop result.
-        guard let link else { return }
+        // A fast failed stop can finish while the final audio is draining.
+        if notice != Self.unconfirmed { show(message) }
+    }
+
+    // Local teardown is immediate. End, remote EOF and protocol errors all
+    // observe the same acknowledgement or fallback stop result exactly once.
+    private func completeChannel(refreshTranscript: Bool) {
+        guard let link = channel else { return }
+        channel = nil
+        poll?.cancel()
+        poll = nil
+        let old = refreshTranscript ? target : nil
         Task {
             guard await link.hangup() else { return show(Self.unconfirmed) }
-            if refreshTranscript, let old { await old.model.refresh(client: old.client) }
+            old?.refreshAfterCall()
         }
     }
 
