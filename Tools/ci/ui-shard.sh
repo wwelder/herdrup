@@ -281,6 +281,42 @@ launch_receipt() {
   echo "::warning::$label: XCTest lost track of an app launch; simulator RunningBoard log in TestReceipts/$label-launch.log"
 }
 
+# Whether a failed round failed ONLY because XCTest lost track of app launches: at least one
+# failed case says "does not have a process ID" or "Failed to get background assertion",
+# and every failure message of every failed case is one of those, or "Testing was
+# canceled" when the round ran out of its budget (main run 50204289206: the one lost
+# launch cost ~2 min per case until the budget ran out). Any other failure (an assertion,
+# an app crash, a runner error) or an unreadable bundle answers no.
+launch_loss_only() {
+  local bundle="$1" timed_out="$2"
+  xcrun xcresulttool get test-results tests --path "$bundle" 2>/dev/null | python3 -c '
+import json, re, sys
+timed_out = sys.argv[1] == "1"
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+lost = re.compile(r"Application .* does not have a process ID|Failed to get background assertion for target app")
+seen = False
+def walk(node):
+    global seen
+    if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
+        messages = [c.get("name", "") for c in node.get("children", []) if c.get("nodeType") == "Failure Message"]
+        if not messages:
+            sys.exit(1)
+        for m in messages:
+            if lost.search(m):
+                seen = True
+            elif not (timed_out and m == "Testing was canceled"):
+                sys.exit(1)
+    for child in node.get("children", []):
+        walk(child)
+for node in data.get("testNodes", []):
+    walk(node)
+sys.exit(0 if seen else 1)
+' "$timed_out"
+}
+
 run_suite() {
   local label="$1" udid="$2" budget="$3"
   shift 3
@@ -307,7 +343,30 @@ run_suite() {
   [ "$status" -eq 0 ] && { require_passed_result "TestReceipts/$label-first.xcresult"; return; }
   stop_recording
   launch_receipt "$udid" "$label" "$started"
-  if [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; then
+  local timed_out=0
+  { [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; } && timed_out=1
+  # Orchestrator decision (2026-12-18): one infra retry of the round, ONLY when every failure
+  # is XCTest losing an app launch; never for an assertion failure or an app crash. The
+  # first attempt's log, result and RunningBoard log are kept as $label-lostlaunch*.
+  if [ -z "${LAUNCH_LOSS_RETRIED:-}" ] &&
+      launch_loss_only "TestReceipts/$label-first.xcresult" "$timed_out"; then
+    local bundle_id=
+    [ -f "$APP_UNDER_TEST/Info.plist" ] &&
+      bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_UNDER_TEST/Info.plist" 2>/dev/null)
+    echo "::warning::INFRA RETRY $label: every failure is XCTest losing an app launch; terminating the app, rebooting the simulator and rerunning the round once (first attempt and its RunningBoard log kept as $label-lostlaunch*)"
+    [ -n "${GITHUB_STEP_SUMMARY:-}" ] &&
+      echo "- **Infra retry:** \`$label\` rerun once after XCTest lost an app launch (\`does not have a process ID\` / \`Failed to get background assertion\`); first attempt in \`TestReceipts/$label-lostlaunch.*\`, its RunningBoard log in \`TestReceipts/$label-lostlaunch-runningboard.log\`." >>"$GITHUB_STEP_SUMMARY"
+    mv "TestReceipts/$label-first.log" "TestReceipts/$label-lostlaunch.log"
+    mv "TestReceipts/$label-first.xcresult" "TestReceipts/$label-lostlaunch.xcresult"
+    mv "TestReceipts/$label-launch.log" "TestReceipts/$label-lostlaunch-runningboard.log" 2>/dev/null || true
+    [ -n "$bundle_id" ] &&
+      { "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 1m xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true; }
+    "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 2m xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+    ready_devices="${ready_devices/ $udid / }"
+    LAUNCH_LOSS_RETRIED=1 run_suite "$label" "$udid" "$budget" "$@"
+    return
+  fi
+  if [ "$timed_out" -eq 1 ]; then
     # A timeout is a failure on its own evidence; a rerun would spend the budget again.
     echo "::error::$label exceeded its ${budget} budget; see TestReceipts/$label-first.log"
     return 1
