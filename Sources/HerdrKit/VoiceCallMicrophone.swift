@@ -41,6 +41,8 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
 
     var captureGeneration: UUID? { lock.withLock { generation } }
 
+    public var interruptionHold: Bool { lock.withLock { policy.interruptionHold } }
+
     var localMuteIntent: Bool { lock.withLock { policy.userMuted || policy.interruptionHold } }
 
     /// Bind only after the engine has started with the input physically muted.

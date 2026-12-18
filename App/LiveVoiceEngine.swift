@@ -10,12 +10,21 @@ final class LiveVoiceEngine {
     let mic = VoiceLevelMeter()
     let playback = VoiceLevelMeter()
     private(set) var route = "Speaker"
-    private(set) var interrupted = false
+    // Observe the actual capture policy through this single main-actor
+    // setter. A hold lasts through startup of the replacement graph.
+    private(set) var interrupted: Bool {
+        get {
+            access(keyPath: \.interrupted)
+            return channel?.microphone.interruptionHold ?? false
+        }
+        set {
+            withMutation(keyPath: \.interrupted) { channel?.setInterruptionHold(newValue) }
+        }
+    }
     private(set) var ownsAudioSession = false
-    var onHold: ((Bool) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    @ObservationIgnored private var channel: VoiceCallChannel?
+    private var channel: VoiceCallChannel?
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var player: AVAudioPlayerNode?
     @ObservationIgnored private var micWriter: Task<Void, Never>?
@@ -23,11 +32,12 @@ final class LiveVoiceEngine {
     @ObservationIgnored private var runningRoute: Route?
     @ObservationIgnored private var configuring = false
     @ObservationIgnored private var quietUntil = ContinuousClock.now
-    @ObservationIgnored private var recovery: Task<Void, Never>?
+    @ObservationIgnored private var routeCheck: Task<Void, Never>?
     @ObservationIgnored private var pendingRoute: Route.Reason?
     @ObservationIgnored private var rebuilds: [ContinuousClock.Instant] = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var speakerRate = 24_000
+    @ObservationIgnored private var pendingPlayback = Data()
     @ObservationIgnored private var queuedFrames = 0
 
     static func permission() async -> Bool {
@@ -77,7 +87,7 @@ final class LiveVoiceEngine {
     }
 
     private func prepare() throws {
-        guard let channel, !interrupted else { return }
+        guard let channel else { return }
         configuring = true
         defer {
             configuring = false
@@ -157,14 +167,30 @@ final class LiveVoiceEngine {
 
     func useSpeakerRate(_ rate: Int) {
         guard rate != speakerRate, (8_000...96_000).contains(rate) else { return }
+        // Pending samples belong to the previous format. A held call will
+        // build at the latest announced rate on interruption end.
+        pendingPlayback.removeAll()
         speakerRate = rate
-        requestRecovery()
+        recover()
     }
 
     func play(_ bytes: Data) {
-        guard !bytes.isEmpty, bytes.count.isMultiple(of: 2),
-              let player, engine?.isRunning == true, !interrupted,
-              player.outputFormat(forBus: 0).sampleRate == Double(speakerRate) else { return }
+        guard channel != nil, !bytes.isEmpty, bytes.count.isMultiple(of: 2),
+              bytes.count / 2 <= speakerRate else { return }
+        if !interrupted, !configuring, let player, engine?.isRunning == true,
+           player.outputFormat(forBus: 0).sampleRate == Double(speakerRate) {
+            schedule(bytes, on: player)
+            return
+        }
+        // Keep up to one second at the announced rate while the graph
+        // catches up, including a rate change during an interruption.
+        pendingPlayback.append(bytes)
+        let excess = pendingPlayback.count - 2 * speakerRate
+        if excess > 0 { pendingPlayback.removeFirst(excess) }
+        if !configuring { recover() }
+    }
+
+    private func schedule(_ bytes: Data, on player: AVAudioPlayerNode) {
         let count = bytes.count / 2
         // A normally paced burst never queues more than ~600 ms. Bound a
         // backlog after a stalled network or UI, so barge-in stays responsive.
@@ -213,7 +239,7 @@ final class LiveVoiceEngine {
         tearDownGraph()
         channel = nil
         rebuilds.removeAll()
-        interrupted = false
+        pendingPlayback.removeAll()
         speakerRate = 24_000
         route = "Speaker"
         if ownsAudioSession {
@@ -222,14 +248,14 @@ final class LiveVoiceEngine {
         }
     }
 
-    private func cancelRecovery() {
-        recovery?.cancel()
-        recovery = nil
+    private func cancelRouteCheck() {
+        routeCheck?.cancel()
+        routeCheck = nil
         pendingRoute = nil
     }
 
     private func stopObserving() {
-        cancelRecovery()
+        cancelRouteCheck()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
     }
@@ -270,30 +296,37 @@ final class LiveVoiceEngine {
     }
 
     private func handle(_ note: Notification) {
-        guard channel != nil else { return }
+        guard let channel, !observers.isEmpty else { return }
+        if configuring {
+            // A synchronous session notification must not tear down a
+            // half-built graph. Recheck it as soon as startup returns.
+            Task { @MainActor [weak self] in
+                guard let self, self.channel === channel else { return }
+                self.handle(note)
+            }
+            return
+        }
         switch note.name {
         case AVAudioSession.interruptionNotification:
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if kind == .began {
                 interrupted = true
-                onHold?(true)
-                cancelRecovery()
+                cancelRouteCheck()
                 tearDownGraph()
             } else if kind == .ended, interrupted {
-                interrupted = false
-                requestRecovery()
+                recover(resuming: true)
             }
         case AVAudioSession.mediaServicesWereResetNotification:
             // A reset during an interruption leaves recovery to its end.
-            requestRecovery()
+            recover()
         case AVAudioSession.routeChangeNotification:
             updateRoute()
             let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            requestRecovery(for: Self.reason(raw))
+            requestRouteCheck(for: Self.reason(raw))
         case .AVAudioEngineConfigurationChange:
             guard let changed = note.object as? AVAudioEngine, changed === engine else { return }
-            requestRecovery(for: .routeConfigurationChange)
+            requestRouteCheck(for: .routeConfigurationChange)
         default: break
         }
     }
@@ -326,45 +359,40 @@ final class LiveVoiceEngine {
                                    ownConfiguration: configuring || .now < quietUntil)
     }
 
-    // A nil reason is a required rebuild (media reset, interruption end or
-    // new host rate). Route events can only request a settled hardware check.
-    // Keep a single deadline even under continuous notifications.
-    private func requestRecovery(for reason: Route.Reason? = nil) {
-        guard channel != nil, !interrupted, !configuring else { return }
+    // Only optional checks debounce device changes and wait for the
+    // configuration window. A stopped graph always needs immediate action.
+    private func requestRouteCheck(for reason: Route.Reason) {
+        guard !interrupted else { return }
+        guard engine?.isRunning == true else { return recover() }
         let now = ContinuousClock.now
         var check = reason
-        if let reason, !requiresRebuild(reason) {
-            // Don't lose a real hardware stop during startup. Check again
-            // after our own notifications have settled, without muting.
+        if !requiresRebuild(reason) {
             guard now < quietUntil else { return }
-            // Discard every reason from our own configuration window.
-            // Otherwise an earlier availability notification can make a
-            // subsequent speaker override look like a user device switch.
+            // Discard startup port changes, but check hardware after settling.
             check = .routeConfigurationChange
         }
-        if recovery != nil {
-            if check == nil || (pendingRoute != nil && check?.deviceSwitch == true) {
-                pendingRoute = check
-            }
+        if routeCheck != nil {
+            if check.deviceSwitch { pendingRoute = check }
             return
         }
         pendingRoute = check
         let earliest = rebuilds.last.map { $0 + .seconds(1) } ?? now
-        let deadline = reason == nil ? earliest : max(earliest, quietUntil, now + .milliseconds(150))
-        if deadline <= now { return recover() }
-        recovery = Task { [weak self] in
+        let deadline = max(earliest, quietUntil, now + .milliseconds(150))
+        routeCheck = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            guard !Task.isCancelled else { return }
-            self?.recover()
+            guard !Task.isCancelled, let self, let reason = self.pendingRoute else { return }
+            self.pendingRoute = nil
+            self.routeCheck = nil
+            if self.requiresRebuild(reason) { self.recover() }
         }
     }
 
-    private func recover() {
-        let reason = pendingRoute
-        pendingRoute = nil
-        recovery = nil
-        guard channel != nil, !interrupted else { return }
-        if let reason, !requiresRebuild(reason) { return }
+    // Interruption end, media reset, a new speaker rate and a stopped
+    // engine all preempt any optional check. A reset or rate change during
+    // an interruption is covered by the mandatory rebuild at its end.
+    private func recover(resuming: Bool = false) {
+        guard channel != nil, resuming || !interrupted else { return }
+        cancelRouteCheck()
         // A driver that keeps stopping even fresh graphs must not run
         // an unending rebuild loop. Fail through normal call cleanup.
         let now = ContinuousClock.now
@@ -376,7 +404,11 @@ final class LiveVoiceEngine {
         rebuilds.append(now)
         do {
             try prepare()
-            onHold?(false)
+            if resuming { interrupted = false }
+            if !pendingPlayback.isEmpty, let player {
+                schedule(pendingPlayback, on: player)
+                pendingPlayback.removeAll()
+            }
         } catch {
             onFailure?("Couldn't resume call audio. Check the microphone and audio output.")
         }

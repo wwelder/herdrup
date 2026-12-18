@@ -26,11 +26,11 @@ final class VoiceAudioRouteTests: XCTestCase {
         }
     }
 
-    func testStoppedEngineOrEitherFormatChangeRequiresRecoveryOutsideConfiguration() {
+    func testStoppedEngineAlwaysRequiresRecoveryAndFormatChangesWaitForConfiguration() {
         for reason in Route.Reason.allCases {
             for own in [true, false] {
-                XCTAssertEqual(Route.shouldRebuild(reason: reason, engineRunning: false, previous: running,
-                                                   current: nil, ownConfiguration: own), !own)
+                XCTAssertTrue(Route.shouldRebuild(reason: reason, engineRunning: false, previous: running,
+                                                  current: nil, ownConfiguration: own))
                 for current in [Route(input: 16, output: 48, inputs: ["mic"], outputs: ["speaker"]),
                                 Route(input: 48, output: 24, inputs: ["mic"], outputs: ["speaker"])] {
                     XCTAssertEqual(Route.shouldRebuild(reason: reason, engineRunning: true, previous: running,

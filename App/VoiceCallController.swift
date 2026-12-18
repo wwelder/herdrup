@@ -72,9 +72,10 @@ final class VoiceCallController {
 
     var active: Bool { destination != nil }
     var showingPanel: Bool { active && expanded }
+    var micOff: Bool { muted || engine.interrupted }
     var displayPhase: VoiceCallPhase {
         if phase == .reconnecting || phase == .ended { return phase }
-        return muted || engine.interrupted ? .muted : phase
+        return micOff ? .muted : phase
     }
 
     // A late start can allocate a host after local End. Retain its last
@@ -94,7 +95,6 @@ final class VoiceCallController {
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var hostStart: UInt64?
     @ObservationIgnored private var toast: Task<Void, Never>?
-    @ObservationIgnored private var held = false
 
     func start(_ target: VoiceCallTarget, name: String) {
         guard !active, target.canStart else { return }
@@ -177,7 +177,6 @@ final class VoiceCallController {
             return
         }
         channel = link
-        engine.onHold = { [weak self] hold in self?.hold(hold) }
         engine.onFailure = { [weak self] message in self?.hangup(message: message) }
         do {
             // A toggle can also land while awaiting the channel.
@@ -222,15 +221,11 @@ final class VoiceCallController {
     }
 
     func toggleMute() {
-        guard active, phase != .ended, !held else { return }
+        // A hold silences capture independently. Remember the user's choice
+        // even if this tap arrives while audio is recovering.
+        guard active, phase != .ended else { return }
         muted.toggle()
         applyMute()
-    }
-
-    private func hold(_ value: Bool) {
-        guard held != value else { return }
-        held = value
-        channel?.setInterruptionHold(value)
     }
 
     private func applyMute() {
@@ -272,7 +267,6 @@ final class VoiceCallController {
         destination = nil
         expanded = false
         activity = []
-        held = false
         muted = false
         userCaption = nil
         agentCaption = nil

@@ -29,8 +29,8 @@ public struct VoiceAudioRoute<Format: Equatable>: Equatable {
     /// notifications. The reason alone is never enough to drop a live tap.
     public static func shouldRebuild(reason: Reason, engineRunning: Bool, previous: Self?,
                                      current: Self?, ownConfiguration: Bool) -> Bool {
-        guard !ownConfiguration else { return false }
         guard engineRunning else { return true }
+        guard !ownConfiguration else { return false }
         guard let previous, let current else { return false }
         if previous.input != current.input || previous.output != current.output { return true }
         return reason.deviceSwitch && (previous.inputs != current.inputs || previous.outputs != current.outputs)

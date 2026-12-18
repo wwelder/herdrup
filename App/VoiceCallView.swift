@@ -65,7 +65,7 @@ struct VoiceCallLayout: ViewModifier {
     }
 
     private var returnBanner: some View {
-        let off = call.muted || call.engine.interrupted
+        let off = call.micOff
         return HStack(spacing: 4) {
             Button {
                 returnToGram()
@@ -87,8 +87,8 @@ struct VoiceCallLayout: ViewModifier {
                 Image(systemName: off ? "mic.slash.fill" : "mic.fill")
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .disabled(call.engine.interrupted || call.phase == .ended)
-            .accessibilityLabel(off ? "Unmute" : "Mute")
+            .disabled(call.phase == .ended)
+            .accessibilityLabel(call.muted ? "Unmute" : "Mute")
             .accessibilityIdentifier("gram-call-banner-mute")
             Button { call.hangup() } label: {
                 Image(systemName: "phone.down.fill").foregroundStyle(Palette.died)
@@ -442,12 +442,12 @@ private struct VoiceCallPanel: View {
 
     private func controls(small: Bool) -> some View {
         let size: CGFloat = small ? 50 : 58
-        let off = call.muted || call.engine.interrupted
+        let off = call.micOff
         return HStack(spacing: 4) {
             Button { call.toggleMute() } label: {
-                control(off ? "Unmute" : "Mute", symbol: off ? "mic.slash.fill" : "mic", size: size, selected: off)
+                control(call.muted ? "Unmute" : "Mute", symbol: off ? "mic.slash.fill" : "mic", size: size, selected: off)
             }
-            .disabled(call.engine.interrupted)
+            .disabled(call.phase == .ended)
             VStack(spacing: 6) {
                 VoiceRoutePicker()
                     .frame(width: size, height: size)
