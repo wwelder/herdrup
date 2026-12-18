@@ -44,6 +44,9 @@ cases = {
     report("RhizomePoster-1.000.ips", ips("RhizomePoster", 7)): "listed",
     host("MobileCal-1.ips", ips("MobileCal", 7)): "listed",   # it wrote to the system folder
     report("MobileCal-mac.ips", ips("MobileCal", 1)): "red",
+    report("chronod-1.ips", ips("chronod", 7)): "listed",
+    report("chronod-mac.ips", ips("chronod", 1)): "red",
+    report("HerdrWidgets-1.ips", ips("HerdrWidgets", 7)): "red",   # the app's own extension
     report("cfprefsd-host.ips", ips("cfprefsd", 1)): "red",          # the host's own one
     report("logd-host.ips", ips("logd", 1)): "red",
     host("ExcUserFault_nsattributedstringagent-1.ips", json.dumps({"is_simulated": 1, "app_name": "nsattributedstringagent", "platform": 1, "bug_type": "309", "os_version": "macOS 27.0.1 (26A434)"}) + "\n{}\n"): "listed",
