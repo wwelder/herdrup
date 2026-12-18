@@ -12,6 +12,12 @@ for file in CommandLine.arguments.dropFirst() {
     let tree = Parser.parse(source: try String(contentsOfFile: file, encoding: .utf8))
     let locations = SourceLocationConverter(fileName: file, tree: tree)
 
+    func scanFileScope(_ statements: CodeBlockItemListSyntax) {
+        for statement in statements {
+            if let decl = statement.item.as(DeclSyntax.self) { scan(decl, in: "") }
+        }
+    }
+
     func scan(_ decl: DeclSyntax, in scope: String) {
         func record(_ kind: String, _ name: String) {
             let line = decl.startLocation(converter: locations).line
@@ -27,6 +33,8 @@ for file in CommandLine.arguments.dropFirst() {
             for clause in conditional.clauses {
                 if let members = clause.elements?.as(MemberBlockItemListSyntax.self) {
                     for member in members { scan(member.decl, in: scope) }
+                } else if let statements = clause.elements?.as(CodeBlockItemListSyntax.self) {
+                    scanFileScope(statements)
                 }
             }
         } else if let ext = decl.as(ExtensionDeclSyntax.self) {
@@ -50,8 +58,6 @@ for file in CommandLine.arguments.dropFirst() {
         }
     }
 
-    for statement in tree.statements {
-        if let decl = statement.item.as(DeclSyntax.self) { scan(decl, in: "") }
-    }
+    scanFileScope(tree.statements)
 }
 exit(failed ? 1 : 0)
