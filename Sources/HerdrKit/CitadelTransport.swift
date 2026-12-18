@@ -516,9 +516,7 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     func voiceCallChannel(callID: String, version: String,
                           stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
         guard supportsVoiceCalls else { throw VoiceCallError.unsupported }
-        guard !callID.isEmpty, Self.isShellLiteral(callID), !callID.utf8.contains(0) else {
-            throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
-        }
+        try VoiceCallID.validate(callID)
         let command = Self.herdrCommand(["voice-attach", "--call"], payload: callID, session: credentials.session)
         return VoiceCallChannel(callID: callID, version: version, openLink: { [backend] path in
             try await backend.openVoiceLink(command, path)

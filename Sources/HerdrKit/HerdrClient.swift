@@ -783,8 +783,8 @@ public actor HerdrClient {
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: VoiceCallStart.CodingKeys.self)
             callID = try values.decode(String.self, forKey: .callID)
-            guard !callID.isEmpty else {
-                throw DecodingError.dataCorruptedError(forKey: .callID, in: values, debugDescription: "Empty voice call ID")
+            guard VoiceCallID.isValid(callID) else {
+                throw DecodingError.dataCorruptedError(forKey: .callID, in: values, debugDescription: "Invalid voice call ID")
             }
             start = Result { try VoiceCallStart(from: decoder) }
         }
@@ -799,6 +799,7 @@ public actor HerdrClient {
     ) async throws -> R {
         guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
         else { throw VoiceCallError.unsupported }
+        if let id = params["call_id"] { try VoiceCallID.validate(id) }
         let line = try encodeRequest(method, params)
         var retry = method == "voice.call.stop"
         while true {

@@ -620,10 +620,13 @@ final class VoiceCallChannelTests: XCTestCase {
         guard case .state(let state) = events.first else { return XCTFail("Missing reconnect") }
         XCTAssertEqual(state.state, .reconnecting)
         XCTAssertEqual(events.last, .ended("hangup"))
-        do {
-            _ = try await client.voiceCallChannel(callID: "can't", version: "2")
-            XCTFail("Expected unsafe call ID to be rejected before exec")
-        } catch TransportError.machineCommandFailed {}
+        for id in ["can't", "a.b", "空", String(repeating: "x", count: 65)] {
+            do {
+                _ = try await client.voiceCallChannel(callID: id, version: "2")
+                XCTFail("Expected invalid call ID to be rejected before exec")
+            } catch TransportError.machineCommandFailed {}
+        }
+        XCTAssertEqual(attempts.value, 2)
     }
 
     private func voiceClient(open: @escaping @Sendable (String, VoiceCallChannel.LinkPath) async throws -> RequestChannelLink) -> HerdrClient {
@@ -906,7 +909,7 @@ final class VoiceCallChannelTests: XCTestCase {
         let cases = [
             (Data([0x41, 1, 0, 16, 0]), "error:invalid voice frame"),
             (try VoiceCallFrame(kind: .state, payload: wrongID).encoded(), "error:wrong call"),
-            (try VoiceCallFrame(kind: .mic, payload: Data()).encoded(), "error:unexpected voice frame"),
+            (try VoiceCallFrame(kind: .mic, payload: Data(count: 2)).encoded(), "error:unexpected voice frame"),
             (try VoiceCallFrame(kind: .control, payload: Data()).encoded(), "error:unexpected voice frame")
         ]
         for (index, pair) in cases.enumerated() {

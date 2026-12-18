@@ -38,10 +38,23 @@ final class VoiceCallTests: XCTestCase {
             XCTAssertEqual($0 as? VoiceCallFrame.Failure, .oversized)
         }
         XCTAssertThrowsError(try VoiceCallFrame(kind: .state, payload: Data(count: 1_048_577)))
-        XCTAssertNoThrow(try VoiceCallFrame(kind: .mic, payload: Data(count: 65_536)))
-        XCTAssertThrowsError(try VoiceCallFrame(kind: .mic, payload: Data(count: 65_537)))
+        for size in [2, 640, 3_200] {
+            XCTAssertNoThrow(try VoiceCallFrame(kind: .mic, payload: Data(count: size)))
+        }
+        for size in [0, 1, 3_199, 3_201, 3_202, 65_536] {
+            XCTAssertThrowsError(try VoiceCallFrame(kind: .mic, payload: Data(count: size)))
+        }
         var mic = VoiceCallFrame.Decoder()
-        XCTAssertThrowsError(try mic.append(Data([0x4D, 1, 0, 1, 0])))
+        XCTAssertThrowsError(try mic.append(Data([0x4D, 0x82, 0x0C, 0, 0]))) // 3,202
+    }
+
+    func testCallIDUsesOnlyHostASCIIAlphabetAndLength() {
+        for id in ["a", "AZaz09_-", String(repeating: "X", count: 64)] {
+            XCTAssertTrue(VoiceCallID.isValid(id))
+        }
+        for id in ["", "a b", "x.y", "a/b", "é", "０", "x\n", "a\0b", String(repeating: "X", count: 65)] {
+            XCTAssertFalse(VoiceCallID.isValid(id))
+        }
     }
 
     func testStateAndShortEndFrame() throws {
@@ -229,6 +242,7 @@ final class VoiceCallTests: XCTestCase {
             ("{" + start + #","attach":[123]}"#, ["allocated"]),
             (#"{"call_id":"allocated","attach":[]}"#, ["allocated"]),
             (#"{"call_id":""}"#, []),
+            (#"{"call_id":"bad/id"}"#, []),
             (#"{"agent":"demo"}"#, [])
         ] {
             let host = Host(result)

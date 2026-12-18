@@ -1,6 +1,24 @@
 import Foundation
 import NIOCore
 
+/// Keep API controls and the SSH attachment on the host's validate_id contract.
+enum VoiceCallID {
+    static func isValid(_ id: String) -> Bool {
+        (1...64).contains(id.utf8.count) && id.utf8.allSatisfy { byte in
+            switch byte {
+            case 65...90, 97...122, 48...57, 95, 45: return true // A-Z a-z 0-9 _ -
+            default: return false
+            }
+        }
+    }
+
+    static func validate(_ id: String) throws {
+        guard isValid(id) else {
+            throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
+        }
+    }
+}
+
 public enum VoiceCallPhase: String, Codable, Sendable {
     case starting, listening, speaking, thinking, muted, reconnecting, ended, unknown
 
@@ -131,12 +149,12 @@ public struct VoiceCallFrame: Equatable, Sendable {
     public enum Kind: UInt8, Sendable {
         case mic = 0x4D, control = 0x43, audio = 0x41, state = 0x53, pong = 0x50
     }
-    public enum Failure: Error, Equatable { case oversized, invalidKind }
+    public enum Failure: Error, Equatable { case oversized, invalidKind, invalidMicLength }
 
     public let kind: Kind
     public let payload: Data
     public static let maximumLength = 1 << 20
-    public static let maximumMicLength = 64 << 10
+    public static let maximumMicLength = 3_200
 
     public init(kind: Kind, payload: Data) throws {
         try Self.check(kind, payload.count)
@@ -146,6 +164,7 @@ public struct VoiceCallFrame: Equatable, Sendable {
 
     private static func check(_ kind: Kind, _ size: Int) throws {
         guard size <= (kind == .mic ? maximumMicLength : maximumLength) else { throw Failure.oversized }
+        if kind == .mic, size == 0 || !size.isMultiple(of: 2) { throw Failure.invalidMicLength }
     }
 
     public func encoded() -> Data {
