@@ -99,7 +99,10 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   it (调整优先级 in its menu) or use Move up / Move down, among the cards of its own machine and
   source. The order is set over the one shown, so a change made on another device is never
   lost; it holds until the publisher renumbers its cards. On a herdr that keeps requests
-  (`feed.create`), + New card asks one of the machine's sources to take something on.
+  (`feed.create`), + New card asks one of the machine's sources to take something on. On a
+  herdr that takes the owner's images (`feed.upload_chunk`), an answer, a discussion message
+  and a new card can carry up to four images (Photos, Files or Paste); they show in the card's
+  history beside what they came with.
 - **omp Chat view** — an omp agent's page opens as a conversation read from its session file:
   your prompts as bubbles, its replies in rendered markdown, its thinking and tool steps folded
   into one expandable line, notes, the current checklist and questions you answer with a tap

@@ -497,6 +497,7 @@ public actor HerdrClient {
         let source: String
         let title: String
         let body: String
+        let images: [FeedImageRef]?
     }
 
     private struct FeedCreated: Decodable {
@@ -506,9 +507,11 @@ public actor HerdrClient {
     /// Asks `source` to take something on (`feed.create`, "+ New card"). herdr keeps the
     /// request; the source answers it with a card of its own.
     @discardableResult
-    public func feedCreate(source: String, title: String, body: String) async throws -> FeedRequest {
+    public func feedCreate(source: String, title: String, body: String,
+                           images: [FeedImageRef] = []) async throws -> FeedRequest {
         do {
-            return try await call("feed.create", FeedCreateParams(source: source, title: title, body: body),
+            return try await call("feed.create", FeedCreateParams(source: source, title: title, body: body,
+                                                                  images: images.isEmpty ? nil : images),
                                   as: FeedCreated.self).request
         } catch let error as APIError where Self.isUnknownMethod(error, "feed.create") {
             throw FeedFeatureError.unsupported("feed.create")
@@ -520,6 +523,51 @@ public actor HerdrClient {
         let id: String
         let text: String
         let generation: String?
+        let images: [FeedImageRef]?
+    }
+
+    /// An image the owner staged with `feedUploadImage`, and its file's name, for an answer,
+    /// a message or a request. Left out when there are none, so an older herdr never sees it.
+    public struct FeedImageRef: Encodable, Sendable, Equatable {
+        public let uploadID: String
+        public let name: String
+        public init(uploadID: String, name: String) { (self.uploadID, self.name) = (uploadID, name) }
+        enum CodingKeys: String, CodingKey {
+            case uploadID = "upload_id"
+            case name
+        }
+    }
+
+    /// Stages an image for an answer, a message or a request (`feed.upload_chunk`) and
+    /// returns its upload id. THROWS `FeedFeatureError.unsupported` on a herdr that takes no
+    /// owner images, before anything is sent with them, so an image is never dropped unseen.
+    public func feedUploadImage(_ data: Data) async throws -> String {
+        guard !data.isEmpty, data.count <= Int(FeedImage.maxBytes) else { throw FeedImageError.invalid }
+        let uploadID = Self.mintUploadID()
+        let size = min(transport.gramUploadChunkBytes, Self.gramMaxChunkBytes)
+        var offset = 0
+        while offset < data.count {
+            let chunk = data[data.startIndex + offset ..< data.startIndex + min(offset + size, data.count)]
+            do {
+                try await gramUploadChunk(uploadID: uploadID, offset: UInt64(offset), dataBase64: chunk.base64EncodedString(),
+                                          method: "feed.upload_chunk")
+            } catch let error as APIError where Self.isUnknownMethod(error, "feed.upload_chunk") {
+                throw FeedFeatureError.unsupported("feed.upload_chunk")
+            }
+            offset += chunk.count
+        }
+        return uploadID
+    }
+
+    private struct FeedUploadDiscardParams: Encodable {
+        let uploadID: String
+        enum CodingKeys: String, CodingKey { case uploadID = "upload_id" }
+    }
+
+    /// Drops an image staged for something that was not sent (`feed.upload_discard`). Best
+    /// effort: herdr removes an upload left for an hour anyway.
+    public func feedDiscardUpload(_ uploadID: String) async {
+        _ = try? await call("feed.upload_discard", FeedUploadDiscardParams(uploadID: uploadID), as: JSONNull.self)
     }
 
     private struct FeedDiscussResult: Decodable {
@@ -530,9 +578,11 @@ public actor HerdrClient {
     /// card still open, or a follow-up on one answered or done. The card, its answer and its
     /// state stay as they are. Returns the message as herdr kept it, when it says.
     @discardableResult
-    public func feedDiscuss(source: String, id: String, text: String, generation: String?) async throws -> FeedMessage? {
+    public func feedDiscuss(source: String, id: String, text: String, generation: String?,
+                            images: [FeedImageRef] = []) async throws -> FeedMessage? {
         do {
-            return try await call("feed.discuss", FeedDiscussParams(source: source, id: id, text: text, generation: generation),
+            return try await call("feed.discuss", FeedDiscussParams(source: source, id: id, text: text, generation: generation,
+                                                                    images: images.isEmpty ? nil : images),
                                   as: FeedDiscussResult.self).message
         } catch let error as APIError where Self.isUnknownMethod(error, "feed.discuss") {
             throw FeedFeatureError.unsupported("feed.discuss")
@@ -553,6 +603,8 @@ public actor HerdrClient {
         let id: String
         let sha256: String
         let offset: UInt64
+        /// For an image the owner sent: the answer's, message's or request's token.
+        let token: String?
     }
 
     private struct FeedImageChunk: Decodable {
@@ -567,7 +619,13 @@ public actor HerdrClient {
 
     /// An image of a card's question from its machine (`feed.image`), in chunks of at most
     /// 512 KiB, and only when the bytes are the size the card lists and hash to its sha256.
-    public func feedImage(_ image: FeedImage, of entry: FeedEntry) async throws -> Data {
+    public func feedImage(_ image: FeedImage, of entry: FeedEntry, token: String? = nil) async throws -> Data {
+        try await feedImage(image, source: entry.source, id: entry.questionID, token: token)
+    }
+
+    /// `feedImage` by the source and id herdr serves it under: a question's (no `token`), or
+    /// one the owner sent with an answer, a message (the card's id) or a request (its token).
+    public func feedImage(_ image: FeedImage, source: String, id: String, token: String?) async throws -> Data {
         guard image.size <= FeedImage.maxBytes else { throw FeedImageError.invalid }
         let maxEncoded = (Self.gramMaxChunkBytes + 2) / 3 * 4
         var data = Data()
@@ -575,8 +633,8 @@ public actor HerdrClient {
         while data.count < Int(image.size) {
             let chunk: FeedImageChunk
             do {
-                let params = FeedImageParams(source: entry.source, id: entry.questionID,
-                                             sha256: image.sha256, offset: UInt64(data.count))
+                let params = FeedImageParams(source: source, id: id, sha256: image.sha256,
+                                             offset: UInt64(data.count), token: token)
                 chunk = try await call("feed.image", params, as: FeedImageChunk.self)
             } catch let error as APIError where Self.isUnknownMethod(error, "feed.image") {
                 throw FeedImageError.unsupported
@@ -600,39 +658,55 @@ public actor HerdrClient {
         let generation: String?
         let action: String?
         let text: String?
+        var images: [FeedImageRef]? = nil
     }
 
     private struct FeedActResult: Decodable {
         let output: String?
+        let images: LenientList<FeedImage>?
+    }
+
+    /// What `feedAnswer` got back: the script's output, and the images herdr kept with the
+    /// answer (nil from a herdr that keeps none: the answer stands without them).
+    public struct FeedAnswered: Sendable, Equatable {
+        public let output: String?
+        public let images: [FeedImage]?
     }
 
     /// Answers a feed card (`feed.act`): one of its actions and/or text. Returns what the
     /// source's `on-reply` script printed. THROWS `APIError` when herdr refuses the answer
     /// (`feed_already_answered`, `feed_expired`, …) or the script failed.
     public func feedAct(source: String, id: String, action: String?, text: String?) async throws -> String? {
-        try await feedAnswer(source: source, id: id, generation: nil, action: action, text: text)
+        try await feedAnswer(source: source, id: id, generation: nil, action: action, text: text).output
     }
 
     /// `feedAct` for a card with a `FeedQuestion`, on a herdr with receipts. `generation` is
     /// that question's, of the card as the owner saw it: herdr refuses the answer
     /// (`feed_card_changed`) when the card has been asked again since. Nil sends what
     /// `feedAct` sends. A name of its own, so `feedAct` stays the one function it was.
+    @discardableResult
     public func feedAnswer(source: String, id: String, generation: String?, revision: String? = nil,
-                           action: String?, text: String?) async throws -> String? {
+                           action: String?, text: String?, images: [FeedImageRef] = []) async throws -> FeedAnswered {
+        let images = images.isEmpty ? nil : images
+        func answered(_ result: FeedActResult) -> FeedAnswered {
+            FeedAnswered(output: result.output, images: result.images.map { $0.items })
+        }
         // Held to the card shown where its herdr can hold it (`feed.act_shown`); a card it
         // can't hold (`feed_card_unguarded`), or an older herdr, takes `feed.act` as before.
         if let revision, let generation {
             do {
-                return try await call("feed.act_shown",
-                                      FeedActShownParams(source: source, id: id, revision: revision,
-                                                         generation: generation, action: action, text: text),
-                                      as: FeedActResult.self).output
+                return answered(try await call("feed.act_shown",
+                                               FeedActShownParams(source: source, id: id, revision: revision,
+                                                                  generation: generation, action: action, text: text,
+                                                                  images: images),
+                                               as: FeedActResult.self))
             } catch let error as APIError where error.code == "feed_card_unguarded"
                 || Self.isUnknownMethod(error, "feed.act_shown") {}
         }
-        return try await call("feed.act",
-                              FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
-                              as: FeedActResult.self).output
+        return answered(try await call("feed.act",
+                                       FeedActParams(source: source, id: id, generation: generation, action: action,
+                                                     text: text, images: images),
+                                       as: FeedActResult.self))
     }
 
     private struct FeedActShownParams: Encodable {
@@ -642,6 +716,7 @@ public actor HerdrClient {
         let generation: String
         let action: String?
         let text: String?
+        let images: [FeedImageRef]?
     }
 
     private struct FeedMarkParams: Encodable {
@@ -1451,12 +1526,13 @@ public actor HerdrClient {
     /// a chunk it already committed (a lost reply) and appends one it never got, so the
     /// upload resumes rather than restarting from offset 0 under a new id. An error the
     /// daemon answered with is thrown at once.
-    private func gramUploadChunk(uploadID: String, offset: UInt64, dataBase64: String) async throws {
+    private func gramUploadChunk(uploadID: String, offset: UInt64, dataBase64: String,
+                                 method: String = "gram.upload_chunk") async throws {
         var delays = Self.gramChunkRetryDelays[...]
         while true {
             do {
                 _ = try await call(
-                    "gram.upload_chunk",
+                    method,
                     GramUploadChunkParams(uploadID: uploadID, offset: offset, dataBase64: dataBase64),
                     as: JSONNull.self)
                 return

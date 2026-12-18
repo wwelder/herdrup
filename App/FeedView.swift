@@ -42,8 +42,13 @@ final class FeedStore: ObservableObject {
         let entry: FeedEntry
         let action: FeedAction?
         let text: String?
+        /// Images the owner answers with.
+        var images: [FeedAttachment] = []
         var id: String { entry.id }
     }
+
+    /// Images that went with an answer, by `FeedAttachment.id`: off their drafts.
+    @Published private(set) var deliveredImages: Set<UUID> = []
 
     @Published private(set) var entries: [FeedEntry] = [] {
         // The Live Activity's island shows this count; the lock screen calls it Unhandled.
@@ -631,8 +636,8 @@ final class FeedStore: ObservableObject {
 
     /// The owner picked `action` (or sent `text`) on `entry`: asks the card's `confirm`
     /// question first, if it has one.
-    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?) {
-        let choice = Choice(entry: entry, action: action, text: text)
+    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?, images: [FeedAttachment] = []) {
+        let choice = Choice(entry: entry, action: action, text: text, images: images)
         if entry.confirm != nil {
             confirming = choice
         } else {
@@ -672,8 +677,23 @@ final class FeedStore: ObservableObject {
             failure = Failure(message: "The machine this card came from is no longer saved on this phone.")
             return
         }
+        // The images are staged on the machine first: one it can't take fails the answer
+        // before anything is sent, never drops the image unseen.
+        var images: [HerdrClient.FeedImageRef] = []
+        if !choice.images.isEmpty {
+            sending.insert(asking)
+            do {
+                images = try await upload(choice.images, to: client)
+            } catch {
+                sending.remove(asking)
+                failure = Failure(message: Self.describe(error))
+                return
+            }
+            sending.remove(asking)
+        }
         guard entry.state != nil, let machine = entry.machine else {
-            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text), to: client)
+            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text, images: choice.images),
+                               uploads: images, to: client)
             return
         }
         sending.insert(asking)
@@ -683,11 +703,13 @@ final class FeedStore: ObservableObject {
             // when the card has been asked again since.
             // And to the card's revision as listed, which reads as the card shown
             // (`takesAnswer`): a rewrite since is refused too.
-            outputs[asking] = try await client.feedAnswer(source: entry.source, id: entry.cardID,
-                                                         generation: entry.question?.generation,
-                                                         revision: entry.revision,
-                                                         action: choice.action?.id, text: choice.text)
+            let result = try await client.feedAnswer(source: entry.source, id: entry.cardID,
+                                                     generation: entry.question?.generation,
+                                                     revision: entry.revision,
+                                                     action: choice.action?.id, text: choice.text, images: images)
+            outputs[asking] = result.output
             answered = true
+            await answeredWith(choice.images, sent: images, kept: result.images)
         } catch let error as APIError {
             switch error.code {
             case "feed_card_changed":
@@ -703,6 +725,8 @@ final class FeedStore: ObservableObject {
             // No word from the machine: the answer may have been saved all the same.
             failure = Failure(message: error.localizedDescription)
         }
+        // A refused answer leaves its images staged there: dropped, as a new answer stages anew.
+        if !answered { for image in images { await client.feedDiscardUpload(image.uploadID) } }
         // Nothing is written onto the card here. What the answer left behind (a kept answer
         // waiting for its asker, a reply file, another question under the id, nothing) is
         // what the machine lists next, and until it has listed, the asking takes no other
@@ -717,14 +741,16 @@ final class FeedStore: ObservableObject {
 
     /// The answer to a card of a herdr without states, as it has always been sent: the card
     /// is written on at once as answered and read, and the feed is read again.
-    private func sendAsBefore(_ choice: Choice, to client: HerdrClient) async {
+    private func sendAsBefore(_ choice: Choice, uploads: [HerdrClient.FeedImageRef], to client: HerdrClient) async {
         let entry = choice.entry
         let asking = entry.asking
         sending.insert(asking)
         defer { sending.remove(asking) }
         do {
-            let output = try await client.feedAct(source: entry.source, id: entry.cardID,
-                                                  action: choice.action?.id, text: choice.text)
+            let result = try await client.feedAnswer(source: entry.source, id: entry.cardID, generation: nil,
+                                                     action: choice.action?.id, text: choice.text, images: uploads)
+            let output = result.output
+            await answeredWith(choice.images, sent: uploads, kept: result.images)
             generation += 1
             // The card that was answered, byte for byte: still listed under its asking, by an
             // older herdr, reading as it did. A card rewritten under its id meanwhile is not
@@ -749,6 +775,7 @@ final class FeedStore: ObservableObject {
             setRead([entry], true)
             answered = Answered(asking: asking, next: next)
         } catch let error as APIError {
+            for image in uploads { await client.feedDiscardUpload(image.uploadID) }
             // The reader offers a written reply on every card. A herdr from before that
             // takes text only on a card that asked for it, and says so in these words.
             failure = Failure(message: error.message == "the card takes no text"
@@ -902,7 +929,7 @@ final class FeedStore: ObservableObject {
     }
 
     /// Asks `source` on `machine` to take something on. Returns whether it went.
-    func create(on machine: String, source: String, title: String, body: String) async -> Bool {
+    func create(on machine: String, source: String, title: String, body: String, images: [FeedAttachment] = []) async -> Bool {
         #if DEBUG
         if FeedMock.listing != nil { return true }
         #endif
@@ -910,17 +937,17 @@ final class FeedStore: ObservableObject {
             failure = Failure(title: "Not sent", message: "This machine is no longer saved on this device as it was read.")
             return false
         }
+        var uploads: [HerdrClient.FeedImageRef] = []
         do {
-            let request = try await client.feedCreate(source: source, title: title, body: body)
+            uploads = try await upload(images, to: client)
+            let request = try await client.feedCreate(source: source, title: title, body: body, images: uploads)
+            await FeedImageLoader.keep(images.map(\.data))
             machines[machine]?.requests?.insert(request, at: 0)
             Task { await load(fresh: true) }
             return true
-        } catch HerdrClient.FeedFeatureError.unsupported(let method) {
-            failure = Failure(title: "Not sent", message: "The herdr on this machine predates \(method). Update herdr there from Settings.")
-        } catch let error as APIError {
-            failure = Failure(title: "Not sent", message: error.message)
         } catch {
-            failure = Failure(title: "Not sent", message: error.localizedDescription)
+            for image in uploads { await client.feedDiscardUpload(image.uploadID) }
+            failure = Failure(title: "Not sent", message: Self.describe(error))
         }
         return false
     }
@@ -949,16 +976,18 @@ final class FeedStore: ObservableObject {
     /// Says something about a card without answering it (`feed.discuss`): on an open card a
     /// question for its agent, on an answered or settled one a follow-up. The card stays where
     /// it is. Returns whether it went.
-    func discuss(_ entry: FeedEntry, text: String) async -> Bool {
+    func discuss(_ entry: FeedEntry, text: String, images: [FeedAttachment] = []) async -> Bool {
         guard takesDiscussion(entry) else {
             failure = Failure(title: "Not sent", message: "This card is no longer in the feed as it was shown, so nothing was sent.")
             return false
         }
         #if DEBUG
         if FeedMock.listing != nil {
+            await FeedImageLoader.keep(images.map(\.data))
             sentMessages[FeedThreads.key(entry), default: []].append(FeedMessage(
                 source: entry.source, id: entry.questionID, message: UUID().uuidString,
-                at: ISO8601DateFormatter().string(from: Date()), text: text, generation: entry.question?.generation))
+                at: ISO8601DateFormatter().string(from: Date()), text: text, generation: entry.question?.generation,
+                images: images.isEmpty ? nil : images.map(\.listed)))
             return true
         }
         #endif
@@ -966,24 +995,61 @@ final class FeedStore: ObservableObject {
             failure = Failure(message: "The machine this card came from is no longer saved on this device.")
             return false
         }
+        var uploads: [HerdrClient.FeedImageRef] = []
         do {
+            uploads = try await upload(images, to: client)
             // The question's generation goes with it: herdr keeps the message with that round.
             if let sent = try await client.feedDiscuss(source: entry.source, id: entry.questionID, text: text,
-                                                      generation: entry.question?.generation) {
+                                                      generation: entry.question?.generation, images: uploads) {
                 sentMessages[FeedThreads.key(entry), default: []].append(sent)
             }
-        } catch HerdrClient.FeedFeatureError.unsupported(let method) {
-            failure = Failure(message: "The herdr on this machine predates \(method). Update herdr there from Settings.")
-            return false
-        } catch let error as APIError {
-            failure = Failure(message: error.message)
-            return false
+            await FeedImageLoader.keep(images.map(\.data))
         } catch {
-            failure = Failure(message: error.localizedDescription)
+            for image in uploads { await client.feedDiscardUpload(image.uploadID) }
+            failure = Failure(message: Self.describe(error))
             return false
         }
         await load(fresh: true)
         return true
+    }
+
+    /// Stages `images` on the machine for an answer, a message or a request. One that fails
+    /// drops those staged before it, and throws.
+    private func upload(_ images: [FeedAttachment], to client: HerdrClient) async throws -> [HerdrClient.FeedImageRef] {
+        var uploads: [HerdrClient.FeedImageRef] = []
+        do {
+            for image in images {
+                uploads.append(.init(uploadID: try await client.feedUploadImage(image.data), name: image.name))
+            }
+        } catch {
+            for image in uploads { await client.feedDiscardUpload(image.uploadID) }
+            throw error
+        }
+        return uploads
+    }
+
+    /// An answer went: its images are off their drafts, kept here to show at once, and the
+    /// owner hears of any the machine did not keep (a herdr changed since the upload).
+    private func answeredWith(_ images: [FeedAttachment], sent: [HerdrClient.FeedImageRef], kept: [FeedImage]?) async {
+        guard !images.isEmpty else { return }
+        deliveredImages.formUnion(images.map(\.id))
+        await FeedImageLoader.keep(images.map(\.data))
+        if (kept?.count ?? 0) < sent.count {
+            failure = Failure(title: "Answered without images",
+                              message: "The answer went, but the herdr on this machine did not keep its images. Update herdr there to send images.")
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        switch error {
+        case HerdrClient.FeedFeatureError.unsupported(let method):
+            return method == "feed.upload_chunk"
+                ? "The herdr on this machine can't take images yet. Update herdr there, or send it without images."
+                : "The herdr on this machine predates \(method). Update herdr there from Settings."
+        case HerdrClient.FeedImageError.invalid: return "An image is larger than herdr takes (5 MB)."
+        case let error as APIError: return error.message
+        default: return error.localizedDescription
+        }
     }
 
     /// While the Feed is on screen: each machine's `feed.changed` events read the feed at once,
@@ -2130,6 +2196,10 @@ struct FeedReaderView: View {
         // A reply is for the card as it read while it was written: a card that reads
         // otherwise now (one without a generation, rewritten under its id) starts empty.
         .onChange(of: entry?.shown) { _, _ in text = "" }
+        // Images that went with an answer are off its draft, whether or not the reader stays.
+        .onChange(of: store.deliveredImages) { _, delivered in
+            for key in drafts.keys { drafts[key]?.answerImages.images.removeAll { delivered.contains($0.id) } }
+        }
         .onChange(of: store.answered) { _, answered in
             guard let answered, answered.asking == pinned else { return }
             store.answered = nil
@@ -2280,7 +2350,13 @@ struct FeedReaderView: View {
     @ViewBuilder
     private func decideBar(_ entry: FeedEntry, note: String, sending: Bool, placeholder: String,
                            ask: (() -> Void)?) -> some View {
+            let images = draft(entry)
+            // Nothing is answered while an image is still loading.
+            let sending = sending || !images.wrappedValue.answerImages.ready
+            FeedAttachmentStrip(images: images.answerImages.images)
             HStack(alignment: .bottom, spacing: 8) {
+                // Images go with an answer where the card's herdr keeps the owner's messages.
+                if store.takesDiscussion(entry) { FeedAttachButton(attached: images.answerImages) }
                 TextField(placeholder, text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
@@ -2292,7 +2368,7 @@ struct FeedReaderView: View {
                     .accessibilityIdentifier("feed-reply-field")
                 Button {
                     typing = false
-                    store.choose(entry, nil, text: note)
+                    store.choose(entry, nil, text: note, images: images.wrappedValue.answerImages.images)
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))
@@ -2309,7 +2385,7 @@ struct FeedReaderView: View {
             if !entry.actions.isEmpty || ask != nil {
                 FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                     typing = false
-                    store.choose(entry, action, text: note.isEmpty ? nil : note)
+                    store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.wrappedValue.answerImages.images)
                 }, onAsk: ask)
             } else if sending {
                 ProgressView().controlSize(.small).tint(Palette.textDim)
@@ -2577,33 +2653,40 @@ private struct FeedEventRow: View {
 
     var body: some View {
         let mine = event.kind == .message
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 18)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: [event.at.map(feedClock), event.by].compactMap { $0 }.joined(separator: " · "))
-                    .font(Typography.app(12))
-                    .foregroundStyle(Palette.textFaint)
-                Text(verbatim: event.text)
-                    .font(Typography.app(15))
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(whole ? nil : 3)
-                    .onTapGesture { whole.toggle() }
-                if let message = event.message {
-                    Text(verbatim: event.answered ? "已回复" : "已送达 · 等 agent 回复")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 18)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: [event.at.map(feedClock), event.by].compactMap { $0 }.joined(separator: " · "))
                         .font(Typography.app(12))
-                        .foregroundStyle(event.answered ? Palette.done : Palette.textFaint)
+                        .foregroundStyle(Palette.textFaint)
+                    Text(verbatim: event.text)
+                        .font(Typography.app(15))
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(whole ? nil : 3)
+                        .onTapGesture { whole.toggle() }
+                    if event.message != nil {
+                        Text(verbatim: event.answered ? "已回复" : "已送达 · 等 agent 回复")
+                            .font(Typography.app(12))
+                            .foregroundStyle(event.answered ? Palette.done : Palette.textFaint)
+                    }
                 }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("feed-event")
+            // Apart from the line read as one: each image opens on its own.
+            if let images = event.images, !images.isEmpty {
+                FeedImagesRow(entry: card, height: 64, opensFullSize: true, owned: images, token: event.imageToken)
+                    .padding(.leading, 26)
+            }
         }
         .padding(mine ? 8 : 0)
         .background(mine ? Palette.brand.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("feed-event")
     }
 
     private var icon: String {
