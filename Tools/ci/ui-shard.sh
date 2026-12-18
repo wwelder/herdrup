@@ -247,7 +247,8 @@ if bad:
 # passed to xcodebuild, it failed with "Unknown build action '(21391)'". Only Class/method
 # identifiers are tests to rerun.
 failed_tests() {
-  xcrun xcresulttool get test-results tests --path "$1" 2>/dev/null | python3 -c '
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
+    xcrun xcresulttool get test-results tests --path "$1" 2>/dev/null | python3 -c '
 import json, re, sys
 try:
     data = json.load(sys.stdin)
@@ -279,9 +280,10 @@ launch_receipt() {
       --predicate 'subsystem == "com.apple.runningboard" OR process == "runningboardd" OR process == "testmanagerd"' \
       >"$receipt" 2>&1; then
     echo "::warning::$label: XCTest lost track of an app launch; simulator RunningBoard log in $receipt"
-  else
-    echo "::warning::$label: XCTest lost track of an app launch; collecting the simulator RunningBoard log failed or timed out (partial output in $receipt)"
+    return 0
   fi
+  echo "::warning::$label: XCTest lost track of an app launch; collecting the simulator RunningBoard log failed or timed out (partial output in $receipt)"
+  return 1
 }
 
 # One infra retry per shard (orchestrator decision, 2026-12-18): a round whose every failure
@@ -294,32 +296,44 @@ launch_loss_retries_left=1
 LAUNCH_LOSS_RESERVE_MINUTES=25
 
 # launch_loss_eligible LABEL BUNDLE TIMED_OUT: the classifier's verdict on the attempt's
-# result (its inputs are kept as $LABEL-lostlaunch-{tests,summary}.json).
+# result (its inputs are kept as $LABEL-lostlaunch-{tests,summary,action}.json).
 launch_loss_eligible() {
-  local label="$1" bundle="$2" timed_out="$3" bundle_id tests summary
+  local label="$1" bundle="$2" timed_out="$3" bundle_id tests summary action
   [ -f "$APP_UNDER_TEST/Info.plist" ] || return 1
   bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_UNDER_TEST/Info.plist" 2>/dev/null) || return 1
   [ -n "$bundle_id" ] || return 1
   tests="TestReceipts/$label-lostlaunch-tests.json"
   summary="TestReceipts/$label-lostlaunch-summary.json"
+  action="TestReceipts/$label-lostlaunch-action.json"
   "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
     xcrun xcresulttool get test-results tests --path "$bundle" >"$tests" 2>/dev/null || return 1
   "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
     xcrun xcresulttool get test-results summary --path "$bundle" >"$summary" 2>/dev/null || return 1
-  python3 -I Tools/ci/launch-loss.py "$tests" "$summary" "$bundle_id" "$timed_out" | sed "s/^/$label: /"
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
+    xcrun xcresulttool get object --legacy --path "$bundle" --format json >"$action" 2>/dev/null || return 1
+  python3 -I Tools/ci/launch-loss.py "$tests" "$summary" "$action" "$bundle_id" "$timed_out" | sed "s/^/$label: /"
   [ "${PIPESTATUS[0]}" -eq 0 ]
 }
 
-# Whether the job has time for one more attempt of a round with BUDGET (e.g. 15m): the round,
-# up to 25 min to reboot, reinstall and rerun failed tests for diagnostics, and the reserve.
+# A round's worst case beyond its budget: a 5m15s boot check, a 10m15s install and container
+# check, and a 10m diagnostic rerun, rounded up.
+ROUND_OVERHEAD_MINUTES=26
+# The shard's worst case still ahead, in minutes: each shard below declares the sum of its
+# rounds' budgets plus ROUND_OVERHEAD_MINUTES each, plus its SwiftTerm round; run_suite takes
+# a round's share off when the round starts. Unset (a shard that declares none): no retry.
+shard_worst_left=
+# Whether the job has time for one more attempt of a round with BUDGET (e.g. 15m) and still
+# for the shard's worst case after it and the reserve for the steps after the shard step.
 launch_loss_time_left() {
   local budget="$1" minutes now deadline
   [[ "$budget" =~ ^[0-9]+m$ ]] || return 1
   [[ "${JOB_STARTED:-}" =~ ^[0-9]+$ ]] && [[ "${JOB_TIMEOUT_MINUTES:-}" =~ ^[0-9]+$ ]] || return 1
+  # Negative: the shard's declaration is out of step with its rounds; no retry.
+  [[ "$shard_worst_left" =~ ^[0-9]+$ ]] || return 1
   minutes=${budget%m}
   now=$(date +%s)
   deadline=$((JOB_STARTED + (JOB_TIMEOUT_MINUTES - LAUNCH_LOSS_RESERVE_MINUTES) * 60))
-  [ $((now + (minutes + 25) * 60)) -le "$deadline" ]
+  [ $((now + (minutes + ROUND_OVERHEAD_MINUTES + shard_worst_left) * 60)) -le "$deadline" ]
 }
 
 # Terminate the app and shut the simulator down; true only when simctl then lists it Shutdown.
@@ -332,6 +346,23 @@ launch_loss_reset() {
     grep -F "($udid)" | grep -qF "(Shutdown)"
 }
 
+# Keep a round's first attempt as $LABEL-lostlaunch.{log,xcresult} before its retry; true only
+# when both moved (the retry writes the same names). On a failure the moves are undone.
+launch_loss_archive() {
+  local label="$1"
+  [ ! -e "TestReceipts/$label-lostlaunch.log" ] && [ ! -e "TestReceipts/$label-lostlaunch.xcresult" ] || return 1
+  mv "TestReceipts/$label-first.log" "TestReceipts/$label-lostlaunch.log" || return 1
+  if ! mv "TestReceipts/$label-first.xcresult" "TestReceipts/$label-lostlaunch.xcresult"; then
+    mv "TestReceipts/$label-lostlaunch.log" "TestReceipts/$label-first.log"
+    return 1
+  fi
+}
+launch_loss_unarchive() {
+  local label="$1"
+  mv "TestReceipts/$label-lostlaunch.log" "TestReceipts/$label-first.log" || true
+  mv "TestReceipts/$label-lostlaunch.xcresult" "TestReceipts/$label-first.xcresult" || true
+}
+
 run_suite() {
   local label="$1" udid="$2" budget="$3"
   shift 3
@@ -341,6 +372,10 @@ run_suite() {
   # records on video gets no infra retry: the retry would run without that setup.
   local retry_ok=1
   { [ -n "$recorder" ] || [ -n "${NO_LAUNCH_LOSS_RETRY:-}" ] || [ -n "${LAUNCH_LOSS_RETRIED:-}" ]; } && retry_ok=
+  # This round's worst case is now under way (a retry was already counted by its check).
+  if [ "$attempt" = first ] && [[ "$shard_worst_left" =~ ^-?[0-9]+$ ]] && [[ "$budget" =~ ^[0-9]+m$ ]]; then
+    shard_worst_left=$((shard_worst_left - ${budget%m} - ROUND_OVERHEAD_MINUTES))
+  fi
   # Boot outside the test deadline. Booting during the build was measured to slow both.
   boot_simulator "$udid" "TestReceipts/$label-boot.log" || return 1
   install_app_under_test "$udid" "TestReceipts/$label-install.log" || return 1
@@ -365,9 +400,9 @@ run_suite() {
     | sed 's/^/first test after install: /' >>"TestReceipts/$label-install.log" || true
   [ "$status" -eq 0 ] && { require_passed_result "TestReceipts/$label-first.xcresult"; return; }
   stop_recording
-  local receipt="TestReceipts/$label-launch.log"
+  local receipt="TestReceipts/$label-launch.log" receipt_ok=
   [ "$attempt" = retry ] && receipt="TestReceipts/$label-retry-launch.log"
-  launch_receipt "$udid" "$label" "$started" "TestReceipts/$label-first.log" "$receipt"
+  launch_receipt "$udid" "$label" "$started" "TestReceipts/$label-first.log" "$receipt" && receipt_ok=1
   local timed_out=0
   { [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; } && timed_out=1
   # The infra retry: only xcodebuild failing its tests (65) or the round's own timeout (124),
@@ -378,16 +413,21 @@ run_suite() {
       { [ "${pipe[0]}" -eq 65 ] || [ "${pipe[0]}" -eq 124 ]; } &&
       launch_loss_eligible "$label" "TestReceipts/$label-first.xcresult" "$([ "${pipe[0]}" -eq 124 ] && echo 1 || echo 0)"; then
     if ! launch_loss_time_left "$budget"; then
-      echo "::warning::$label: every failure is a lost app launch, but the job has no time left for an infra retry; the failure stands"
+      echo "::warning::$label: every failure is a lost app launch, but the job's time is not shown to cover an infra retry (the shard's declared worst case still ahead: ${shard_worst_left:-none}m); the failure stands"
+    elif ! launch_loss_archive "$label"; then
+      echo "::warning::$label: every failure is a lost app launch, but its first attempt could not be kept for an infra retry; the failure stands"
     elif ! launch_loss_reset "$udid"; then
+      launch_loss_unarchive "$label"
       echo "::warning::$label: every failure is a lost app launch, but the simulator did not shut down for an infra retry; the failure stands"
     else
       launch_loss_retries_left=$((launch_loss_retries_left - 1))
       ready_devices="${ready_devices/ $udid / }"
-      mv "TestReceipts/$label-first.log" "TestReceipts/$label-lostlaunch.log"
-      mv "TestReceipts/$label-first.xcresult" "TestReceipts/$label-lostlaunch.xcresult"
       local evidence="the first attempt is in \`TestReceipts/$label-lostlaunch.*\`"
-      [ -s "TestReceipts/$label-launch.log" ] && evidence="$evidence, its RunningBoard log in \`TestReceipts/$label-launch.log\`"
+      if [ -n "$receipt_ok" ]; then
+        evidence="$evidence, its RunningBoard log in \`$receipt\`"
+      else
+        evidence="$evidence; its RunningBoard log was not collected"
+      fi
       echo "::warning::INFRA RETRY $label: every failure is XCTest losing the app's launch; the simulator was shut down and the round reruns once from boot (first attempt kept as $label-lostlaunch.*)"
       [ -n "${GITHUB_STEP_SUMMARY:-}" ] &&
         echo "- **Infra retry:** \`$label\` rerun once after XCTest lost the app's launch; $evidence." >>"$GITHUB_STEP_SUMMARY"
@@ -540,6 +580,8 @@ PY
 failed=0
 case "$shard" in
   iphone-terminal)
+    # Rounds 50 + 15 + 20 + 10 = 95m, plus 4 x ROUND_OVERHEAD_MINUTES. Keep in step with the rounds.
+    shard_worst_left=199
     only=()
     for class in "${TERMINAL_CLASSES[@]}"; do only+=("-only-testing:HerdrUITests/$class"); done
     # 50m: main run 50035031796 took 36.4 min for this round (xcodebuild started to last
@@ -573,6 +615,9 @@ case "$shard" in
     check_classes_ran TestReceipts/iPhonePaging-first.xcresult PagingTests || failed=1
     ;;
   iphone-app)
+    # Rounds 10 + 10 + 15 + 55 + 15 (desktop references) = 105m, plus 5 x ROUND_OVERHEAD_MINUTES,
+    # plus SwiftTerm (build 10 + test 15 + diagnostic 15, and a boot check) 46m. Keep in step.
+    shard_worst_left=281
     run_suite font-contract "$IPHONE_UDID" 10m -only-testing:HerdrFontTests || failed=1
     # StatusMotionTests photograph shapes over time and wait out tab switches (~3.5 min on
     # a slow hosted runner): with them in the app round, #433's run 38703928881 ran out of
@@ -608,6 +653,9 @@ case "$shard" in
     desktop_reference_round iPad11DesktopReference "$IPAD11_UDID" || failed=1
     ;;
   ipad)
+    # Rounds 25 + 35 + 5 + 5 + 5 + 35 + 15 (desktop references) + 5 = 130m, plus 8 x
+    # ROUND_OVERHEAD_MINUTES, plus SwiftTerm 46m and the recording's first boot 11m. Keep in step.
+    shard_worst_left=395
     boot_simulator "$IPAD_UDID" TestReceipts/iPadRecording-boot.log || exit 1
     # Parallel test clones are disabled, so the video records the tested device.
     xcrun simctl io "$IPAD_UDID" recordVideo TestReceipts/terminal-resize-iPad.mp4 \

@@ -27,10 +27,13 @@ def bundle(*cases, extra=None):
     tests = {"testNodes": [{"nodeType": "Test Plan", "name": "Herdr", "result": "Failed", "children": [
         {"nodeType": "UI test bundle", "name": "HerdrUITests", "result": "Failed", "children": [suite]}]}]}
     failed = [c for c in cases if c["result"] == "Failed"]
+    pairs = [(c["nodeIdentifier"], m["name"]) for c in failed for m in c.get("children", []) if m["nodeType"] == "Failure Message"]
     summary = {"result": "Failed", "failedTests": len(failed), "passedTests": len(cases) - len(failed),
-               "testFailures": [{"targetName": "HerdrUITests", "testIdentifierString": c["nodeIdentifier"],
-                                 "failureText": m["name"]} for c in failed for m in c.get("children", [])]}
-    return tests, summary
+               "testFailures": [{"targetName": "HerdrUITests", "testIdentifierString": i, "failureText": m} for i, m in pairs]}
+    legacy = {"issues": {"errorSummaries": {"_values": []}, "testFailureSummaries": {"_values": [
+                  {"testCaseName": {"_value": i.replace("/", ".", 1)}, "message": {"_value": m}} for i, m in pairs]}},
+              "actions": {"_values": [{"actionResult": {"status": {"_value": "failed"}, "issues": {}}}]}}
+    return tests, summary, legacy
 
 
 def run14():
@@ -38,8 +41,8 @@ def run14():
                   case("A/c()", "Failed", "Testing was canceled"), case("A/d()", "Passed"))
 
 
-def eligible(tests, summary, timed_out=True, app=APP):
-    return ll.classify(tests, summary, app, timed_out)[0]
+def eligible(tests, summary, legacy, timed_out=True, app=APP):
+    return ll.classify(tests, summary, legacy, app, timed_out)[0]
 
 
 checks = []
@@ -62,21 +65,21 @@ check("a failed case without a message", eligible(*bundle(case("A/a()", "Failed"
 check("an unknown case result", eligible(*bundle(case("A/a()", "Failed", NOPID), case("A/b()", "Expected Failure"))), False)
 suite_failure = {"nodeType": "Failure Message", "name": NOPID}
 check("a suite-level failure", eligible(*bundle(case("A/a()", "Failed", NOPID), extra=suite_failure)), False)
-t, s = bundle(case("A/a()", "Failed", NOPID))
+t, s, g = bundle(case("A/a()", "Failed", NOPID))
 t["testNodes"][0]["children"][0]["children"][0]["children"][0]["children"] = [
     {"nodeType": "Repetition", "name": "1", "result": "Failed", "children": [{"nodeType": "Failure Message", "name": "XCTAssertTrue failed"}]}]
-check("a nested failure under an unknown node", eligible(t, s), False)
-t, s = bundle(case("A/a()", "Failed", NOPID))
+check("a nested failure under an unknown node", eligible(t, s, g), False)
+t, s, g = bundle(case("A/a()", "Failed", NOPID))
 t["testNodes"][0]["children"][0]["children"][0]["children"][0]["children"][0]["children"] = [{"nodeType": "Attachment", "name": "x"}]
-check("a failure message with details", eligible(t, s), False)
-t, s = run14(); s["failedTests"] = 4
-check("summary count disagrees", eligible(t, s), False)
-t, s = run14(); s["testFailures"].append({"targetName": "HerdrUITests", "testIdentifierString": "A/a()", "failureText": "XCTAssertTrue failed"})
-check("summary holds another failure", eligible(t, s), False)
-t, s = run14(); s["testFailures"][0]["targetName"] = "HerdrFontTests"
-check("summary failure from another target", eligible(t, s), False)
-t, s = run14(); s["testFailures"] = []
-check("summary lists no failures", eligible(t, s), False)
+check("a failure message with details", eligible(t, s, g), False)
+t, s, g = run14(); s["failedTests"] = 4
+check("summary count disagrees", eligible(t, s, g), False)
+t, s, g = run14(); s["testFailures"].append({"targetName": "HerdrUITests", "testIdentifierString": "A/a()", "failureText": "XCTAssertTrue failed"})
+check("summary holds another failure", eligible(t, s, g), False)
+t, s, g = run14(); s["testFailures"][0]["targetName"] = "HerdrFontTests"
+check("summary failure from another target", eligible(t, s, g), False)
+t, s, g = run14(); s["testFailures"] = []
+check("summary lists no failures", eligible(t, s, g), False)
 skipped = case("A/s()", "Skipped"); skipped["children"] = [{"nodeType": "Skip Message", "name": "Test skipped - iPad only"}]
 check("a skipped case alongside lost launches", eligible(*bundle(case("A/a()", "Failed", NOPID), skipped)), True)
 warning = {"nodeType": "Runtime Warning", "name": "Publishing changes from background threads", "children": [{"nodeType": "Source Code Reference", "name": "x.swift:1"}]}
@@ -86,6 +89,31 @@ check("a failure hidden in a runtime warning", eligible(*bundle(case("A/a()", "F
 stray = case("A/p()", "Passed"); stray["children"] = [{"nodeType": "Skip Message", "name": "x"}]
 check("a skip message on a passed case", eligible(*bundle(case("A/a()", "Failed", NOPID), stray)), False)
 check("another bundle id", eligible(*run14(), app="inc.simcast.other"), False)
-check("unreadable tests", eligible([], run14()[1]), False)
-check("no test nodes", eligible({"testNodes": []}, run14()[1]), False)
+check("unreadable tests", eligible([], *run14()[1:]), False)
+check("no test nodes", eligible({"testNodes": []}, *run14()[1:]), False)
+# Round 2 of the review gate: each shape it reproduced.
+t, s, g = bundle(case("A/a()", "Failed", NOPID)); t["testNodes"][0]["children"][0]["children"][0]["children"][0]["children"][0]["details"] = "herdrup crashed"
+check("details on a launch failure", eligible(t, s, g), False)
+t, s, g = bundle(case("A/a()", "Failed", NOPID)); t["testNodes"][0]["children"][0]["children"].append({"nodeType": "Test Suite", "name": "B", "result": "Failed", "children": [case("B/b()", "Passed")]})
+check("a failed suite with no failed case", eligible(t, s, g), False)
+check("a runner error carrying a cancel", eligible(*bundle(case("A/a()", "Failed", NOPID), case("HerdrUITests-Runner (21391) encountered an error", "Failed", "Testing was canceled"))), False)
+t, s, g = run14(); s["testFailures"].pop()
+check("summary missing a failure", eligible(t, s, g), False)
+t, s, g = run14(); s["testFailures"][0]["failureText"] = ASSERTION
+check("summary with another message for a case", eligible(t, s, g), False)
+t, s, g = run14(); g["issues"]["errorSummaries"]["_values"] = [{"message": {"_value": "Test runner exited before starting test execution"}}]
+check("an action-level error", eligible(t, s, g), False)
+t, s, g = run14(); g["actions"]["_values"][0]["actionResult"]["issues"] = {"errorSummaries": {"_values": [{"message": {"_value": "x"}}]}}
+check("an action result error", eligible(t, s, g), False)
+t, s, g = run14(); g["actions"]["_values"][0]["actionResult"]["status"]["_value"] = "succeeded"
+check("an action that succeeded", eligible(t, s, g), False)
+t, s, g = bundle(case("A/a()", "Failed", NOPID)); g["actions"]["_values"][0]["actionResult"]["status"]["_value"] = "cancelled"
+check("a cancelled action without a timeout", eligible(t, s, g, timed_out=False), False)
+check("a cancelled action after a timeout", eligible(t, s, g, timed_out=True), True)
+t, s, g = run14(); g["issues"]["testFailureSummaries"]["_values"].pop()
+check("action record missing a failure", eligible(t, s, g), False)
+t, s, g = run14(); g["issues"]["testFailureSummaries"]["_values"].append({"testCaseName": {"_value": "A.a()"}, "message": {"_value": "XCTAssertTrue failed"}})
+check("action record with another failure", eligible(t, s, g), False)
+t, s, g = run14(); t["testNodes"][0]["children"][0]["name"] = "HerdrFontTests"
+check("failures in another bundle", eligible(t, s, g), False)
 print(f"ok: {len(checks)} cases")
