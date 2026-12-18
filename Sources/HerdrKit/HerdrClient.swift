@@ -813,6 +813,10 @@ public actor HerdrClient {
             }
             do {
                 return try decodeResult(response, as: type)
+            } catch DecodingError.dataCorrupted where retry {
+                // A clean SSH EOF can end mid-JSON. The bridge parser
+                // returns that final fragment even without a newline.
+                retry = false
             } catch let error as APIError {
                 if retry, error.code == "transport_error" {
                     retry = false

@@ -659,6 +659,36 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(attempts.value, 4) // one start, one status, two stops
     }
 
+    func testStopRetriesTruncatedBridgeOutputButNotHostRefusal() async throws {
+        guard #available(macOS 15.0, *) else { return }
+        for first in [#"{"result":{"call_"#, #"{"error":{"code":"transport_error","message":"lost"}}"#] {
+            let opens = Recorder()
+            let client = voiceClient { _, path in
+                XCTAssertEqual(path, .dedicated)
+                let reply = opens.increment() == 1 ? first : #"{"result":{"call_id":"id","state":"ended"}}"#
+                return Link { _, output in await output(.stdout(ByteBuffer(string: reply))) }
+            }
+            try await client.voiceCallStop(callID: "id")
+            XCTAssertEqual(opens.value, 2)
+        }
+        let opens = Recorder()
+        let client = voiceClient { _, path in
+            XCTAssertEqual(path, .dedicated)
+            _ = opens.increment()
+            return Link { _, output in
+                let reply = #"{"error":{"code":"denied","message":"refused"}}"#
+                await output(.stdout(ByteBuffer(string: reply)))
+            }
+        }
+        do {
+            try await client.voiceCallStop(callID: "id")
+            XCTFail("Ignored refusal")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "denied")
+        }
+        XCTAssertEqual(opens.value, 1)
+    }
+
     func testUnacknowledgedHangupSharesFallbackFailureWithLateCaller() async {
         var timings = fast
         timings.hangupAck = .milliseconds(40)
