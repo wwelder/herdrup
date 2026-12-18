@@ -65,7 +65,7 @@ final class VoiceCallChannelTests: XCTestCase {
                 }
             }
         }
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { link },
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in link },
                                        stop: { XCTFail("Hangup was acknowledged") })
         await channel.start()
         var gotAudio = false, ended = false
@@ -105,7 +105,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testReattachRejectsOldFramesAndPartialSamples() async throws {
         let attempts = Recorder()
         let (drop, gate) = AsyncStream<Void>.makeStream()
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
             let attempt = attempts.increment()
             return Link { stdin, output in
                 await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
@@ -176,10 +176,51 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNil(mic.captureGeneration)
     }
 
+    func testStalledSharedLinkRecoversImmediatelyOnDedicatedConnection() async {
+        // Scale 20 s grace, 6 s silence and a 7 s handshake by 1/20.
+        // Any backoff before the first fresh open would exhaust the budget.
+        let clock = VoiceCallChannel.Timings(setup: .milliseconds(750), ping: .milliseconds(50),
+                                            silence: .milliseconds(300), initialRetry: .seconds(2),
+                                            grace: .seconds(1))
+        for established in [true, false] {
+            let shared = Recorder()
+            let fresh = Recorder()
+            let channel = VoiceCallChannel(callID: "id", version: "2", timings: clock, openLink: { path in
+                switch path {
+                case .sharedFirst:
+                    XCTAssertEqual(shared.increment(), 1, "Reused the half-open shared connection")
+                    return Link { stdin, output in
+                        if established {
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                        }
+                        for await _ in stdin {} // no more output, no EOF
+                    }
+                case .dedicated:
+                    XCTAssertEqual(fresh.increment(), 1)
+                    return Link { _, output in
+                        try await Task.sleep(for: .milliseconds(350))
+                        let bytes = try Self.state("speaking") + Self.state("ended")
+                        await output(.stdout(ByteBuffer(bytes: bytes)))
+                    }
+                }
+            }, stop: { XCTFail("Recovery ran out of grace") })
+            await channel.start()
+            var phases: [VoiceCallPhase] = []
+            var last: String?
+            for await event in channel.events {
+                if case .state(let state) = event { phases.append(state.state) }
+                if case .ended(let reason) = event { last = reason }
+            }
+            XCTAssertEqual(phases, established ? [.listening, .reconnecting, .speaking] : [.reconnecting, .speaking])
+            XCTAssertEqual(last, "hangup")
+        }
+    }
+
     func testFreshAttachAfterEOFAndFailedOpen() async {
         let count = Recorder()
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
             let attempt = count.increment()
+            XCTAssertEqual(path, attempt == 1 ? .sharedFirst : .dedicated)
             return Link { stdin, output in
                 var iterator = stdin.makeAsyncIterator()
                 let first = await iterator.next()
@@ -208,7 +249,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testFinalAudioAndEndInOneReadStayOrdered() async throws {
         let pcm = Data([1, 2, 3, 4])
         let bytes = try VoiceCallFrame(kind: .audio, payload: pcm).encoded() + Self.state("ended")
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
             Link { _, output in await output(.stdout(ByteBuffer(bytes: bytes))) }
         }, stop: { XCTFail("Host confirmed termination") })
         await channel.start()
@@ -222,7 +263,7 @@ final class VoiceCallChannelTests: XCTestCase {
         var timings = fast
         timings.silence = .milliseconds(45)
         timings.setup = .milliseconds(500)
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             Link { _, output in
                 try await Task.sleep(for: .milliseconds(120))
                 let bytes = try Self.state("listening") + Self.state("ended")
@@ -242,7 +283,7 @@ final class VoiceCallChannelTests: XCTestCase {
         timings.silence = .milliseconds(45)
         timings.grace = .milliseconds(600)
         let count = Recorder()
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             let attempt = count.increment()
             return Link { stdin, output in
                 if attempt == 1 {
@@ -265,7 +306,7 @@ final class VoiceCallChannelTests: XCTestCase {
         var timings = fast
         timings.grace = .milliseconds(180)
         timings.setup = .milliseconds(30)
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             Link { stdin, _ in for await _ in stdin {} }
         }, stop: {})
         await channel.start()
@@ -282,7 +323,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testEndWhileDetachedUsesStopInsteadOfOpeningAnotherLink() async {
         let stopped = expectation(description: "stop RPC")
         stopped.assertForOverFulfill = true
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
             Link { _, _ in throw TransportError.closedBeforeResponse }
         }, stop: { stopped.fulfill() })
         await channel.start()
@@ -337,7 +378,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testDelayedMuteSnapshotCannotAcknowledgeLostMuteAcrossReattach() async throws {
         let attempts = Recorder()
         let (mutedAgain, resume) = AsyncStream<Void>.makeStream()
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
             let first = attempts.increment() == 1
             return Link { stdin, output in
                 var decoder = VoiceCallFrame.Decoder()
@@ -421,7 +462,7 @@ final class VoiceCallChannelTests: XCTestCase {
             }
         }
         let channel = VoiceCallChannel(callID: "id", version: "2",
-                                       openLink: { link }, stop: { XCTFail("Host ended the call") })
+                                       openLink: { _ in link }, stop: { XCTFail("Host ended the call") })
         await channel.start()
         var snapshots = 0
         for await event in channel.events {
@@ -438,7 +479,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testMutedDuringReconnectIsSentBeforeFreshMic() async {
         let count = Recorder()
         let (ready, gate) = AsyncStream<Void>.makeStream()
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
             let attempt = count.increment()
             return Link { stdin, output in
                 if attempt == 1 { return }
@@ -486,7 +527,7 @@ final class VoiceCallChannelTests: XCTestCase {
             let (bytes, reason) = pair
             let stopped = expectation(description: "stop RPC \(index)")
             stopped.assertForOverFulfill = true
-            let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
                 Link { stdin, output in
                     if index == 0 {
                         var input = stdin.makeAsyncIterator()

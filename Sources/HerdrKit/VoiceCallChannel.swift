@@ -16,7 +16,8 @@ public actor VoiceCallChannel {
     private let output: AsyncStream<Event>.Continuation
     private let callID: String
     private let client: String
-    private let openLink: @Sendable () -> RequestChannelLink
+    enum LinkPath { case sharedFirst, dedicated }
+    private let openLink: @Sendable (LinkPath) -> RequestChannelLink
     private let stop: @Sendable () async -> Void
     private let timings: Timings
 
@@ -40,6 +41,7 @@ public actor VoiceCallChannel {
     private var deadline: Task<Void, Never>?
     private var decoder = VoiceCallFrame.Decoder()
     private var generation = 0
+    private var path: LinkPath = .sharedFirst
     private var retry: Duration
     private var lastState: ContinuousClock.Instant?
     private var attached = false
@@ -48,7 +50,7 @@ public actor VoiceCallChannel {
     private var ended = false
 
     init(callID: String, version: String, timings: Timings = Timings(),
-         openLink: @escaping @Sendable () -> RequestChannelLink,
+         openLink: @escaping @Sendable (LinkPath) -> RequestChannelLink,
          stop: @escaping @Sendable () async -> Void) {
         self.callID = callID
         client = "herdrup/" + version
@@ -165,7 +167,7 @@ public actor VoiceCallChannel {
         decoder = VoiceCallFrame.Decoder()
         lastState = nil
         control("hello")
-        let link = openLink()
+        let link = openLink(path)
         runner = Task { [weak self] in
             do {
                 try await link.run(stdin: stream) { [weak self] chunk in
@@ -178,10 +180,11 @@ public actor VoiceCallChannel {
             }
             await self?.lost(current)
         }
-        // Opening a dedicated SSH connection can take the full connect
-        // budget. The overall deadline still spans all attempts and backoff.
-        heartbeat = Task { [weak self, timings] in
-            do { try await Task.sleep(for: timings.setup) } catch { return }
+        // Reserve half the initial grace for a fresh handshake if the
+        // shared open stalls. All attempts still share one overall deadline.
+        let setup = path == .sharedFirst ? min(timings.setup, timings.grace / 2) : timings.setup
+        heartbeat = Task { [weak self] in
+            do { try await Task.sleep(for: setup) } catch { return }
             await self?.setupExpired(current)
         }
     }
@@ -260,12 +263,17 @@ public actor VoiceCallChannel {
     private func lost(_ current: Int) {
         guard current == generation, !ended else { return }
         if hangingUp { return finish("hangup") }
+        // Only successive failures to establish a fresh link cost backoff.
+        // A live link going silent always gets an immediate new connection.
+        let retryImmediately = attached || path == .sharedFirst
+        path = .dedicated
         disconnect()
         if deadline == nil { startDeadline() }
         output.yield(.state(VoiceCallState(v: 1, callID: callID, paneID: nil, agent: nil,
                                          state: .reconnecting, muted: microphone.localMuteIntent, userCaption: nil,
                                          agentCaption: nil, elapsedMs: nil, micRate: nil,
                                          speakerRate: nil, reason: nil)))
+        if retryImmediately { return attach() }
         let delay = retry
         retry = min(retry * 2, timings.maximumRetry)
         runner = Task { [weak self] in

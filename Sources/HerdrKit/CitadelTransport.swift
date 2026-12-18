@@ -487,8 +487,8 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     }
 
     /// Always build the command here. The start reply's attach array is
-    /// descriptive, never shell input. Each attempt leases one shared stream
-    /// slot (or a dedicated connection at the six-channel limit).
+    /// descriptive, never shell input. Only the first attempt may lease
+    /// a shared slot. A silent TCP connection can still report isConnected.
     func voiceCallChannel(callID: String, version: String,
                           stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
         guard supportsVoiceCalls else { throw VoiceCallError.unsupported }
@@ -496,8 +496,17 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
         }
         let command = Self.herdrCommand(["voice-attach", "--call"], payload: callID, session: credentials.session)
-        return VoiceCallChannel(callID: callID, version: version,
-                                openLink: { [backend] in backend.openStreamLink(command) }, stop: stop)
+        return VoiceCallChannel(callID: callID, version: version, openLink: { [backend, connection] path in
+            switch path {
+            case .sharedFirst: return backend.openStreamLink(command)
+            case .dedicated:
+                // Reuse the dedicated link's cancellation and close handling
+                // without touching the shared client or its other channels.
+                return SharedFirstLink(shared: { nil }, dedicated: {
+                    try await connection.dedicatedChannel(running: command)
+                })
+            }
+        }, stop: stop)
     }
 
     /// Claude Code's own voice dictation, fed from the phone: stdin is 16 kHz mono s16le
