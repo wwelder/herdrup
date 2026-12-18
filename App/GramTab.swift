@@ -621,28 +621,29 @@ private struct OrchestratorPage: View {
     /// that was restarted comes back in another pane, maybe in another session.
     private func follow() async {
         guard isActive else { return }
-        found?.voiceCallCapable = false
         guard let client = FleetClients.shared.client(for: machine) else {
+            found?.voiceCallCapable = false
             problem = "This device holds no key or password for \(machine.label)."
             return
         }
         while !Task.isCancelled {
             var retrySoon = false
             do {
-                let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
+                var match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
                 guard !Task.isCancelled else { return }
-                // Keep the view's stable session/pane ID, but replace the
-                // lookup even when a harness starts in the existing pane.
+                // Publish the pane and capability together. An older listing
+                // needs a fresh ping on this session, even for the same pane.
+                if let page = match, page.voiceIdentity(destination: destination, named: agentName) != nil {
+                    do {
+                        match?.voiceCallCapable = try await page.client.voiceCallAvailable(listed: page.capabilities)
+                    } catch {
+                        // The pane is still valid for chat. Retry the probe soon.
+                        retrySoon = true
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 found = match
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
-                // The FleetClients connection can outlive a daemon update.
-                // Read every fresh listing, even for an unchanged pane. Older
-                // listings need a fresh ping on this same session instead.
-                if let match, match.voiceIdentity(destination: destination, named: agentName) != nil {
-                    let available = try await match.client.voiceCallAvailable(listed: match.capabilities)
-                    guard !Task.isCancelled else { return }
-                    found?.voiceCallCapable = available
-                }
             } catch {
                 guard !Task.isCancelled else { return }
                 found?.voiceCallCapable = false
