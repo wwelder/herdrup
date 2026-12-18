@@ -62,6 +62,7 @@ public actor HerdrClient {
     private func decodeResult<R: Decodable>(_ line: String, as: R.Type) throws -> R {
         let data = Data(line.utf8)
         if let err = try? decoder.decode(ErrorEnvelope.self, from: data) {
+            if let voice = VoiceCallError(err.error, response: data) { throw voice }
             throw err.error
         }
         return try decoder.decode(ResultEnvelope<R>.self, from: data).result
@@ -760,6 +761,21 @@ public actor HerdrClient {
             return nil
         }
         return await citadel.openPaneInput(openLine: openLine)
+    }
+
+    /// Start a live call on this session. A caller attaches separately with the returned ID.
+    public func voiceCallStart(target: String) async throws -> VoiceCallStart {
+        try await call("voice.call.start", ["target": target], as: VoiceCallStart.self)
+    }
+
+    @discardableResult
+    public func voiceCallStop(callID: String) async throws -> VoiceCallStop {
+        try await call("voice.call.stop", ["call_id": callID], as: VoiceCallStop.self)
+    }
+
+    public func voiceCallStatus(callID: String? = nil) async throws -> VoiceCallStatus {
+        let params = callID.map { ["call_id": $0] } ?? [:]
+        return try await call("voice.call.status", params, as: VoiceCallStatus.self)
     }
 
     /// Whether `streamAgentVoice` can reach `pane`: an SSH machine and a local pane.
