@@ -157,6 +157,8 @@ final class FeedStore: ObservableObject {
         /// Nil once the machine has served its feed; before that, why it has not.
         var problem: Problem?
         var served = false
+        /// The owner's messages about its cards; nil from a herdr without `feed.discuss`.
+        var messages: [FeedMessage]? = nil
         /// When the request that served `entries` started, or when an answer given here
         /// last changed them: how old this machine's count of waiting cards is.
         var readAt = Date.distantPast
@@ -166,6 +168,8 @@ final class FeedStore: ObservableObject {
     private var generation = 0
 
     private init() {
+        // ponytail: the Board's cache, from before its functions moved into the Feed (#106).
+        try? FileManager.default.removeItem(at: Self.cacheURL.deletingLastPathComponent().appendingPathComponent("board-cache.json"))
         let defaults = UserDefaults.standard
         readOrder = defaults.stringArray(forKey: "feed.read") ?? []
         readIDs = Set(readOrder)
@@ -261,9 +265,9 @@ final class FeedStore: ObservableObject {
         return settled.count - visible.count
     }
 
-    /// The filter's cards that wait for nobody: neither the owner nor their asker.
+    /// The heads of the filter's settled threads (已读与完成), newest activity first.
     private var settled: [FeedEntry] {
-        picked.filter { !$0.isPending() && !$0.isWaitingForAsker }
+        threads.filter { $0.bucket == .settled }.map(\.head)
     }
 
     /// The served entries the filter picks.
@@ -330,6 +334,18 @@ final class FeedStore: ObservableObject {
     /// notification was tapped), so a reading begun from now on is wanted, also when one is
     /// on its way already.
     func load(fresh: Bool = false) async {
+        #if DEBUG
+        if let mock = FeedMock.listing {
+            if machines.isEmpty {
+                let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
+                machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
+                                                    messages: mock.messages ?? [])
+            }
+            merge()
+            loaded = true
+            return
+        }
+        #endif
         if fresh { again = true }
         guard !loading else { return }
         loading = true
@@ -375,7 +391,7 @@ final class FeedStore: ObservableObject {
         let reading = readingsBegun
         let asked = Date()
         do {
-            guard let files = try await FleetClients.shared.feedList(for: host) else {
+            guard let listing = try await FleetClients.shared.feedList(for: host), let files = listing.cards else {
                 machines[machine] = Served(problem: .unsupported)
                 settle(machine, reading: reading, cards: [])
                 merge()
@@ -392,9 +408,12 @@ final class FeedStore: ObservableObject {
                     broken.append("\(host.label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
                 }
             }
+            if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
-                                       readAt: asked)
+                                       messages: listing.messages, readAt: asked)
             for card in cards where card.outcome != nil { outputs[card.asking] = nil }
+            let listedTokens = Set((listing.messages ?? []).map(\.message))
+            sentMessages = sentMessages.mapValues { $0.filter { !listedTokens.contains($0.message) } }.filter { !$0.value.isEmpty }
             settle(machine, reading: reading, cards: cards)
             // Before the machine's marks are settled, so what an old mark carries over is
             // sent up with the rest the first time.
@@ -691,6 +710,206 @@ final class FeedStore: ObservableObject {
         await load()
     }
 
+    // MARK: - Unified Feed (#106)
+
+    /// The owner's drag orders by `FeedThreads.orderKey`, until the publisher applies them.
+    @Published private(set) var orders: [String: FeedOrder] = UserDefaults.standard.data(forKey: "feed.orders")
+        .flatMap { try? JSONDecoder().decode([String: FeedOrder].self, from: $0) } ?? [:]
+    /// Messages sent from here that their machine has yet to list, by `FeedThread.key`.
+    @Published private(set) var sentMessages: [String: [FeedMessage]] = [:]
+
+    /// The filter's cards as threads in the owner's four buckets, each in its order (§3.3).
+    var threads: [FeedThread] { FeedThreads.threads(picked, orders: orders) }
+
+    /// The timeline's buckets, empty ones left out. Settled threads the owner has read stay
+    /// out while read cards are hidden, as the timeline always did.
+    var buckets: [(bucket: FeedBucket, threads: [FeedThread])] {
+        guard filter.isTimeline else { return [] }
+        let shown = threads.filter {
+            $0.bucket != .settled || showRead || !isRead($0.head) || readSinceSettled.contains($0.head.id)
+        }
+        return FeedBucket.allCases.compactMap { bucket in
+            let threads = shown.filter { $0.bucket == bucket }
+            return threads.isEmpty ? nil : (bucket, threads)
+        }
+    }
+
+    /// The thread an entry belongs to, as the timeline has it.
+    func thread(_ entry: FeedEntry) -> FeedThread? {
+        let key = FeedThreads.key(entry)
+        return FeedThreads.threads(entries.filter { FeedThreads.key($0) == key }, orders: orders).first
+    }
+
+    /// Whether the card's machine keeps the owner's messages (`feed.discuss`).
+    func takesDiscussion(_ entry: FeedEntry) -> Bool {
+        machines[entry.machine ?? ""]?.messages != nil
+    }
+
+    /// The owner's messages about a thread's card, oldest first: what its machine lists, and
+    /// what was sent from here since.
+    func messages(_ thread: FeedThread) -> [FeedMessage] {
+        let key = thread.key
+        let listed = (machines[thread.head.machine ?? ""]?.messages ?? [])
+            .filter { FeedThreads.key(machine: thread.head.machine, source: $0.source, id: $0.id) == key }
+        let tokens = Set(listed.map(\.message))
+        return listed + (sentMessages[key] ?? []).filter { !tokens.contains($0.message) }
+    }
+
+    /// Says something about a card without answering it (`feed.discuss`): on an open card a
+    /// question for its agent, on an answered or settled one a follow-up. The card stays where
+    /// it is. Returns whether it went.
+    func discuss(_ entry: FeedEntry, text: String, images: [FeedAttachment]) async -> Bool {
+        #if DEBUG
+        if FeedMock.listing != nil {
+            sentMessages[FeedThreads.key(entry), default: []].append(FeedMessage(
+                source: entry.source, id: entry.questionID, message: UUID().uuidString,
+                at: ISO8601DateFormatter().string(from: Date()), text: text, generation: entry.question?.generation))
+            return true
+        }
+        #endif
+        guard let client = FleetClients.shared.feedClient(forMachine: entry.machine) else {
+            failure = Failure(message: "The machine this card came from is no longer saved on this device.")
+            return false
+        }
+        do {
+            let uploads = try await upload(images, to: client)
+            if let sent = try await client.feedDiscuss(source: entry.source, id: entry.questionID, text: text,
+                                                      generation: entry.question?.generation, images: uploads) {
+                sentMessages[FeedThreads.key(entry), default: []].append(sent)
+            }
+            await load(fresh: true)
+            return true
+        } catch {
+            failure = Failure(message: Self.describe(error))
+            return false
+        }
+    }
+
+    /// The owner's answer with images: herdr's answer takes none, so they follow it at once as
+    /// a message on the same question, which its agent reads with the answer.
+    // ponytail: two requests; one `feed.act` with images once herdr takes them there.
+    func answerImages(_ entry: FeedEntry, _ images: [FeedAttachment]) async {
+        guard !images.isEmpty else { return }
+        _ = await discuss(entry, text: "（附图，随我的回答）", images: images)
+    }
+
+    /// Opens a new card, like a ticket (`feed.create`), for `source`'s publisher to pick up, on
+    /// the feed's machine. Returns whether it went.
+    func create(source: String, title: String, body: String, images: [FeedAttachment]) async -> Bool {
+        #if DEBUG
+        if FeedMock.listing != nil { return true }
+        #endif
+        let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey) ?? ""
+        let host = scope.first { $0.id.uuidString == picked }
+            ?? scope.first { machines[$0.id.uuidString]?.served == true } ?? scope.first
+        guard let host, let client = FleetClients.shared.feedClient(for: host) else {
+            failure = Failure(message: "No saved machine serves the Feed on this device.")
+            return false
+        }
+        do {
+            let uploads = try await upload(images, to: client)
+            try await client.feedCreate(source: source, title: title, body: body, images: uploads)
+            await load(fresh: true)
+            return true
+        } catch {
+            failure = Failure(message: Self.describe(error))
+            return false
+        }
+    }
+
+    private func upload(_ images: [FeedAttachment], to client: HerdrClient) async throws -> [(uploadID: String, name: String)] {
+        var uploads: [(uploadID: String, name: String)] = []
+        for image in images { uploads.append((try await client.feedUploadImage(image.data), image.name)) }
+        return uploads
+    }
+
+    static func describe(_ error: Error) -> String {
+        switch error {
+        case HerdrClient.FeedFeatureError.unsupported(let method):
+            return method == "feed.upload_chunk"
+                ? "The herdr on this machine can't take images on cards yet. Update herdr there, or send it without images."
+                : "The herdr on this machine predates \(method). Update herdr there from Settings."
+        case HerdrClient.FeedImageError.invalid: return "An image is larger than herdr takes (5 MB)."
+        case let error as APIError: return error.message
+        default: return error.localizedDescription
+        }
+    }
+
+    /// The owner dragged a card in `bucket` (`List.onMove` over `shown`, that bucket's rows):
+    /// its source's prioritised cards take the new order at once, here, and it goes to the
+    /// machine (`feed.order`) for the publisher to apply.
+    func reorder(_ shown: [FeedThread], from: IndexSet, to: Int) {
+        guard let first = from.first, shown.indices.contains(first) else { return }
+        let source = FeedThreads.orderKey(shown[first].head)
+        let moved = FeedThreads.moved(shown.map(\.id), from: from, to: to)
+        let byID = Dictionary(shown.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // The source's order across buckets 1–3, this bucket's part as the owner left it.
+        var order: [String] = []
+        for bucket in [FeedBucket.needsYou, .blocked, .moving] {
+            let rows = bucket == shown[first].bucket ? moved.compactMap { byID[$0] }
+                : threads.filter { $0.bucket == bucket }
+            order += rows.filter { FeedThreads.orderKey($0.head) == source && $0.priority != nil }.map(\.head.questionID)
+        }
+        guard !order.isEmpty else { return }
+        orders[source] = FeedOrder(order: order, at: Date())
+        UserDefaults.standard.set(try? JSONEncoder().encode(orders), forKey: "feed.orders")
+        let card = shown[first].head
+        Task { await sendOrder(order, of: card) }
+    }
+
+    private func sendOrder(_ order: [String], of card: FeedEntry) async {
+        guard let client = FleetClients.shared.feedClient(forMachine: card.machine) else { return }
+        do {
+            try await client.feedOrder(source: card.source, order: order)
+        } catch HerdrClient.FeedFeatureError.unsupported {
+            // A herdr without `feed.order`: fleet still reads the Board's order file.
+            guard card.source == "fleet" else {
+                failure = Failure(title: "Order kept on this device",
+                                  message: "The herdr on this machine predates feed.order, so \(card.source) won't see the new order until it is updated.")
+                return
+            }
+            // ponytail: fleet's file names ledger rows and its cards are q-<slug(row)>; slug(row) is
+            // the row id for plain ids. feed.order replaces this.
+            let rows = order.map { $0.hasPrefix("q-") ? String($0.dropFirst(2)) : $0 }
+            let at = orders[FeedThreads.orderKey(card)]?.at ?? Date()
+            do {
+                try await client.writeBoardOrder(BoardFiles.encode(BoardOrder(order: rows, orderAt: at)))
+            } catch {
+                failure = Failure(message: Self.describe(error))
+            }
+        } catch {
+            failure = Failure(message: Self.describe(error))
+        }
+    }
+
+    /// While the Feed is on screen: each machine's `feed.changed` events read the feed at once,
+    /// and a light poll stands in on a herdr without them. A reading keeps the list, its
+    /// scroll position and any draft.
+    func watch() async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    await self.load()
+                }
+            }
+            for host in scope { group.addTask { await self.listen(host) } }
+        }
+    }
+
+    private func listen(_ host: SavedHost) async {
+        guard let client = FleetClients.shared.feedClient(for: host) else { return }
+        do {
+            for try await line in client.subscribe([Subscription(.feedChanged)]) {
+                if case .event(let kind, _, _) = line, kind == SubscriptionType.feedChanged.rawValue {
+                    await load(fresh: true)
+                }
+            }
+        } catch {
+            // A herdr that predates the event refuses it; the poll stands in.
+        }
+    }
+
     /// An answered card is read, on every device, whatever was marked.
     func isRead(_ entry: FeedEntry) -> Bool { entry.reply != nil || readIDs.contains(entry.id) }
     func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.asking == entry.asking } }
@@ -730,6 +949,9 @@ final class FeedStore: ObservableObject {
 struct FeedView: View {
     @ObservedObject private var store = FeedStore.shared
     @State private var path: [FeedPage] = []
+    @State private var editMode: EditMode = .inactive
+    @State private var creating = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -764,8 +986,13 @@ struct FeedView: View {
             }
             Task { await store.load() }
         }
-        .modifier(FeedAnswerPrompts(shown: path.isEmpty))
+        .modifier(FeedAnswerPrompts(shown: path.isEmpty && !creating))
+        .sheet(isPresented: $creating) { FeedCreateSheet() }
         .task { await store.load() }
+        // Live while on screen: `feed.changed`, with a light poll on a herdr without it.
+        .task(id: scenePhase == .active) {
+            if scenePhase == .active { await store.watch() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await store.load() }
         }
@@ -798,6 +1025,23 @@ struct FeedView: View {
             }
             .accessibilityIdentifier("feed-timeline")
             Spacer(minLength: 8)
+            if editMode.isEditing {
+                Button("Done") { editMode = .inactive }
+                    .font(Typography.app(15, .semibold))
+                    .accessibilityIdentifier("feed-reorder-done")
+            }
+            Button { creating = true } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Palette.text)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .gramGlass(Capsule())
+            .keyboardShortcut("n", modifiers: .command)
+            .accessibilityLabel("New card")
+            .accessibilityIdentifier("feed-new-card")
             let unread = store.visible.filter { !store.isRead($0) }
             Button {
                 store.setRead(unread, true)
@@ -841,44 +1085,47 @@ struct FeedView: View {
     }
 
     private var timeline: some View {
-        let pending = store.pending
-        let waiting = store.waiting
+        let buckets = store.buckets
         let entries = store.visible
         return List {
-            if !pending.isEmpty {
-                Section {
-                    ForEach(pending, id: \.asking) { entry in
-                        FeedAskCard(entry: entry, sending: store.sending.contains(entry.asking),
-                                    onOpen: { path.append(FeedPage(asking: entry.asking)) },
-                                    onChoose: { store.choose(entry, $0, text: nil) })
-                            .listRowBackground(Palette.ground)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            if store.filter.isTimeline {
+                ForEach(buckets, id: \.bucket) { group in
+                    if group.bucket == .settled {
+                        // Grouped by day, newest activity first; the bucket's name over its first day.
+                        let days = threadDays(group.threads)
+                        ForEach(Array(days.enumerated()), id: \.element.day) { index, day in
+                            Section {
+                                ForEach(day.threads) { thread in settledRow(thread) }
+                            } header: {
+                                sectionHeader(index == 0 ? "\(group.bucket.title) (\(group.threads.count)) · \(day.day)" : day.day,
+                                              tint: Palette.textFaint)
+                                    .accessibilityIdentifier(index == 0 ? "feed-bucket-settled" : "feed-day")
+                            }
+                        }
+                    } else {
+                        Section {
+                            ForEach(group.threads) { thread in activeRow(thread, in: group.threads) }
+                                .onMove { store.reorder(group.threads, from: $0, to: $1) }
+                        } header: {
+                            sectionHeader("\(group.bucket.title) (\(group.threads.count))", tint: tint(group.bucket))
+                                .accessibilityIdentifier("feed-bucket-\(group.bucket)")
+                        }
                     }
-                } header: {
-                    sectionHeader("Needs you", tint: Palette.waiting)
+                }
+            } else {
+                // Answered cards are in the order of the answers, so under the day of the answer.
+                ForEach(days(entries, by: store.filter == .answered ? { $0.reply?.at } : { $0.date }), id: \.day) { day in
+                    Section {
+                        ForEach(day.entries, id: \.asking) { entry in row(entry) }
+                    } header: {
+                        sectionHeader(day.day, tint: Palette.textFaint)
+                    }
                 }
             }
-            if !waiting.isEmpty {
-                Section {
-                    ForEach(waiting, id: \.asking) { entry in row(entry) }
-                } header: {
-                    sectionHeader("Waiting for the asker", tint: Palette.textDim)
-                        .accessibilityIdentifier("feed-waiting")
-                }
-            }
-            // Answered cards are in the order of the answers, so under the day of the answer.
-            ForEach(days(entries, by: store.filter == .answered ? { $0.reply?.at } : { $0.date }), id: \.day) { day in
-                Section {
-                    ForEach(day.entries, id: \.asking) { entry in row(entry) }
-                } header: {
-                    sectionHeader(day.day, tint: Palette.textFaint)
-                }
-            }
-            if entries.isEmpty {
+            if store.filter.isTimeline ? buckets.isEmpty : entries.isEmpty {
                 Text(store.filter == .starred ? "Star an item to keep it here."
                      : store.filter == .answered ? "A card you answer stays here for 30 days from your answer. Where its herdr keeps receipts it stays until its asker reports done, and 30 days from then."
-                     : store.hiddenReadCount > 0 || !pending.isEmpty || !waiting.isEmpty ? "All caught up."
+                     : store.hiddenReadCount > 0 ? "All caught up."
                      : "Nothing here yet.")
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
@@ -913,8 +1160,82 @@ struct FeedView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .environment(\.editMode, $editMode)
         .modifier(NoTopScrollEdgeEffect())
         .refreshable { store.settle(); await store.load() }
+    }
+
+    private func tint(_ bucket: FeedBucket) -> Color {
+        switch bucket {
+        case .needsYou: return Palette.waiting
+        case .blocked: return Palette.died
+        case .moving: return Palette.brand
+        case .settled: return Palette.textFaint
+        }
+    }
+
+    /// A row of buckets 1–3: the question card with its buttons, or the workstream's line.
+    @ViewBuilder
+    private func activeRow(_ thread: FeedThread, in shown: [FeedThread]) -> some View {
+        let entry = thread.head
+        let open = { path.append(FeedPage(asking: entry.asking)) }
+        Group {
+            if entry.isPending() {
+                FeedAskCard(entry: entry, thread: thread, sending: store.sending.contains(entry.asking),
+                            onOpen: open, onChoose: { store.choose(entry, $0, text: nil) })
+                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                    .listRowSeparator(.hidden)
+            } else {
+                Button(action: open) {
+                    FeedWorkRow(thread: thread, read: store.isRead(entry), longest: thread.id == longestBlock(shown))
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
+                .listRowSeparatorTint(Palette.hairlineQuiet)
+            }
+        }
+        .listRowBackground(Palette.ground)
+        .contextMenu {
+            if thread.priority != nil, let index = shown.firstIndex(of: thread) {
+                Button { editMode = .active } label: { Label("调整优先级", systemImage: "arrow.up.arrow.down") }
+                if index > 0 {
+                    Button { store.reorder(shown, from: [index], to: index - 1) } label: { Label("Move up", systemImage: "arrow.up") }
+                }
+                if index < shown.count - 1 {
+                    Button { store.reorder(shown, from: [index], to: index + 2) } label: { Label("Move down", systemImage: "arrow.down") }
+                }
+            }
+            Button { store.toggleStar(entry) } label: {
+                Label(store.isStarred(entry) ? "Unstar" : "Star", systemImage: store.isStarred(entry) ? "star.slash" : "star")
+            }
+        }
+    }
+
+    /// The thread blocked longest, when more than one is really blocked (not a scheduled wait).
+    private func longestBlock(_ shown: [FeedThread]) -> String? {
+        let blocked = shown.filter { $0.bucket == .blocked && $0.head.work?.until == nil && $0.head.work?.blockedSince != nil }
+        guard blocked.count > 1 else { return nil }
+        return blocked.min { $0.head.work!.blockedSince! < $1.head.work!.blockedSince! }?.id
+    }
+
+    /// A settled thread: the card's row and one line about its thread.
+    private func settledRow(_ thread: FeedThread) -> some View {
+        row(thread.head, summary: feedThreadSummary(thread))
+    }
+
+    private struct ThreadDay { let day: String; let threads: [FeedThread] }
+
+    private func threadDays(_ threads: [FeedThread]) -> [ThreadDay] {
+        var result: [ThreadDay] = []
+        for thread in threads {
+            let day = thread.updatedAt.map { GramDates.separator(for: $0).day } ?? "Undated"
+            if result.last?.day == day {
+                result[result.count - 1] = ThreadDay(day: day, threads: result[result.count - 1].threads + [thread])
+            } else {
+                result.append(ThreadDay(day: day, threads: [thread]))
+            }
+        }
+        return result
     }
 
     /// Fills its row with the ground, so a pinned header covers the rows passing under it
@@ -931,11 +1252,11 @@ struct FeedView: View {
             .listRowInsets(EdgeInsets())
     }
 
-    private func row(_ entry: FeedEntry) -> some View {
+    private func row(_ entry: FeedEntry, summary: String? = nil) -> some View {
         let read = store.isRead(entry)
         let starred = store.isStarred(entry)
         return Button { path.append(FeedPage(asking: entry.asking)) } label: {
-            FeedRow(entry: entry, read: read, starred: starred, output: store.outputs[entry.asking])
+            FeedRow(entry: entry, read: read, starred: starred, output: store.outputs[entry.asking], summary: summary)
         }
         .buttonStyle(.plain)
         .listRowBackground(Palette.ground)
@@ -1081,7 +1402,7 @@ private struct FeedMeta: View {
                 .kerning(0.6)
                 .lineLimit(1)
             if let date = entry.date {
-                Text(verbatim: date.formatted(date: .omitted, time: .shortened))
+                Text(verbatim: feedClock(date))
                     .font(Typography.app(12))
             }
             Spacer(minLength: 0)
@@ -1107,6 +1428,144 @@ private func feedTime(_ date: Date) -> String {
         : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
 }
 
+/// `feedTime` with the zone (PST/PDT on the owner's phone): what the Unified Feed's times
+/// say, on both platforms.
+func feedClock(_ date: Date) -> String {
+    Calendar.current.isDateInToday(date)
+        ? date.formatted(.dateTime.hour().minute().timeZone(.specificName(.short)))
+        : date.formatted(.dateTime.month(.abbreviated).day().hour().minute().timeZone(.specificName(.short)))
+}
+
+/// A settled thread in one line: `第2轮 · 5 步 · 最新：merged · w12 · 2:03 PM PST`.
+private func feedThreadSummary(_ thread: FeedThread) -> String? {
+    let steps = thread.steps
+    var parts: [String] = []
+    if thread.round > 1 { parts.append("第\(thread.round)轮") }
+    if !steps.isEmpty { parts.append("\(steps.count) 步") }
+    if let last = steps.max(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
+        parts.append("最新：" + [last.kind, last.by, last.date.map(feedClock)].compactMap { $0 }.joined(separator: " · "))
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// `#2`: a workstream's place among the owner's priorities.
+private struct FeedPriorityBadge: View {
+    let priority: Double?
+
+    var body: some View {
+        if let priority {
+            Text(verbatim: "#" + (priority == priority.rounded() ? String(Int(priority)) : String(priority)))
+                .font(Typography.app(12, .bold))
+                .foregroundStyle(Palette.text)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Palette.surfaceRaised))
+                .accessibilityLabel("Priority \(priority.formatted())")
+        }
+    }
+}
+
+private struct FeedChip: View {
+    let text: String
+    var tint: Color = Palette.textDim
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(Typography.app(12, .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .overlay(Capsule().strokeBorder(tint.opacity(0.5)))
+    }
+}
+
+/// A workstream in 需要你 (blocked on the owner, no question), 卡在别处 or 进行中: who or
+/// what it waits on and for how long, or its last verified progress, with its agent, ETA
+/// and what is next. Ages stay live.
+private struct FeedWorkRow: View {
+    let thread: FeedThread
+    let read: Bool
+    let longest: Bool
+
+    var body: some View {
+        let entry = thread.head
+        let work = entry.work
+        HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .fill(read ? Color.clear : Palette.brand)
+                .frame(width: 8, height: 8)
+                .padding(.top, 5)
+            VStack(alignment: .leading, spacing: 4) {
+                FeedMeta(entry: entry)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    FeedPriorityBadge(priority: thread.priority)
+                    Text(verbatim: entry.title)
+                        .font(Typography.app(17, .semibold))
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(3)
+                }
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    status(thread, now: context.date)
+                }
+                if let next = work?.next, thread.bucket == .moving {
+                    Text(verbatim: "下一步：" + next)
+                        .font(Typography.app(14))
+                        .foregroundStyle(Palette.textDim)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    if let agent = work?.agent {
+                        Label(agent, systemImage: "person.crop.circle")
+                            .font(Typography.app(12))
+                            .foregroundStyle(Palette.textFaint)
+                            .lineLimit(1)
+                    }
+                    if let eta = work?.eta, thread.bucket == .moving { FeedChip(text: "ETA " + eta) }
+                    if longest { FeedChip(text: "最久", tint: Palette.died) }
+                    if thread.round > 1 { FeedChip(text: "第\(thread.round)轮") }
+                }
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("feed-work-\(entry.cardID)")
+    }
+
+    @ViewBuilder
+    private func status(_ thread: FeedThread, now: Date) -> some View {
+        let work = thread.head.work
+        let receiptOwed = ([thread.head] + thread.members).last { $0.state == .overdue || $0.state == .failed }
+        if thread.bucket == .moving, let progress = work?.progress {
+            // Grey once the last verified progress is 4 h old: a "moving" claim to doubt.
+            let stale = work?.progressAt.map { now.timeIntervalSince($0) > 4 * 3600 } ?? true
+            line("arrow.forward.circle", progress + (work?.progressAt.map { " · " + feedClock($0) } ?? ""),
+                 stale ? Palette.textFaint : Palette.done)
+        } else if thread.bucket == .moving, thread.head.state == .answeredWaiting || receiptOwed == nil {
+            line("hourglass", "已回答，agent 处理中", Palette.textDim)
+        } else if let until = work?.until {
+            line("clock", "等到 " + feedClock(until), Palette.textDim)
+        } else if let owed = receiptOwed {
+            let who = owed.asker.map { $0.agent.isEmpty ? $0.paneID : $0.agent } ?? "asker"
+            let since = owed.reply?.at.map { " · " + BoardTime.span(now.timeIntervalSince($0)) } ?? ""
+            line(owed.state == .failed ? "xmark.octagon" : "exclamationmark.circle",
+                 (owed.state == .failed ? "\(who) 没能完成" : "等 \(who) 回执") + since, Palette.waiting)
+        } else if let on = work?.blockedOn {
+            line("hand.raised", on + (work?.blockedSince.map { " · " + BoardTime.span(now.timeIntervalSince($0)) } ?? ""),
+                 Palette.died)
+        } else if let problem = thread.head.problem {
+            line("exclamationmark.triangle", problem, Palette.died)
+        }
+    }
+
+    private func line(_ icon: String, _ text: String, _ tint: Color) -> some View {
+        Label { Text(verbatim: text).lineLimit(2) } icon: { Image(systemName: icon).font(.system(size: 12)) }
+            .font(Typography.app(14, .medium))
+            .foregroundStyle(tint)
+    }
+}
+
 /// How long ago, in a few letters: "12 min. ago".
 private func feedAgo(_ date: Date) -> String {
     // A machine's clock a little ahead of the phone's must not read "in 5 sec.".
@@ -1125,6 +1584,7 @@ private func feedPreview(_ entry: FeedEntry) -> String {
 /// words when none of the card's choices is the one they want.
 private struct FeedAskCard: View {
     let entry: FeedEntry
+    var thread: FeedThread? = nil
     let sending: Bool
     let onOpen: () -> Void
     let onChoose: (FeedAction) -> Void
@@ -1132,16 +1592,30 @@ private struct FeedAskCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             FeedMeta(entry: entry)
-            Text(verbatim: entry.title)
-                .font(Typography.app(17, .semibold))
-                .foregroundStyle(Palette.text)
-                .lineLimit(3)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                FeedPriorityBadge(priority: thread?.priority)
+                if let round = thread?.round, round > 1 { FeedChip(text: "第\(round)轮", tint: Palette.waiting) }
+                Text(verbatim: entry.title)
+                    .font(Typography.app(17, .semibold))
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(3)
+            }
             let preview = feedPreview(entry)
             if !preview.isEmpty, preview != entry.title {
                 Text(verbatim: preview)
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
                     .lineLimit(3)
+            }
+            // One collapsed line about the round before: what the owner said, and how much
+            // happened since.
+            if let thread, let previous = thread.previous, let answer = previous.replySummary {
+                let since = thread.steps.filter { ($0.date ?? .distantPast) > (previous.reply?.at ?? .distantFuture) }.count
+                Text(verbatim: "上次（\(previous.reply?.at.map(feedClock) ?? "")）你回答「\(answer)」" + (since > 0 ? " → \(since) 步" : ""))
+                    .font(Typography.app(13))
+                    .foregroundStyle(Palette.textFaint)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("feed-previous-round")
             }
             FeedImagesRow(entry: entry)
             FeedActionButtons(entry: entry, sending: sending, onChoose: onChoose, onReply: onOpen)
@@ -1287,6 +1761,7 @@ private struct FeedRow: View {
     let read: Bool
     let starred: Bool
     let output: String?
+    var summary: String? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -1311,6 +1786,12 @@ private struct FeedRow: View {
                 }
                 FeedImagesRow(entry: entry, height: 56)
                 FeedStatusLine(entry: entry, output: output)
+                if let summary {
+                    Text(verbatim: summary)
+                        .font(Typography.app(13))
+                        .foregroundStyle(Palette.textFaint)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.vertical, 10)
@@ -1361,6 +1842,11 @@ struct FeedReaderView: View {
     @AppStorage(ChatTextSize.storageKey) private var fontSize = ChatTextSize.defaultPoints
     /// The agent whose page is open over the card, to ask about it.
     @State private var asking: FeedAskTarget?
+    /// On an open card: deciding it (the answer bar), or discussing it with its agent.
+    @State private var discussing = false
+    @State private var discussText = ""
+    /// Images that go with the answer, as a message on the same question once it is sent.
+    @State private var answerImages: [FeedAttachment] = []
 
     init(page: FeedPage) {
         _pinned = State(initialValue: page.asking)
@@ -1419,7 +1905,7 @@ struct FeedReaderView: View {
         let (entry, doubt) = shown
         // A question pages through the other questions, an answer its asker has yet to confirm
         // through the others like it; anything else through the timeline.
-        let list = [store.pending, store.waiting].first { $0.contains { $0.id == entry?.id } } ?? store.visible
+        let list = store.filter.isTimeline ? store.buckets.flatMap { $0.threads.map(\.head) } : store.visible
         // A notification's page is not a place in the Feed's lists: it does not page on to
         // cards that take answers.
         let index = pinned == nil ? nil : list.firstIndex { $0.id == entry?.id }
@@ -1438,6 +1924,14 @@ struct FeedReaderView: View {
                         if !doubt.text.isEmpty { doubtBar(doubt) }
                     } else if entry.asking == pinned, entry.isPending() {
                         answerBar(entry)
+                    } else if pinned != nil, store.takesDiscussion(entry) {
+                        // Never hidden on a card that takes no answer: follow up on any of them.
+                        FeedDiscussBar(entry: entry, text: $discussText)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .conversationColumn(cap: Self.compactWidth)
+                            .background(Palette.ground)
+                            .overlay(alignment: .top) { Rectangle().fill(Palette.hairlineQuiet).frame(height: 1) }
                     }
                 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
@@ -1501,6 +1995,11 @@ struct FeedReaderView: View {
         .onChange(of: store.answered) { _, answered in
             guard let answered, answered.asking == pinned else { return }
             store.answered = nil
+            if !answerImages.isEmpty, let card = store.entry(answered.asking) ?? last {
+                let images = answerImages
+                answerImages = []
+                Task { await store.answerImages(card, images) }
+            }
             if let next = answered.next.flatMap({ store.entry($0) }) {
                 show(next)
             } else {
@@ -1540,11 +2039,25 @@ struct FeedReaderView: View {
             .font(Self.titleFont(entry.title))
             .foregroundStyle(Palette.text)
             .padding(.top, 6)
+            let thread = store.thread(entry)
+            if let thread {
+                HStack(spacing: 6) {
+                    FeedChip(text: thread.bucket.title, tint: Self.tint(thread.bucket))
+                    FeedPriorityBadge(priority: thread.priority)
+                    if thread.round > 1 { FeedChip(text: "第\(thread.round)轮") }
+                }
+                .padding(.top, 8)
+                .accessibilityIdentifier("feed-reader-chips")
+            }
             if let date = entry.date {
-                Text(verbatim: date.formatted(date: .long, time: .shortened))
+                Text(verbatim: date.formatted(.dateTime.year().month().day().hour().minute().timeZone(.specificName(.short))))
                     .font(Typography.app(13))
                     .foregroundStyle(Palette.textFaint)
                     .padding(.top, 4)
+            }
+            if let work = entry.work {
+                FeedWorkPanel(work: work, priority: thread?.priority)
+                    .padding(.top, 14)
             }
             if !entry.body.isEmpty {
                 ChatMarkdownView(markdown: entry.body, tone: .article)
@@ -1554,12 +2067,25 @@ struct FeedReaderView: View {
                 .padding(.top, 18)
             FeedStatusLine(entry: entry, output: store.outputs[entry.asking], lines: nil)
                 .padding(.top, 18)
+            if let thread {
+                FeedHistorySection(thread: thread, messages: store.messages(thread))
+                    .padding(.top, 22)
+            }
         }
         .textSelection(.enabled)
         .padding(.horizontal, 20)
         .padding(.top, 8)
         .padding(.bottom, 32)
         .conversationColumn(cap: Self.compactWidth, probe: "feed-column")
+    }
+
+    static func tint(_ bucket: FeedBucket) -> Color {
+        switch bucket {
+        case .needsYou: return Palette.waiting
+        case .blocked: return Palette.died
+        case .moving: return Palette.brand
+        case .settled: return Palette.textDim
+        }
     }
 
     /// The most a card takes on a phone. On a wide window the shared conversation column
@@ -1583,14 +2109,46 @@ struct FeedReaderView: View {
         let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let sending = store.sending.contains(entry.asking)
         let placeholder = entry.input.flatMap { $0.isEmpty ? nil : $0 } ?? "Reply"
-        let ask: (() -> Void)? = FeedAskTarget(entry).map { target in
+        let discusses = store.takesDiscussion(entry)
+        // Asking the agent about the card happens in the card where its herdr keeps messages;
+        // elsewhere the agent's own page opens over it.
+        let ask: (() -> Void)? = discusses ? { typing = false; discussing = true } : FeedAskTarget(entry).map { target in
             return {
                 typing = false
                 asking = target
             }
         }
         return VStack(alignment: .leading, spacing: 10) {
+            if discusses {
+                // Two things the owner can do with an open card, never confused: decide it, or
+                // talk about it without deciding.
+                Picker("", selection: $discussing) {
+                    Text("决定 · Decide").tag(false)
+                    Text("讨论 · Discuss").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("feed-mode")
+            }
+            if discussing && discusses {
+                FeedDiscussBar(entry: entry, text: $discussText)
+            } else {
+                decideBar(entry, note: note, sending: sending, placeholder: placeholder, ask: ask)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        // Under the card, in the same column.
+        .conversationColumn(cap: Self.compactWidth)
+        .background(Palette.ground)
+        .overlay(alignment: .top) { Rectangle().fill(Palette.hairlineQuiet).frame(height: 1) }
+    }
+
+    @ViewBuilder
+    private func decideBar(_ entry: FeedEntry, note: String, sending: Bool, placeholder: String,
+                           ask: (() -> Void)?) -> some View {
+            FeedAttachmentStrip(images: $answerImages)
             HStack(alignment: .bottom, spacing: 8) {
+                FeedAttachButton(images: $answerImages)
                 TextField(placeholder, text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
@@ -1611,6 +2169,7 @@ struct FeedReaderView: View {
                         .background(Circle().fill(note.isEmpty ? Palette.textFaint : Palette.text))
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
                 .disabled(note.isEmpty || sending)
                 .accessibilityLabel("Send")
             }
@@ -1623,13 +2182,6 @@ struct FeedReaderView: View {
             } else if sending {
                 ProgressView().controlSize(.small).tint(Palette.textDim)
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        // Under the card, in the same column.
-        .conversationColumn(cap: Self.compactWidth)
-        .background(Palette.ground)
-        .overlay(alignment: .top) { Rectangle().fill(Palette.hairlineQuiet).frame(height: 1) }
     }
 
     private func move(_ list: [FeedEntry], _ index: Int?, _ delta: Int) {
@@ -1641,6 +2193,9 @@ struct FeedReaderView: View {
         pinned = next.asking
         last = nil
         text = ""
+        discussText = ""
+        discussing = false
+        answerImages = []
         store.setRead([next], true)
     }
 }
@@ -1791,5 +2346,167 @@ struct FeedTimelineList: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// The Board's row on the card's page: state, who or what it waits on and since when (or
+/// until), the last verified progress, what is next, the ETA and the agent.
+private struct FeedWorkPanel: View {
+    let work: FeedWork
+    let priority: Double?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    FeedChip(text: work.state == .moving ? "进行中" : work.state == .blocked ? "卡住" : "完成",
+                             tint: work.state == .moving ? Palette.brand : work.state == .blocked ? Palette.died : Palette.done)
+                    FeedPriorityBadge(priority: priority)
+                }
+                if let until = work.until {
+                    field("等到", feedClock(until))
+                } else if let on = work.blockedOn, work.state == .blocked {
+                    field("卡在", on + (work.blockedSince.map { " · " + BoardTime.span(context.date.timeIntervalSince($0)) } ?? ""))
+                }
+                if let progress = work.progress {
+                    field("进展", progress + (work.progressAt.map { " · " + feedClock($0) } ?? ""))
+                }
+                if let next = work.next { field("下一步", next) }
+                if let eta = work.eta { field("ETA", eta) }
+                if let agent = work.agent { field("Agent", agent) }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .accessibilityIdentifier("feed-work-panel")
+    }
+
+    private func field(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: label)
+                .font(Typography.app(13, .semibold))
+                .foregroundStyle(Palette.textFaint)
+                .frame(width: 52, alignment: .leading)
+            Text(verbatim: value)
+                .font(Typography.app(14))
+                .foregroundStyle(Palette.text)
+        }
+    }
+}
+
+/// "历史与进展": the card's whole life, oldest first, with each round under its header and
+/// the owner's messages and their replies in line. Collapsed on a card still in play (bar
+/// its newest few lines), open on a settled one or one with a discussion.
+private struct FeedHistorySection: View {
+    let thread: FeedThread
+    let messages: [FeedMessage]
+    @State private var expanded: Bool
+
+    init(thread: FeedThread, messages: [FeedMessage]) {
+        self.thread = thread
+        self.messages = messages
+        _expanded = State(initialValue: thread.bucket == .settled || !messages.isEmpty)
+    }
+
+    var body: some View {
+        let events = thread.timeline(messages: messages)
+        if !events.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Button { withAnimation { expanded.toggle() } } label: {
+                    HStack {
+                        Text(verbatim: "历史与进展 · \(events.count)")
+                            .font(Typography.app(15, .semibold))
+                            .foregroundStyle(Palette.text)
+                        Spacer()
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .foregroundStyle(Palette.textDim)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("feed-history")
+                ForEach(expanded ? events : Array(events.suffix(3))) { event in
+                    if event.kind == .asked, thread.round > 1, let round = event.round {
+                        Text(verbatim: "第\(round)轮 · " + (event.at.map(feedClock) ?? "") + " — " + event.text)
+                            .font(Typography.app(13, .bold))
+                            .foregroundStyle(Palette.textDim)
+                            .padding(.top, 4)
+                    }
+                    FeedEventRow(event: event, card: thread.head)
+                }
+            }
+        }
+    }
+}
+
+private struct FeedEventRow: View {
+    let event: FeedEvent
+    let card: FeedEntry
+    @State private var whole = false
+
+    var body: some View {
+        let mine = event.kind == .message
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 18)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: [event.at.map(feedClock), event.by].compactMap { $0 }.joined(separator: " · "))
+                    .font(Typography.app(12))
+                    .foregroundStyle(Palette.textFaint)
+                Text(verbatim: event.text)
+                    .font(Typography.app(15))
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(whole ? nil : 3)
+                    .onTapGesture { whole.toggle() }
+                if let message = event.message {
+                    if let images = message.images {
+                        FeedImagesRow(entry: card, images: images, message: message.message, height: 72, opensFullSize: true)
+                    }
+                    Text(verbatim: event.answered ? "已回复" : "已送达 · 等 agent 回复")
+                        .font(Typography.app(12))
+                        .foregroundStyle(event.answered ? Palette.done : Palette.textFaint)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(mine ? 8 : 0)
+        .background(mine ? Palette.brand.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("feed-event")
+    }
+
+    private var icon: String {
+        switch event.kind {
+        case .asked: return "questionmark.circle"
+        case .answered: return "arrowshape.turn.up.left.fill"
+        case .receipt(let done): return done ? "checkmark.circle.fill" : "xmark.octagon.fill"
+        case .message: return "person.fill"
+        case .reply: return "bubble.left.fill"
+        case .step(let kind):
+            switch kind {
+            case "merged": return "arrow.triangle.merge"
+            case "deployed": return "shippingbox"
+            case "validated": return "checkmark.seal"
+            case "failed": return "xmark.octagon"
+            case "blocked": return "hand.raised"
+            case "progress", "moving": return "arrow.forward.circle"
+            case "reopened": return "arrow.uturn.backward.circle"
+            case "closed": return "flag.checkered"
+            default: return "circle.fill"
+            }
+        }
+    }
+
+    private var tint: Color {
+        switch event.kind {
+        case .message, .reply: return Palette.brand
+        case .receipt(let done): return done ? Palette.done : Palette.died
+        case .answered: return Palette.text
+        default: return Palette.textDim
+        }
     }
 }
