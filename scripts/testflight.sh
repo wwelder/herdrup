@@ -107,6 +107,7 @@ xcodebuild archive \
   -configuration "$CONFIG" \
   -destination "$DESTINATION" \
   -archivePath "$ARCHIVE" \
+  -derivedDataPath "$BUILD_DIR/dd-release" \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   -allowProvisioningUpdates
 
@@ -123,6 +124,8 @@ if [ "$UPLOAD" = "1" ]; then
     -exportPath "$EXPORT_DIR" \
     -allowProvisioningUpdates
   echo "==> uploaded (build $BUILD_NUMBER). It appears in TestFlight after Apple finishes processing."
+  # Uploaded: archive, export and release DerivedData are dead weight (~1.5 GB a build).
+  rm -rf "$ARCHIVE" "$EXPORT_DIR" "$BUILD_DIR/dd-release"
 else
   echo "==> export the signed package (no upload)"
   xcodebuild -exportArchive \
