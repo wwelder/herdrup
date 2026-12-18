@@ -435,6 +435,7 @@ final class OrchestratorReadMarks: ObservableObject {
 /// Finds an orchestrator's agent on its machine, for its page and for Gram's sidebar.
 enum OrchestratorLookup {
     struct Match {
+        let lookupID = UUID()
         let client: HerdrClient
         let agent: AgentInfo
         let capabilities: ServerCapabilities?
@@ -619,21 +620,25 @@ private struct OrchestratorPage: View {
         while !Task.isCancelled {
             var retrySoon = false
             do {
-                var match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
+                let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
                 guard !Task.isCancelled else { return }
-                // Publish the pane and capability together. An older listing
-                // needs a fresh ping on this session, even for the same pane.
-                if let page = match, page.voiceIdentity(destination: destination, named: agentName) != nil {
-                    do {
-                        match?.voiceCallCapable = try await page.client.voiceCallAvailable(listed: page.capabilities)
-                    } catch {
-                        // The pane is still valid for chat. Retry the probe soon.
-                        retrySoon = true
-                    }
-                }
-                guard !Task.isCancelled else { return }
+                // Chat follows the resolved pane immediately. Calling starts
+                // disabled until this exact lookup proves support.
                 found = match
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
+                if let page = match, page.voiceIdentity(destination: destination, named: agentName) != nil {
+                    if let listed = page.capabilities {
+                        found?.voiceCallCapable = page.client.canMakeVoiceCalls && listed.voiceCall
+                    } else {
+                        do {
+                            let available = try await page.client.voiceCallAvailable(listed: nil)
+                            guard !Task.isCancelled else { return }
+                            if found?.lookupID == page.lookupID { found?.voiceCallCapable = available }
+                        } catch {
+                            retrySoon = true
+                        }
+                    }
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 found?.voiceCallCapable = false

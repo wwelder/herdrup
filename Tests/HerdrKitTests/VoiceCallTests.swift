@@ -289,7 +289,8 @@ final class VoiceCallTests: XCTestCase {
             func roundTrip(_ requestLine: String) async throws -> String {
                 attempts += 1
                 if attempts == 1 { throw TransportError.closedBeforeResponse }
-                let on = attempts == 2
+                if attempts == 2 { try await Task.sleep(for: .seconds(10)) }
+                let on = attempts == 3
                 return #"{"id":"p","result":{"type":"pong","capabilities":{"voice_call":\#(on)}}}"#
             }
             nonisolated func stream(_ requestLine: String) -> AsyncThrowingStream<String, Error> {
@@ -306,6 +307,12 @@ final class VoiceCallTests: XCTestCase {
             _ = try await client.voiceCallAvailable(listed: nil)
             XCTFail("Failed ping must not stick")
         } catch TransportError.closedBeforeResponse {}
+        let start = ContinuousClock.now
+        do {
+            _ = try await client.voiceCallAvailable(listed: nil)
+            XCTFail("A stalled optional ping must time out")
+        } catch is DeadlineExceeded {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
         let recovered = try await client.voiceCallAvailable(listed: nil)
         XCTAssertTrue(recovered)
         let off = try JSONDecoder().decode(ServerCapabilities.self, from: Data("{}".utf8))

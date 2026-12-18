@@ -771,7 +771,11 @@ public actor HerdrClient {
     public func voiceCallAvailable(listed: ServerCapabilities?) async throws -> Bool {
         guard canMakeVoiceCalls else { return false }
         if let listed { return listed.voiceCall }
-        return try await serverCapabilities()?.voiceCall == true
+        // Give this lookup its own bounded ping. Joining a shared in-flight
+        // ping could reuse a reply from a previous, already expired lookup.
+        return try await SerialDeadlineQueue.race(timeout: 2) {
+            try await self.call("ping", EmptyParams(), as: CapabilityPingResult.self).capabilities?.voiceCall == true
+        }
     }
 
     /// A successful start reserves the host even if the rest of the reply
