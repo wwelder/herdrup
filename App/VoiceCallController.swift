@@ -77,9 +77,16 @@ final class VoiceCallController {
         return muted || engine.interrupted ? .muted : phase
     }
 
-    @ObservationIgnored private var target: VoiceCallTarget?
+    // A late start can allocate a host after local End. Retain its last
+    // matching page until cleanup, even if a different call is now active.
+    private final class Call {
+        var target: VoiceCallTarget?
+        init(_ target: VoiceCallTarget) { self.target = target }
+    }
+
+    @ObservationIgnored private var session: Call?
+    private var target: VoiceCallTarget? { session?.target }
     private var selected: VoiceCallIdentity?
-    @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var channel: VoiceCallChannel?
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var hostStart: UInt64?
@@ -89,10 +96,9 @@ final class VoiceCallController {
     func start(_ target: VoiceCallTarget, name: String) {
         guard !active, target.canStart else { return }
         guard !SpeechDictator.micInUse else { return show("Finish dictation before starting a call.") }
-        self.target = target
+        let token = Call(target)
+        session = token
         self.name = name
-        session = UUID()
-        let token = session
         selected = target.identity
         destination = target.identity.destination
         phase = .starting
@@ -104,10 +110,10 @@ final class VoiceCallController {
         Task { await connect(target, token: token) }
     }
 
-    private func connect(_ target: VoiceCallTarget, token: UUID) async {
-        guard session == token else { return }
+    private func connect(_ target: VoiceCallTarget, token: Call) async {
+        guard session === token else { return }
         let allowed = await LiveVoiceEngine.permission()
-        guard session == token else { return }
+        guard session === token else { return }
         guard allowed else { return finish("Enable Microphone for herdrup in Settings to make voice calls.") }
 
         let client = target.client
@@ -120,7 +126,7 @@ final class VoiceCallController {
             // Permission can sit open indefinitely. Resolve the original name
             // and pane again on the original session before starting the host.
             let listing = try await client.agentListing()
-            guard session == token else { return }
+            guard session === token else { return }
             guard selected == identity, listing.agents.contains(where: {
                 identity.matches(agent: $0.name, paneID: $0.paneID) && $0.archived == nil &&
                     $0.machineID == nil && AgentChatSupport.isAgy($0.agent)
@@ -129,20 +135,20 @@ final class VoiceCallController {
             previousTimestamp = target.model.store.entries.lazy.map(\.tsMs).max()
             call = try await client.voiceCallStart(target: identity.paneID)
         } catch VoiceCallError.unconfirmedHangup {
-            if session == token { finish(Self.unconfirmed) }
+            if session === token { finish(Self.unconfirmed) }
             else { show(Self.unconfirmed) }
             return
         } catch {
-            guard session == token else { return }
+            guard session === token else { return }
             let message = await startError(error, client: client)
-            if session == token { finish(message) }
+            if session === token { finish(message) }
             return
         }
         // End can win while permission, start, or the SSH open is outstanding.
-        guard session == token, selected == identity,
-              identity.matches(agent: call.agent, paneID: call.paneID) else {
-            if session == token { finish(changed) }
-            await stopUnattached(call.callID, client: client)
+        let matches = identity.matches(agent: call.agent, paneID: call.paneID)
+        guard session === token, selected == identity, matches else {
+            if session === token { finish(changed) }
+            await stopUnattached(call.callID, client: client, refresh: matches ? token.target : nil)
             return
         }
 
@@ -152,13 +158,13 @@ final class VoiceCallController {
             link = try await client.voiceCallChannel(callID: call.callID, version: version ?? "unknown",
                                                      initiallyMuted: muted)
         } catch {
-            if session == token { finish("Couldn't open the voice channel.") }
-            await stopUnattached(call.callID, client: client)
+            if session === token { finish("Couldn't open the voice channel.") }
+            await stopUnattached(call.callID, client: client, refresh: token.target)
             return
         }
-        guard session == token, selected == identity else {
-            if session == token { finish(changed) }
-            if !(await link.hangup()) { show(Self.unconfirmed) }
+        guard session === token, selected == identity else {
+            if session === token { finish(changed) }
+            await complete(link, refresh: token.target)
             return
         }
         channel = link
@@ -175,7 +181,7 @@ final class VoiceCallController {
         followTranscript(client: client, callID: call.callID, previousTimestamp: previousTimestamp)
         // Keep draining through local hangup so the host can acknowledge it.
         for await event in link.events {
-            guard session == token else { continue }
+            guard session === token else { continue }
             switch event {
             case .audio(let pcm): engine.play(pcm)
             case .state(let state): update(state)
@@ -183,9 +189,9 @@ final class VoiceCallController {
                 phase = .ended
                 // Don't wait for the final speaker buffer to finish playing
                 // before following the host's terminal event.
-                completeChannel(refreshTranscript: true)
+                completeChannel()
                 await engine.drainPlayback()
-                guard session == token else { return } // local End or another call won
+                guard session === token else { return } // local End or another call won
                 finish(endMessage(reason), reason: reason)
             }
         }
@@ -224,29 +230,35 @@ final class VoiceCallController {
 
     private static let unconfirmed = "Couldn't confirm hang-up. The call may still be active on the host."
 
-    private func stopUnattached(_ id: String, client: HerdrClient) async {
+    private func stopUnattached(_ id: String, client: HerdrClient, refresh page: VoiceCallTarget?) async {
         do { try await client.voiceCallStop(callID: id) }
-        catch { show(Self.unconfirmed) }
+        catch { return show(Self.unconfirmed) }
+        page?.refreshAfterCall()
+    }
+
+    private func complete(_ link: VoiceCallChannel, refresh page: VoiceCallTarget?) async {
+        guard await link.hangup() else { return show(Self.unconfirmed) }
+        page?.refreshAfterCall()
     }
 
     /// Gram uses a FleetClients connection independent of the Agents transport.
     /// Invalidate in-flight starts and stop capture before removing the home.
     func ownerHomeDismissed() {
-        hangup(refreshTranscript: false)
+        session?.target = nil // Don't fetch owner content after leaving the home.
+        hangup()
     }
 
-    func hangup(message: String = "Call ended", refreshTranscript: Bool = true) {
+    func hangup(message: String = "Call ended") {
         guard active else { return }
-        finish(message, reason: "hangup", refreshTranscript: refreshTranscript)
+        finish(message, reason: "hangup")
     }
 
-    private func finish(_ message: String, reason: String? = nil, refreshTranscript: Bool = true) {
-        session = UUID()
+    private func finish(_ message: String, reason: String? = nil) {
         phase = .ended
         endedReason = reason
         engine.stop()
-        completeChannel(refreshTranscript: refreshTranscript)
-        target = nil
+        completeChannel()
+        session = nil
         selected = nil
         destination = nil
         expanded = false
@@ -261,16 +273,13 @@ final class VoiceCallController {
 
     // Local teardown is immediate. End, remote EOF and protocol errors all
     // observe the same acknowledgement or fallback stop result exactly once.
-    private func completeChannel(refreshTranscript: Bool) {
+    private func completeChannel() {
         guard let link = channel else { return }
         channel = nil
         poll?.cancel()
         poll = nil
-        let old = refreshTranscript ? target : nil
-        Task {
-            guard await link.hangup() else { return show(Self.unconfirmed) }
-            old?.refreshAfterCall()
-        }
+        let old = target
+        Task { await complete(link, refresh: old) }
     }
 
     func owns(_ page: VoiceCallTarget?) -> Bool {
@@ -293,7 +302,7 @@ final class VoiceCallController {
     func adopt(_ page: VoiceCallTarget?) {
         selected = page?.identity
         guard let page, owns(page), page.model !== target?.model else { return }
-        target = page
+        session?.target = page
     }
 
     func polls(_ model: ChatModel) -> Bool { channel != nil && target?.model === model }
@@ -305,9 +314,9 @@ final class VoiceCallController {
             // Keep the one-second transcript loop independent of status RPC
             // latency. Both the status and transcript timestamps are host time.
             let clock = Task {
-                while !Task.isCancelled, session == token {
+                while !Task.isCancelled, session === token {
                     let status = try? await client.voiceCallStatus(callID: callID)
-                    guard session == token, !Task.isCancelled else { return }
+                    guard session === token, !Task.isCancelled else { return }
                     if let start = status?.calls.first(where: { $0.callID == callID })?.startedUnixMs, start > 0 {
                         hostStart = start
                         return
