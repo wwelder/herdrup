@@ -18,12 +18,12 @@ final class FeedThreadTests: XCTestCase {
     private let now = FeedCards.parseDate("2026-12-18T12:00:00Z")!
 
     func testTheWorkBlockIsReadFieldByField() throws {
-        let card = #"{"title":"t","work":{"state":"blocked","priority":15.5,"blocked_on":"you: pick a vendor","blocked_since":"2026-12-15T22:10:00Z","progress":7,"eta":"12-17 4:25 PM PST","agent":"r2:top-r/w18"}}"#
+        let card = #"{"title":"t","work":{"state":"blocked","priority":15.5,"blocked_on":"you: pick a vendor","blocked_since":"2026-12-15T22:10:00Z","progress":7,"eta":"12-17 4:25 PM PST","agent":"host:main/w18"}}"#
         let entry = try FeedCards.entry(file("q-a", card))
         XCTAssertEqual(entry.work?.state, .blocked)
         XCTAssertEqual(entry.work?.priority, 15.5)
         XCTAssertNil(entry.work?.progress, "a field of the wrong type is dropped alone")
-        XCTAssertEqual(entry.work?.agent, "r2:top-r/w18")
+        XCTAssertEqual(entry.work?.agent, "host:main/w18")
         XCTAssertTrue(entry.work?.waitsForOwner == true)
         // An unknown state, or a block that is not an object, is no work; the card still reads.
         XCTAssertNil(try FeedCards.entry(file("q-b", #"{"title":"t","work":{"state":"paused"}}"#)).work)

@@ -1,6 +1,6 @@
 import Foundation
 
-// The Unified Feed (baseco/engineering-ops#106): one card is one workstream. A card's thread is
+// The Unified Feed (#106): one card is one workstream. A card's thread is
 // every entry of its source whose id, up to any `/`, is the card's id (the card it asks now and
 // the answers kept for it), plus what the owner said about it (`feed.discuss`, `FeedMessage`)
 // and what its publisher wrote in its `history`. herdr decides nothing from a card's `work`
