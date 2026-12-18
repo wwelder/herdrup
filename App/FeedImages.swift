@@ -10,16 +10,19 @@ import UIKit
 /// Look; in the timeline a tap opens the card instead.
 struct FeedImagesRow: View {
     let entry: FeedEntry
+    /// Another set than the card's own: a message's images (`message` its token).
+    var images: [FeedImage]? = nil
+    var message: String? = nil
     var height: CGFloat = 72
     var opensFullSize = false
     @State private var viewing: URL?
 
     var body: some View {
-        if let images = entry.images, !images.isEmpty {
+        if let images = images ?? entry.images, !images.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(images, id: \.sha256) { image in
-                        FeedImageThumb(entry: entry, image: image, height: height,
+                        FeedImageThumb(entry: entry, image: image, message: message, height: height,
                                        onOpen: opensFullSize ? { viewing = $0 } : nil)
                     }
                 }
@@ -33,6 +36,7 @@ struct FeedImagesRow: View {
 struct FeedImageThumb: View {
     let entry: FeedEntry
     let image: FeedImage
+    var message: String? = nil
     let height: CGFloat
     let onOpen: ((URL) -> Void)?
     @State private var state: Loading = .loading
@@ -55,7 +59,7 @@ struct FeedImageThumb: View {
             .accessibilityIdentifier("feed-image-\(image.sha256.prefix(12))")
             .task(id: "\(image.sha256)#\(image.size)#\(attempt)") {
                 state = .loading
-                state = await FeedImageLoader.load(image, for: entry)
+                state = await FeedImageLoader.load(image, for: entry, message: message)
             }
     }
 
@@ -104,7 +108,7 @@ enum FeedImageLoader {
             .appendingPathComponent("feed-images", isDirectory: true))
 
     @MainActor
-    static func load(_ image: FeedImage, for entry: FeedEntry) async -> FeedImageThumb.Loading {
+    static func load(_ image: FeedImage, for entry: FeedEntry, message: String? = nil) async -> FeedImageThumb.Loading {
         let machine = FeedStore.shared.machineLabel(entry) ?? "its machine"
         // Reading and hashing up to 5 MiB stays off the main thread.
         // A cached copy is the listed size too, so a warm device shows what a cold one would.
@@ -115,7 +119,7 @@ enum FeedImageLoader {
                 return .failed("\(machine) is not saved on this device")
             }
             do {
-                let fetched = try await client.feedImage(image, of: entry)
+                let fetched = try await client.feedImage(image, of: entry, message: message)
                 await Task.detached {
                     cache.store(fetched, sha256: image.sha256)
                     trimDisk()

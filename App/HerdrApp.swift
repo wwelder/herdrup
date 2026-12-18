@@ -369,6 +369,9 @@ struct RootView: View {
                 .overlay(alignment: .topLeading) { DesktopReferenceProbe().frame(width: 1, height: 1) }
         case .sessions:
             SessionsMockHome()
+        case .feed:
+            let _ = { TerminalHomeView.opensOnFeed = true }()
+            TerminalHomeView(client: mockClient, onDisconnect: {}, onTrustHostKey: { _ in false })
         case .liveEvents, .liveEventsLegacy:
             // The live status stream receipt: `liveevents` is an events_v2 daemon whose
             // rows change only through streamed events, `liveevents-legacy` an older
@@ -2088,14 +2091,13 @@ struct TerminalHomeView: View {
     /// Agents shows the machine that is open. Gram and Feed belong to no machine: they are
     /// the same whichever one is open.
     private enum HomeTab: String, Hashable, CaseIterable {
-        case gram, agents, feed, board, settings
+        case gram, agents, feed, settings
 
         var label: String {
             switch self {
             case .gram: return "Gram"
             case .agents: return "Agents"
             case .feed: return "Feed"
-            case .board: return "Board"
             case .settings: return "Settings"
             }
         }
@@ -2107,7 +2109,6 @@ struct TerminalHomeView: View {
             case .gram: return "bubble.left.and.bubble.right"
             case .agents: return "square.grid.2x2"
             case .feed: return "newspaper"
-            case .board: return "list.number"
             case .settings: return "gearshape"
             }
         }
@@ -2490,15 +2491,6 @@ struct TerminalHomeView: View {
                             .padding(.horizontal, 8)
                             .padding(.top, 6)
                         Spacer(minLength: 0)
-                    case .board:
-                        SectionTopBar(title: "Board") { hideSidebarButton }
-                        Text("The tasks your orchestrator ranks for you: what each waits on and for how long. Drag them into the order you want.")
-                            .font(Typography.app(13))
-                            .foregroundStyle(Palette.textDim)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 10)
-                        Spacer(minLength: 0)
                     }
                 }
                 // #360: the sections live in the iPhone tab bar's shape at the bottom of the
@@ -2688,8 +2680,6 @@ struct TerminalHomeView: View {
                     GramTab(isActive: true, showsPills: columnVisibility == .detailOnly)
                 case .feed:
                     FeedView()
-                case .board:
-                    BoardView()
                 case .settings:
                     SettingsView(
                         client: client,
@@ -3056,7 +3046,7 @@ struct TerminalHomeView: View {
         switch tab {
         case .feed: return FeedStore.shared.pendingCount
         case .settings: return settingsBadge
-        case .agents, .gram, .board: return 0
+        case .agents, .gram: return 0
         }
     }
 
@@ -3129,10 +3119,6 @@ struct TerminalHomeView: View {
                     .tag(HomeTab.feed)
                     .tabItem { Label(HomeTab.feed.label, systemImage: HomeTab.feed.icon) }
                     .modifier(FeedPendingBadge())
-
-                BoardView()
-                    .tag(HomeTab.board)
-                    .tabItem { Label(HomeTab.board.label, systemImage: HomeTab.board.icon) }
 
                 SettingsView(
                     client: client,
@@ -10603,6 +10589,8 @@ enum ScreenshotMock {
     // Herdrup Desktop's pixel-parity references (herdrup-desktop#16): the Agents home over
     // the desktop's fake herdr agent.list, held still (DesktopReferenceMock).
     case desktopReference
+    // The Unified Feed over a fixed listing (FeedMock): four buckets, a reader timeline.
+    case feed
 
     static var mode: ScreenshotMock? {
         let env = ProcessInfo.processInfo.environment["HERDR_SCREENSHOT_MOCK"]?.lowercased()
@@ -10623,6 +10611,7 @@ enum ScreenshotMock {
         case "folders": return .folders
         case "serverupdate": return .serverUpdate
         case "desktopref": return .desktopReference
+        case "feed": return .feed
         case "liveevents-legacy": return .liveEventsLegacy
         case "pane": return .pane
         case "settings": return .settings
