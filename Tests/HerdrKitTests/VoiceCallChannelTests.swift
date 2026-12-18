@@ -104,6 +104,39 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNil(channel.microphone.captureGeneration)
     }
 
+    func testFuturePhaseIsLiveAndReconnectingStillDropsTheLink() async {
+        let (resume, gate) = AsyncStream<Void>.makeStream()
+        let attempts = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
+            let attempt = attempts.increment()
+            return Link { _, output in
+                if attempt == 1 {
+                    XCTAssertEqual(path, .shared)
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("future"))))
+                    for await _ in resume {}
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("reconnecting"))))
+                } else {
+                    XCTAssertEqual(path, .dedicated)
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                }
+            }
+        }, stop: { XCTFail("Unexpected stop") })
+        await channel.start()
+        var phases: [VoiceCallPhase] = []
+        for await event in channel.events {
+            guard case .state(let state) = event else { continue }
+            phases.append(state.state)
+            if state.state == .unknown {
+                XCTAssertNotNil(channel.microphone.captureGeneration)
+            } else {
+                XCTAssertNil(channel.microphone.captureGeneration)
+            }
+            gate.finish()
+        }
+        XCTAssertEqual(phases, [.unknown, .reconnecting])
+        XCTAssertEqual(attempts.value, 2)
+    }
+
     func testReattachRejectsOldFramesAndPartialSamples() async throws {
         let attempts = Recorder()
         let (drop, gate) = AsyncStream<Void>.makeStream()

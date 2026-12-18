@@ -257,7 +257,9 @@ public actor VoiceCallChannel {
                     guard status.callID == callID else { return finish("error:wrong call") }
                     if status.state == .ended { return finish(status.reason, hostEnded: true) }
                     guard !hangingUp else { continue }
-                    guard status.v == 1, status.state != .unknown, status.state != .reconnecting else {
+                    // New v1 phases are live snapshots. Only an explicit
+                    // reconnecting state means this attachment was lost.
+                    guard status.v == 1, status.state != .reconnecting else {
                         return lost(current)
                     }
                     recordAttachment()
