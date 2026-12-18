@@ -267,6 +267,20 @@ for node in data.get("testNodes", []):
 '
 }
 
+# When XCTest lost track of a launch, the simulator's RunningBoard log of the round, for
+# the cause: in main run 50204289206 (iPhoneAgentList) the app ran (spindump) while XCTest
+# saw "does not have a process ID" and later "Failed to get background assertion", and the
+# stuck instance failed every launch for 11 minutes. Evidence only; the failure stands.
+launch_receipt() {
+  local udid="$1" label="$2"
+  grep -qE "does not have a process ID|Failed to get background assertion" \
+    "TestReceipts/$label-first.log" 2>/dev/null || return 0
+  "$TIMEOUT_BIN" 2m xcrun simctl spawn "$udid" log show --last 40m --style compact \
+    --predicate 'subsystem == "com.apple.runningboard" OR process == "runningboardd" OR process == "testmanagerd"' \
+    >"TestReceipts/$label-launch.log" 2>&1 || true
+  echo "::warning::$label: XCTest lost track of an app launch; simulator RunningBoard log in TestReceipts/$label-launch.log"
+}
+
 run_suite() {
   local label="$1" udid="$2" budget="$3"
   shift 3
@@ -290,6 +304,7 @@ run_suite() {
     | sed 's/^/first test after install: /' >>"TestReceipts/$label-install.log" || true
   [ "$status" -eq 0 ] && { require_passed_result "TestReceipts/$label-first.xcresult"; return; }
   stop_recording
+  launch_receipt "$udid" "$label"
   if [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; then
     # A timeout is a failure on its own evidence; a rerun would spend the budget again.
     echo "::error::$label exceeded its ${budget} budget; see TestReceipts/$label-first.log"
