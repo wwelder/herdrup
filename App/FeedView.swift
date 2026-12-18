@@ -756,8 +756,13 @@ final class FeedStore: ObservableObject {
     }
 
     /// Whether the card's machine keeps the owner's messages (`feed.discuss`).
+    /// Only the card its machine lists now, as shown: a starred or kept copy may name an id
+    /// asked again since. A kept round without a generation names its question by id alone,
+    /// which may be a newer asking, so it takes none.
     func takesDiscussion(_ entry: FeedEntry) -> Bool {
-        machines[entry.machine ?? ""]?.messages != nil
+        guard machines[entry.machine ?? ""]?.messages != nil,
+              let listed = self.entry(entry.asking), listed.shown == entry.shown else { return false }
+        return entry.question?.generation != nil || !entry.cardID.contains("/")
     }
 
     /// The owner's messages about a thread's card, oldest first: what its machine lists, and
@@ -775,6 +780,10 @@ final class FeedStore: ObservableObject {
     /// question for its agent, on an answered or settled one a follow-up. The card stays where
     /// it is. Returns whether it went.
     func discuss(_ entry: FeedEntry, text: String) async -> Bool {
+        guard takesDiscussion(entry) else {
+            failure = Failure(title: "Not sent", message: "This card is no longer in the feed as it was shown, so nothing was sent.")
+            return false
+        }
         #if DEBUG
         if FeedMock.listing != nil {
             sentMessages[FeedThreads.key(entry), default: []].append(FeedMessage(
@@ -814,7 +823,8 @@ final class FeedStore: ObservableObject {
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    // Leaving the Feed cancels the wait: no reading is started then.
+                    do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
                     await self.load()
                 }
             }
@@ -1436,8 +1446,10 @@ private struct FeedWorkRow: View {
             let stale = work?.progressAt.map { now.timeIntervalSince($0) > 4 * 3600 } ?? true
             line("arrow.forward.circle", progress + (work?.progressAt.map { " · " + feedClock($0) } ?? ""),
                  stale ? Palette.textFaint : Palette.done)
-        } else if thread.bucket == .moving, thread.head.state == .answeredWaiting || receiptOwed == nil {
+        } else if thread.bucket == .moving, ([thread.head] + thread.members).contains(where: { $0.state == .answeredWaiting }) {
             line("hourglass", "已回答，agent 处理中", Palette.textDim)
+        } else if thread.bucket == .moving {
+            line("arrow.forward.circle", "进行中 · 未报进展", Palette.textFaint)
         } else if let until = work?.until {
             line("clock", "等到 " + feedClock(until), Palette.textDim)
         } else if let owed = receiptOwed {

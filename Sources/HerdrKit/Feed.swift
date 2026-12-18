@@ -380,7 +380,10 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
                      input ?? none, confirm ?? none, asker.map { [$0.session, $0.paneID, $0.agent].joined(separator: none) } ?? none]
         // Images only when there are any, so a card without them reads as it did before.
         let pictures = (images ?? []).map(\.sha256)
-        return (parts + actions.flatMap { [$0.id, $0.label, $0.role ?? none] } + pictures).map { Array($0.utf8) }
+        // What the work waits on is part of what is asked ("you: approve purchase A"); its
+        // progress, ETA and agent move on while the owner reads, and are not.
+        let waitsOn = work?.blockedOn.map { ["work.blocked_on", $0] } ?? []
+        return (parts + actions.flatMap { [$0.id, $0.label, $0.role ?? none] } + pictures + waitsOn).map { Array($0.utf8) }
     }
 
     /// The asking this card is of (`FeedAsking`): the same for a question and for the answer

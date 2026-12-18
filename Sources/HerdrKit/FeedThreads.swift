@@ -243,13 +243,14 @@ public enum FeedThreads {
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
             let head = members.last { !$0.cardID.contains("/") } ?? members.last!
-            // The newest round's state counts too: an answer still with its asker keeps the
-            // workstream moving, an overdue or failed one blocks it.
-            let newest = members.filter { $0.reply != nil }.max { ($0.reply?.at ?? .distantPast) < ($1.reply?.at ?? .distantPast) }
-            let bucket = min(bucket(head, at: now), newest.map { round in
+            // Every answered round's state counts, not only the newest: an answer still with its
+            // asker keeps the workstream moving, an overdue or failed one blocks it, until that
+            // asker reports, whatever later rounds did.
+            let rounds = members.filter { $0.reply != nil }.map { round in
                 round.state == .overdue || round.state == .failed ? FeedBucket.blocked
                     : round.state == .answeredWaiting ? .moving : .settled
-            } ?? .settled)
+            }
+            let bucket = ([bucket(head, at: now)] + rounds).min()!
             let updated = (members.compactMap(activity) + members.flatMap { ($0.history ?? []).compactMap(\.date) }).max()
             return FeedThread(head: head, members: members, bucket: bucket, priority: head.work?.priority, updatedAt: updated)
         }

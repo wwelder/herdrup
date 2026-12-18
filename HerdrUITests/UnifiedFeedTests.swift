@@ -10,6 +10,11 @@ final class UnifiedFeedTests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
+    /// Any element whose label holds `text`: a history row reads as one element.
+    private func labelled(_ app: XCUIApplication, _ text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
     private func launch() -> XCUIApplication {
         let app = XCUIApplication.launched(mock: "feed")
         XCTAssertTrue(element(app, "feed-bucket-needsYou").waitForExistence(timeout: 20), "the Feed did not open on its buckets")
@@ -26,7 +31,7 @@ final class UnifiedFeedTests: XCTestCase {
         // The kept first round folds into its card: one row for the re-opened card.
         XCTAssertTrue(element(app, "feed-ask-mock-machine|fleet/q-release").exists)
         XCTAssertFalse(element(app, "feed-ask-mock-machine|fleet/q-release/ans-1").exists)
-        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "你回答「批准")).firstMatch.exists,
+        XCTAssertTrue(labelled(app, "你回答「批准").exists,
                       "the previous round's line is not on the card")
         // The Board is gone from the tab bar and the sidebar alike.
         XCTAssertFalse(app.buttons["Board"].exists, "a Board tab is still there")
@@ -40,8 +45,8 @@ final class UnifiedFeedTests: XCTestCase {
         let history = element(app, "feed-history")
         XCTAssertTrue(history.waitForExistence(timeout: 10), "no 历史与进展 on the card")
         XCTAssertTrue(element(app, "feed-work-panel").exists, "no work panel")
-        XCTAssertTrue(app.staticTexts["Why did round 1 wait a day?"].exists, "the owner's message is not in the card")
-        XCTAssertTrue(app.staticTexts["已回复"].exists, "the agent's reply does not mark the message")
+        XCTAssertTrue(labelled(app, "Why did round 1 wait a day?").exists, "the owner's message is not in the card")
+        XCTAssertTrue(labelled(app, "已回复").exists, "the agent's reply does not mark the message")
         attach(app, "unified-feed-reader")
 
         // Decide and Discuss are separate modes; a discussion sends no answer.
@@ -54,7 +59,7 @@ final class UnifiedFeedTests: XCTestCase {
         field.tap()
         field.typeText("Can the Mac build wait until tomorrow?")
         element(app, "feed-discuss-send").tap()
-        XCTAssertTrue(app.staticTexts["Can the Mac build wait until tomorrow?"].waitForExistence(timeout: 5),
+        XCTAssertTrue(labelled(app, "Can the Mac build wait until tomorrow?").waitForExistence(timeout: 5),
                       "the message did not land in the card")
         XCTAssertTrue(mode.exists, "the card stopped waiting for a decision after a discussion turn")
         attach(app, "unified-feed-discussed")

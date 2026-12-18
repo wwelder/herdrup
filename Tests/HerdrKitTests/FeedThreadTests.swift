@@ -159,6 +159,25 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertEqual(thread.previous?.cardID, "q-a/1")
     }
 
+    func testAnOlderRoundStillWithItsAskerKeepsTheCardOpen() throws {
+        let card = #"{"title":"t","date":"2026-12-17T09:00:00Z"}"#
+        let list = try entries([
+            file("q-a/1", card, state: .overdue, reply: #"{"text":"one","at":"2026-12-17T10:00:00Z"}"#,
+                 question: FeedQuestion(id: "q-a", generation: "g1")),
+            file("q-a/2", card, state: .done, reply: #"{"text":"two","at":"2026-12-17T11:00:00Z"}"#,
+                 question: FeedQuestion(id: "q-a", generation: "g2")),
+        ])
+        XCTAssertEqual(FeedThreads.threads(list, at: now).first?.bucket, .blocked)
+    }
+
+    func testWhatTheWorkWaitsOnIsPartOfTheCard() throws {
+        let a = try FeedCards.entry(file("q", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve A","progress":"1"}}"#))
+        let b = try FeedCards.entry(file("q", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve B","progress":"1"}}"#))
+        let c = try FeedCards.entry(file("q", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve A","progress":"2"}}"#))
+        XCTAssertNotEqual(a.shown, b.shown)
+        XCTAssertEqual(a.shown, c.shown)   // progress moves on while the owner reads
+    }
+
     func testASpanOfTime() {
         XCTAssertEqual(FeedTime.span(3 * 3600 + 12 * 60), "3 h 12 min")
         XCTAssertEqual(FeedTime.span(53 * 3600 + 40 * 60), "2 d 5 h")
