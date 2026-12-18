@@ -486,11 +486,35 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return false
     }
 
+    /// Never probe or borrow the request pool during call recovery. Even a
+    /// recently used shared connection may be half-open after a handoff.
+    func voiceControlRoundTrip(_ requestLine: String) async throws -> String {
+        let command = try Self.bridgeCommand(for: requestLine, session: credentials.session)
+        let link = try await backend.openVoiceLink(command, .dedicated)
+        // makeConnection has its own 15 s deadline. Only start the RPC
+        // clock after the handshake. A stuck close cannot hold the caller.
+        return try await SerialDeadlineQueue.race(timeout: 5) { [host = credentials.host] in
+            let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
+            let (output, sink) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
+            let runner = Task {
+                do {
+                    try await link.run(stdin: stdin) { sink.yield($0) }
+                    sink.finish()
+                } catch { sink.finish(throwing: error) }
+            }
+            defer {
+                runner.cancel() // DedicatedChannel closes its connection on cancellation.
+                feed.finish()
+            }
+            return try await Self.parseBridgeOutput(output, host: host)
+        }
+    }
+
     /// Always build the command here. The start reply's attach array is
     /// descriptive, never shell input. Only the first attempt may lease
     /// a shared slot. A silent TCP connection can still report isConnected.
     func voiceCallChannel(callID: String, version: String,
-                          stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                          stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
         guard supportsVoiceCalls else { throw VoiceCallError.unsupported }
         guard !callID.isEmpty, Self.isShellLiteral(callID), !callID.utf8.contains(0) else {
             throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")

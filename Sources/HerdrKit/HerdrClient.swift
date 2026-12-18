@@ -73,14 +73,9 @@ public actor HerdrClient {
     ) async throws -> R {
         let line = try encodeRequest(method, params)
         let response = try await transport.roundTrip(line)
-        do {
-            let result = try decodeResult(response, as: type)
-            record?(response, result)
-            return result
-        } catch let error as APIError where method.hasPrefix("voice.call.") {
-            if let voice = VoiceCallError(error, response: Data(response.utf8)) { throw voice }
-            throw error
-        }
+        let result = try decodeResult(response, as: type)
+        record?(response, result)
+        return result
     }
 
     // MARK: - Commands
@@ -795,26 +790,62 @@ public actor HerdrClient {
         }
     }
 
+    /// All call control bypasses the shared SSH transport. Only stop is
+    /// retried, once on transport failure. Never replay a start or a host
+    /// refusal. Two attempts at 15 s for SSH + 5 s for the RPC cap cleanup.
+    private func voiceControl<R: Decodable>(
+        _ method: String, _ params: [String: String], as type: R.Type
+    ) async throws -> R {
+        guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
+        else { throw VoiceCallError.unsupported }
+        let line = try encodeRequest(method, params)
+        var retry = method == "voice.call.stop"
+        while true {
+            let response: String
+            do {
+                response = try await SerialDeadlineQueue.race(timeout: 20) {
+                    try await voice.voiceControlRoundTrip(line)
+                }
+            } catch {
+                guard retry else { throw error }
+                retry = false
+                continue
+            }
+            do {
+                return try decodeResult(response, as: type)
+            } catch let error as APIError {
+                if retry, error.code == "transport_error" {
+                    retry = false
+                    continue
+                }
+                if let voice = VoiceCallError(error, response: Data(response.utf8)) { throw voice }
+                throw error
+            }
+        }
+    }
+
     /// Start a live call on this session. A caller attaches separately with the returned ID.
     public func voiceCallStart(target: String) async throws -> VoiceCallStart {
-        guard canMakeVoiceCalls else { throw VoiceCallError.unsupported }
-        let allocation = try await call("voice.call.start", ["target": target], as: VoiceAllocation.self)
+        let allocation = try await voiceControl("voice.call.start", ["target": target], as: VoiceAllocation.self)
         do {
             return try allocation.start.get()
         } catch {
-            _ = try? await voiceCallStop(callID: allocation.callID)
+            do { try await voiceCallStop(callID: allocation.callID) }
+            catch { throw VoiceCallError.unconfirmedHangup }
             throw error
         }
     }
 
     @discardableResult
     public func voiceCallStop(callID: String) async throws -> VoiceCallStop {
-        try await call("voice.call.stop", ["call_id": callID], as: VoiceCallStop.self)
+        let reply = try await voiceControl("voice.call.stop", ["call_id": callID], as: VoiceCallStop.self)
+        guard reply.callID == callID, reply.state == .ended else { throw VoiceCallError.unconfirmedHangup }
+        return reply
     }
 
     public func voiceCallStatus(callID: String? = nil) async throws -> VoiceCallStatus {
         let params = callID.map { ["call_id": $0] } ?? [:]
-        return try await call("voice.call.status", params, as: VoiceCallStatus.self)
+        return try await voiceControl("voice.call.status", params, as: VoiceCallStatus.self)
     }
 
     /// Attach to a call on the same SSH machine and session that started it.
@@ -822,7 +853,7 @@ public actor HerdrClient {
         guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
         else { throw VoiceCallError.unsupported }
         let channel = try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
-            _ = try? await voiceCallStop(callID: callID)
+            try await voiceCallStop(callID: callID)
         }
         if initiallyMuted { channel.mute() }
         await channel.start()

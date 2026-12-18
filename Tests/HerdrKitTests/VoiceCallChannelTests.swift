@@ -16,6 +16,7 @@ final class VoiceCallChannelTests: XCTestCase {
     private final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
+        var value: Int { lock.withLock { count } }
         func increment() -> Int { lock.withLock { count += 1; return count } }
     }
 
@@ -574,6 +575,111 @@ final class VoiceCallChannelTests: XCTestCase {
             _ = try await client.voiceCallChannel(callID: "can't", version: "2")
             XCTFail("Expected unsafe call ID to be rejected before exec")
         } catch TransportError.machineCommandFailed {}
+    }
+
+    private func voiceClient(open: @escaping @Sendable (String, VoiceCallChannel.LinkPath) async throws -> RequestChannelLink) -> HerdrClient {
+        var credentials = SSHCredentials(host: "box", username: "u", password: "p", remoteSocketPath: "")
+        credentials.session = "work"
+        let connection = SSHConnectionCore(credentials: credentials, hostKeyValidator: .acceptAnything(),
+                                           connectTimeoutNanoseconds: 1_000_000)
+        let backend = ExecBackend(
+            execute: { _ in XCTFail("Shared exec"); throw TransportError.closedBeforeResponse },
+            openLink: { _ in XCTFail("Shared bridge"); throw TransportError.closedBeforeResponse },
+            openStreamLink: { _ in
+                XCTFail("Shared stream")
+                return Link { _, _ in throw TransportError.closedBeforeResponse }
+            }, openVoiceLink: open)
+        return HerdrClient(transport: CitadelTransport(credentials: credentials, connection: connection, backend: backend))
+    }
+
+    func testLostAckStopsOriginalSessionOverFreshSSHAndRetriesSilentRPCOnce() async throws {
+        guard #available(macOS 15.0, *) else { return }
+        let attempts = Recorder()
+        let closed = expectation(description: "silent SSH link cancelled")
+        let client = voiceClient { command, path in
+            if command.contains("voice-attach") {
+                XCTAssertEqual(path, .shared)
+                return Link { stdin, output in
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                    for await bytes in stdin where String(buffer: bytes).contains("hangup") { return }
+                }
+            }
+            XCTAssertEqual(path, .dedicated)
+            XCTAssertTrue(command.contains("--session work api-bridge"))
+            let payload = try XCTUnwrap(command.split(separator: "'").last)
+            let data = try XCTUnwrap(Data(base64Encoded: String(payload)))
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(json["method"] as? String, "voice.call.stop")
+            XCTAssertEqual(json["params"] as? [String: String], ["call_id": "id"])
+            let attempt = attempts.increment()
+            return Link { stdin, output in
+                if attempt == 1 {
+                    for await _ in stdin {}
+                    closed.fulfill()
+                } else {
+                    XCTAssertEqual(attempt, 2)
+                    await output(.stdout(ByteBuffer(string: #"{"result":{"call_id":"id","#)))
+                    await output(.stdout(ByteBuffer(string: #""state":"ended"}}"# + "\n")))
+                    for await _ in stdin {} // A complete reply needn't wait for EOF.
+                }
+            }
+        }
+        let channel = try await client.voiceCallChannel(callID: "id", version: "1")
+        var iterator = channel.events.makeAsyncIterator()
+        guard case .state = await iterator.next() else { return XCTFail("Missing attachment") }
+        let start = ContinuousClock.now
+        let confirmed = await channel.hangup()
+        XCTAssertTrue(confirmed)
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .seconds(5))
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(8))
+        await fulfillment(of: [closed], timeout: 1)
+        XCTAssertEqual(attempts.value, 2)
+    }
+
+    func testVoiceControlsNeverBorrowSharedSSHOrReplayStart() async throws {
+        guard #available(macOS 15.0, *) else { return }
+        let attempts = Recorder()
+        let client = voiceClient { _, path in
+            XCTAssertEqual(path, .dedicated)
+            _ = attempts.increment()
+            throw TransportError.closedBeforeResponse
+        }
+        do {
+            _ = try await client.voiceCallStart(target: "demo")
+            XCTFail("Expected failed start")
+        } catch TransportError.closedBeforeResponse {}
+        do {
+            _ = try await client.voiceCallStatus(callID: "id")
+            XCTFail("Expected failed status")
+        } catch TransportError.closedBeforeResponse {}
+        do {
+            try await client.voiceCallStop(callID: "id")
+            XCTFail("Expected failed stop")
+        } catch TransportError.closedBeforeResponse {}
+        XCTAssertEqual(attempts.value, 4) // one start, one status, two stops
+    }
+
+    func testUnacknowledgedHangupSharesFallbackFailureWithLateCaller() async {
+        var timings = fast
+        timings.hangupAck = .milliseconds(40)
+        let stops = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "1", timings: timings, openLink: { _ in
+            Link { stdin, output in
+                await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                for await _ in stdin {}
+            }
+        }, stop: {
+            XCTAssertEqual(stops.increment(), 1)
+            throw TransportError.closedBeforeResponse
+        })
+        await channel.start()
+        var events = channel.events.makeAsyncIterator()
+        guard case .state = await events.next() else { return XCTFail("Missing attachment") }
+        let confirmed = await channel.hangup()
+        let repeated = await channel.hangup()
+        XCTAssertFalse(confirmed)
+        XCTAssertFalse(repeated)
+        XCTAssertNil(channel.microphone.captureGeneration)
     }
 
     func testDelayedMuteSnapshotCannotAcknowledgeLostMuteAcrossReattach() async throws {

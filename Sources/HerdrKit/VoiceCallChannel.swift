@@ -18,7 +18,7 @@ public actor VoiceCallChannel {
     private let client: String
     enum LinkPath: Sendable { case shared, dedicated }
     private let openLink: @Sendable (LinkPath) async throws -> RequestChannelLink
-    private let stop: @Sendable () async -> Void
+    private let stop: @Sendable () async throws -> Void
     private let timings: Timings
 
     struct Timings: Sendable {
@@ -29,6 +29,7 @@ public actor VoiceCallChannel {
         var maximumRetry: Duration = .seconds(2)
         var grace: Duration = .seconds(30)
         var healthyAfter: Duration = .seconds(5)
+        var hangupAck: Duration = .seconds(4)
     }
 
     private enum Outbound: Sendable {
@@ -49,11 +50,13 @@ public actor VoiceCallChannel {
     private var attached = false
     private var lastMuteSent: (value: Bool, time: ContinuousClock.Instant)?
     private var hangingUp = false
+    private var hangupWaiters: [CheckedContinuation<Void, Never>] = []
+    private var fallback: Task<Bool, Never>?
     private var ended = false
 
     init(callID: String, version: String, timings: Timings = Timings(),
          openLink: @escaping @Sendable (LinkPath) async throws -> RequestChannelLink,
-         stop: @escaping @Sendable () async -> Void) {
+         stop: @escaping @Sendable () async throws -> Void) {
         self.callID = callID
         client = "herdrup/" + version
         self.timings = timings
@@ -119,8 +122,18 @@ public actor VoiceCallChannel {
 
     /// Give the host time to send its final state. If the link is missing
     /// or dies before the acknowledgement, fall back to the idempotent RPC.
-    public func hangup() {
-        guard !ended, !hangingUp else { return }
+    /// Repeated callers, including one arriving after .ended, share the
+    /// original outcome. Local teardown never has to wait for the network.
+    @discardableResult
+    public func hangup() async -> Bool {
+        if !ended, !hangingUp { requestHangup() }
+        if !ended {
+            await withCheckedContinuation { hangupWaiters.append($0) }
+        }
+        return await fallback?.value ?? true
+    }
+
+    private func requestHangup() {
         hangingUp = true
         microphone.endCapture()
         deadline?.cancel()
@@ -132,7 +145,7 @@ public actor VoiceCallChannel {
         // The sheet and engine can release their last references immediately
         // after End. Keep this actor alive until the acknowledgement or timeout.
         heartbeat = Task {
-            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            do { try await Task.sleep(for: timings.hangupAck) } catch { return }
             finish("hangup")
         }
     }
@@ -340,7 +353,14 @@ public actor VoiceCallChannel {
         deadline = nil
         // Only an ended state for our call ID confirms termination. This
         // also covers protocol errors while waiting for a hangup ack.
-        if !hostEnded { Task { [stop] in await stop() } }
+        if !hostEnded {
+            fallback = Task { [stop] in
+                do { try await stop(); return true }
+                catch { return false }
+            }
+        }
+        for waiter in hangupWaiters { waiter.resume() }
+        hangupWaiters.removeAll()
         output.yield(.ended(reason))
         output.finish()
     }

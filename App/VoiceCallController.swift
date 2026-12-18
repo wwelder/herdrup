@@ -111,6 +111,10 @@ final class VoiceCallController {
             if listing.originCapabilities?.voiceCall == false { throw VoiceCallError.unsupported }
             previousTimestamp = target.model.store.entries.lazy.map(\.tsMs).max()
             call = try await client.voiceCallStart(target: identity.paneID)
+        } catch VoiceCallError.unconfirmedHangup {
+            if session == token { finish(Self.unconfirmed) }
+            else { show(Self.unconfirmed) }
+            return
         } catch {
             guard session == token else { return }
             let message = await startError(error, client: client)
@@ -121,7 +125,7 @@ final class VoiceCallController {
         guard session == token, selected == identity,
               identity.matches(agent: call.agent, paneID: call.paneID) else {
             if session == token { finish(changed) }
-            _ = try? await client.voiceCallStop(callID: call.callID)
+            await stopUnattached(call.callID, client: client)
             return
         }
 
@@ -132,12 +136,12 @@ final class VoiceCallController {
                                                      initiallyMuted: muted)
         } catch {
             if session == token { finish("Couldn't open the voice channel.") }
-            _ = try? await client.voiceCallStop(callID: call.callID)
+            await stopUnattached(call.callID, client: client)
             return
         }
         guard session == token, selected == identity else {
             if session == token { finish(changed) }
-            await link.hangup()
+            if !(await link.hangup()) { show(Self.unconfirmed) }
             return
         }
         channel = link
@@ -149,7 +153,6 @@ final class VoiceCallController {
             try engine.start(channel: link)
         } catch {
             finish("Couldn't start call audio. Check the microphone and audio output.")
-            await link.hangup()
             return
         }
         followTranscript(client: client, callID: call.callID, previousTimestamp: previousTimestamp)
@@ -199,6 +202,13 @@ final class VoiceCallController {
         if muted { channel?.mute() } else { channel?.unmute() }
     }
 
+    private static let unconfirmed = "Couldn't confirm hang-up. The call may still be active on the host."
+
+    private func stopUnattached(_ id: String, client: HerdrClient) async {
+        do { try await client.voiceCallStop(callID: id) }
+        catch { show(Self.unconfirmed) }
+    }
+
     /// Gram uses a FleetClients connection independent of the Agents transport.
     /// Invalidate in-flight starts and stop capture before removing the home.
     func ownerHomeDismissed() {
@@ -207,14 +217,12 @@ final class VoiceCallController {
 
     func hangup(message: String = "Call ended", refreshTranscript: Bool = true) {
         guard active else { return }
-        let link = channel
         finish(message, reason: "hangup", refreshTranscript: refreshTranscript)
-        Task { await link?.hangup() }
     }
 
     private func finish(_ message: String, reason: String? = nil, refreshTranscript: Bool = true) {
         let old = target
-        let wasConnected = channel != nil
+        let link = channel
         session = UUID()
         phase = .ended
         endedReason = reason
@@ -232,12 +240,12 @@ final class VoiceCallController {
         userCaption = nil
         agentCaption = nil
         show(message)
-        // agy writes the final voice_call_context as the host closes its legs.
-        if refreshTranscript, wasConnected, let old {
-            Task {
-                try? await Task.sleep(for: .seconds(1))
-                await old.model.refresh(client: old.client)
-            }
+        // Local teardown is immediate. End, remote EOF and protocol errors
+        // all observe the same acknowledgement or fallback stop result.
+        guard let link else { return }
+        Task {
+            guard await link.hangup() else { return show(Self.unconfirmed) }
+            if refreshTranscript, let old { await old.model.refresh(client: old.client) }
         }
     }
 

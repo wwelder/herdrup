@@ -115,12 +115,17 @@ final class VoiceCallTests: XCTestCase {
         var supportsVoiceCalls = true
 
         func voiceCallChannel(callID: String, version: String,
-                              stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                              stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
             XCTFail("Unexpected voice attachment")
             throw TestFailure()
         }
 
         func roundTrip(_ requestLine: String) async throws -> String {
+            XCTFail("Shared RPC")
+            throw TestFailure()
+        }
+
+        func voiceControlRoundTrip(_ requestLine: String) async throws -> String {
             let request = try JSONSerialization.jsonObject(with: Data(requestLine.utf8)) as? [String: Any]
             XCTAssertEqual(request?["method"] as? String, method)
             XCTAssertEqual(request?["params"] as? [String: String], params)
@@ -173,6 +178,16 @@ final class VoiceCallTests: XCTestCase {
         _ = try await filtered.voiceCallStatus(callID: "gone")
     }
 
+    func testStopRequiresMatchingTerminalReply() async throws {
+        for result in [#"{"call_id":"other","state":"ended"}"#, #"{"call_id":"c","state":"listening"}"#] {
+            let reply = Reply(method: "voice.call.stop", params: ["call_id": "c"], response: #"{"result":\#(result)}"#)
+            do {
+                try await HerdrClient(transport: reply).voiceCallStop(callID: "c")
+                XCTFail("Accepted an unconfirmed stop")
+            } catch VoiceCallError.unconfirmedHangup {}
+        }
+    }
+
     func testMalformedStartStopsOnlyTheAllocatedCallBeforeThrowing() async throws {
         actor Host: VoiceCallTransport {
             let supportsVoiceCalls = true
@@ -181,6 +196,10 @@ final class VoiceCallTests: XCTestCase {
             init(_ result: String) { self.result = result }
 
             func roundTrip(_ line: String) async throws -> String {
+                XCTFail("Shared RPC")
+                throw TestFailure()
+            }
+            func voiceControlRoundTrip(_ line: String) async throws -> String {
                 let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
                 switch request?["method"] as? String {
                 case "voice.call.start": return #"{"result":\#(result)}"#
@@ -198,7 +217,7 @@ final class VoiceCallTests: XCTestCase {
             }
 
             func voiceCallChannel(callID: String, version: String,
-                                  stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                                  stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
                 XCTFail("Unexpected attachment")
                 throw TestFailure()
             }
@@ -252,6 +271,7 @@ final class VoiceCallTests: XCTestCase {
         actor Probe: VoiceCallTransport {
             let supportsVoiceCalls = true
             private var attempts = 0
+            func voiceControlRoundTrip(_ line: String) async throws -> String { throw TestFailure() }
             func roundTrip(_ requestLine: String) async throws -> String {
                 attempts += 1
                 if attempts == 1 { throw TransportError.closedBeforeResponse }
@@ -263,7 +283,7 @@ final class VoiceCallTests: XCTestCase {
                 return AsyncThrowingStream { $0.finish() }
             }
             func voiceCallChannel(callID: String, version: String,
-                                  stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+                                  stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
                 throw TestFailure()
             }
         }

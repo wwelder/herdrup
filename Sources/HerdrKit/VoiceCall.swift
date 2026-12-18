@@ -89,6 +89,7 @@ public enum VoiceCallError: Error, Equatable, Sendable {
     case needsRestart
     case busy(activeCallID: String?, activePaneID: String?)
     case portInUse
+    case unconfirmedHangup
 
     init?(_ error: APIError, response: Data) {
         switch error.code {
@@ -117,9 +118,12 @@ public enum VoiceCallError: Error, Equatable, Sendable {
 /// stdin. A transport that can only issue JSON requests cannot make a call.
 protocol VoiceCallTransport: HerdrTransport {
     var supportsVoiceCalls: Bool { get }
+    /// One bounded API request on a new connection to the same session.
+    func voiceControlRoundTrip(_ requestLine: String) async throws -> String
+
     /// Construct an idle channel so the client can install mute intent before the first attach.
     func voiceCallChannel(callID: String, version: String,
-                          stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel
+                          stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel
 }
 
 /// Binary frames on voice-attach, in either direction. Length excludes the five-byte header.
