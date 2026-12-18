@@ -27,7 +27,9 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
     // is detected on the channel actor. The audio tap only takes "lock".
     private let control = NSLock()
     private var policy = VoiceCaptureSourcePolicy()
-    private var source: (@Sendable (VoiceCaptureSourcePolicy) -> Void)?
+    private var source: (@MainActor (VoiceCaptureSourcePolicy) -> Void)?
+    private var needsSourceUpdate = false
+    private var needsSilence = false
     private var inputID = UUID()
     private var generation: UUID?
     private var pending = Data()
@@ -36,25 +38,45 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
 
     var localMuteIntent: Bool { control.withLock { policy.userMuted || policy.interruptionHold } }
 
-    /// Apply the latest decision now and synchronously on every transition.
-    /// The callback only writes the input property and must not reenter us.
-    public func bindSource(_ apply: @escaping @Sendable (VoiceCaptureSourcePolicy) -> Void) {
+    /// Bind only a running, initially silenced input. Apply the current policy
+    /// synchronously, even if attachment changed while the engine started.
+    @MainActor public func bindSource(_ apply: @escaping @MainActor (VoiceCaptureSourcePolicy) -> Void) {
         control.withLock {
             source = apply
             apply(policy)
         }
     }
 
-    // Close the queue before silencing the unit and reopen it only after
-    // applying the policy. Never hold the tap lock across an audio API call.
-    private func update(_ change: (inout VoiceCaptureSourcePolicy) -> Void) {
+    // Invalidate PCM immediately on the calling actor. A bound input cannot
+    // resume capture until the main actor has applied the new policy.
+    private func update(_ change: (inout VoiceCaptureSourcePolicy) -> Void) -> Bool {
         control.withLock {
-            let previous = policy
+            let wasMuted = policy.sourceMuted
             change(&policy)
-            guard previous.sourceMuted != policy.sourceMuted else { return }
-            if policy.sourceMuted { flush(open: false) }
-            source?(policy)
+            guard wasMuted != policy.sourceMuted else { return false }
+            flush(open: source == nil && !policy.sourceMuted)
+            guard source != nil else { return false }
+            needsSourceUpdate = true
+            if policy.sourceMuted { needsSilence = true }
+            return true
+        }
+    }
+
+    // Never enqueue a node or a stale unmute. A loss and reattach can both
+    // arrive before this runs. Silence the unit first in that case. Only
+    // control is held across source writes, never the audio tap's lock.
+    @MainActor private func applyPendingPolicy() {
+        control.withLock {
+            guard needsSourceUpdate, let source else { return }
+            if needsSilence && !policy.sourceMuted {
+                var closed = policy
+                closed.attached = false
+                source(closed)
+            }
+            source(policy)
             if !policy.sourceMuted { flush(open: true) }
+            needsSourceUpdate = false
+            needsSilence = false
         }
     }
 
@@ -65,22 +87,41 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
         }
     }
 
-    func setMuted(_ value: Bool) { update { $0.userMuted = value } }
-    func setHold(_ value: Bool) { update { $0.interruptionHold = value } }
-    func setChannelReady(_ ready: Bool) { update { $0.attached = ready } }
+    @MainActor func setMuted(_ value: Bool) {
+        _ = update { $0.userMuted = value }
+        applyPendingPolicy()
+    }
+
+    @MainActor func setHold(_ value: Bool) {
+        _ = update { $0.interruptionHold = value }
+        applyPendingPolicy()
+    }
+
+    func setChannelReady(_ ready: Bool) {
+        if update({ $0.attached = ready }) {
+            Task { @MainActor in applyPendingPolicy() }
+        }
+    }
 
     /// Permanent even if End races another state frame or graph rebuild.
-    public func endCapture() { update { $0.callActive = false } }
+    public func endCapture() {
+        if update({ $0.callActive = false }) {
+            Task { @MainActor in applyPendingPolicy() }
+        }
+    }
 
-    /// Retire the previous tap, including callbacks that have yet to run.
+    /// Silence and unbind before teardown. Retire the previous tap, including
+    /// callbacks that have yet to run, and invalidate pending source writes.
     @discardableResult
-    public func resetInput() -> UUID {
+    @MainActor public func resetInput() -> UUID {
         control.withLock {
             flush(open: false)
             var retired = policy
             retired.callActive = false
             source?(retired)
             source = nil
+            needsSourceUpdate = false
+            needsSilence = false
             return lock.withLock {
                 inputID = UUID()
                 generation = policy.sourceMuted ? nil : UUID()

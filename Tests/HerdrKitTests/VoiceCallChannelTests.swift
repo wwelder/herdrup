@@ -30,7 +30,7 @@ final class VoiceCallChannelTests: XCTestCase {
                                                 initialRetry: .milliseconds(5), maximumRetry: .milliseconds(20),
                                                 grace: .seconds(2))
 
-    func testDuplexPingControlsAndEnd() async {
+    @MainActor func testDuplexPingControlsAndEnd() async {
         let (resume, writer) = AsyncStream<Void>.makeStream()
         let link = Link { stdin, output in
             var decoder = VoiceCallFrame.Decoder()
@@ -154,16 +154,25 @@ final class VoiceCallChannelTests: XCTestCase {
         }
     }
 
-    private final class Source: @unchecked Sendable {
-        private let lock = NSLock()
-        private var writes: [Bool] = []
-        var muted: Bool? { lock.withLock { writes.last } }
+    @MainActor private final class Source {
+        var writes: [Bool] = []
+        var muted: Bool? { writes.last }
         func apply(_ policy: VoiceCaptureSourcePolicy) {
-            lock.withLock { writes.append(policy.sourceMuted) }
+            MainActor.preconditionIsolated()
+            XCTAssertTrue(Thread.isMainThread)
+            writes.append(policy.sourceMuted)
+        }
+
+        func waitForWrites(_ count: Int) async {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while writes.count < count && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertEqual(writes.count, count)
         }
     }
 
-    func testSourceFollowsHoldRebuildAndPermanentEndSynchronously() throws {
+    @MainActor func testSourceFollowsHoldRebuildAndPermanentEnd() async throws {
         let channel = VoiceCallChannel(callID: "id", version: "2",
             openLink: { _ in throw TransportError.closedBeforeResponse }, stop: {})
         let mic = channel.microphone
@@ -171,6 +180,7 @@ final class VoiceCallChannelTests: XCTestCase {
         mic.bindSource { first.apply($0) }
         XCTAssertEqual(first.muted, true)
         mic.setChannelReady(true)
+        await first.waitForWrites(2)
         XCTAssertEqual(first.muted, false)
         let before = try XCTUnwrap(mic.captureGeneration)
         channel.setInterruptionHold(true)
@@ -181,30 +191,36 @@ final class VoiceCallChannelTests: XCTestCase {
         channel.unmute()
         XCTAssertEqual(first.muted, false)
         XCTAssertNotEqual(mic.captureGeneration, before)
+        // Queue a close but retire the graph before the main actor can run it.
+        mic.setChannelReady(false)
+        XCTAssertNil(mic.captureGeneration)
         mic.resetInput()
-        XCTAssertEqual(first.muted, true)
+        XCTAssertEqual(first.writes, [true, false, true, false, true])
         let replacement = Source()
+        mic.setChannelReady(true) // S while the replacement is starting
+        XCTAssertTrue(replacement.writes.isEmpty)
         mic.bindSource { replacement.apply($0) }
-        XCTAssertEqual(replacement.muted, false)
+        XCTAssertEqual(replacement.writes, [false])
         mic.endCapture()
         mic.setChannelReady(false)
         mic.setChannelReady(true)
         channel.unmute()
         XCTAssertNil(mic.captureGeneration)
-        XCTAssertEqual(replacement.muted, true)
-        XCTAssertEqual(first.muted, true)
+        await replacement.waitForWrites(2)
+        XCTAssertEqual(replacement.writes, [false, true])
+        XCTAssertEqual(first.writes, [true, false, true, false, true])
     }
 
-    func testSourceClosesOnLossBeforeAConsumerDrainsEvents() async {
+    @MainActor func testSourceClosesOnLossBeforeAConsumerDrainsEvents() async {
         let source = Source()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
-            XCTAssertEqual(source.muted, true)
+            await source.waitForWrites(path == .shared ? 1 : 3)
             return Link { _, output in
                 await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
-                XCTAssertEqual(source.muted, false)
+                await source.waitForWrites(path == .shared ? 2 : 4)
                 if path == .dedicated {
                     await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
-                    XCTAssertEqual(source.muted, true)
+                    await source.waitForWrites(5)
                 }
             }
         }, stop: { XCTFail("Unexpected stop") })
@@ -213,10 +229,10 @@ final class VoiceCallChannelTests: XCTestCase {
         var last: VoiceCallChannel.Event?
         for await event in channel.events { last = event }
         XCTAssertEqual(last, .ended("hangup"))
-        XCTAssertEqual(source.muted, true)
+        XCTAssertEqual(source.writes, [true, false, true, false, true])
     }
 
-    func testLocalMuteClosesCaptureBeforeChannelProcessesControl() throws {
+    @MainActor func testLocalMuteClosesCaptureBeforeChannelProcessesControl() async throws {
         let mic = VoiceCallMicrophone()
         mic.setChannelReady(true)
         let initial = try XCTUnwrap(mic.captureGeneration)
@@ -244,7 +260,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertTrue(mic.append(Data(count: 640), generation: live).isEmpty)
     }
 
-    func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() throws {
+    @MainActor func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() async throws {
         let mic = VoiceCallMicrophone()
         let initial = mic.resetInput()
         mic.setChannelReady(true)
@@ -712,7 +728,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNil(channel.microphone.captureGeneration)
     }
 
-    func testDelayedMuteSnapshotCannotAcknowledgeLostMuteAcrossReattach() async throws {
+    @MainActor func testDelayedMuteSnapshotCannotAcknowledgeLostMuteAcrossReattach() async throws {
         let attempts = Recorder()
         let (mutedAgain, resume) = AsyncStream<Void>.makeStream()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in
@@ -813,7 +829,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(snapshots, 4)
     }
 
-    func testMutedDuringReconnectIsSentBeforeFreshMic() async {
+    @MainActor func testMutedDuringReconnectIsSentBeforeFreshMic() async {
         let count = Recorder()
         let (ready, gate) = AsyncStream<Void>.makeStream()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { _ in

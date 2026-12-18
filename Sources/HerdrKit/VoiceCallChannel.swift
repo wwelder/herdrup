@@ -91,17 +91,17 @@ public actor VoiceCallChannel {
         stdin?.yield(.mic(mic))
     }
 
-    public nonisolated func mute() { setMute(true) }
-    public nonisolated func unmute() { setMute(false) }
+    @MainActor public func mute() { setMute(true) }
+    @MainActor public func unmute() { setMute(false) }
 
-    public nonisolated func setInterruptionHold(_ held: Bool) {
+    @MainActor public func setInterruptionHold(_ held: Bool) {
         microphone.setHold(held)
         Task { await reconcileMute() }
     }
 
-    // Close synchronously on the caller's thread. Never replay a captured
+    // Close synchronously with the UI toggle. Never replay a captured
     // Boolean in a task that could run after a later toggle.
-    private nonisolated func setMute(_ value: Bool) {
+    @MainActor private func setMute(_ value: Bool) {
         microphone.setMuted(value)
         Task { await reconcileMute() }
     }

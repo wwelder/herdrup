@@ -859,7 +859,7 @@ public actor HerdrClient {
         let channel = try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
             try await voiceCallStop(callID: callID)
         }
-        if initiallyMuted { channel.mute() }
+        if initiallyMuted { await channel.mute() }
         await channel.start()
         return channel
     }

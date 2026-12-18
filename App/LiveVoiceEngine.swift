@@ -33,10 +33,10 @@ final class LiveVoiceEngine {
     func start(channel: VoiceCallChannel) throws {
         self.channel = channel
         observeSession()
-        try prepare(initial: true)
+        try prepare()
     }
 
-    private func prepare(initial: Bool = false) throws {
+    private func prepare() throws {
         guard let channel, !interrupted else { return }
         tearDownGraph()
         let session = AVAudioSession.sharedInstance()
@@ -88,13 +88,13 @@ final class LiveVoiceEngine {
             }
         }
         engine.prepare()
-        // Start the call silent even if the matching S arrived during setup.
-        // Rebuilds apply the current policy to the new unit before it starts.
-        let source = CallInputSource(input)
-        if initial { input.isVoiceProcessingInputMuted = true }
-        else { channel.microphone.bindSource { source.apply($0) } }
+        // Every graph starts closed. Only a running unit can receive policy
+        // writes, on this same actor. resetInput unbinds it before teardown.
+        input.isVoiceProcessingInputMuted = true
         try engine.start()
-        if initial { channel.microphone.bindSource { source.apply($0) } }
+        channel.microphone.bindSource { [weak input] policy in
+            input?.isVoiceProcessingInputMuted = policy.sourceMuted
+        }
         updateRoute()
     }
 
@@ -255,18 +255,6 @@ final class LiveVoiceEngine {
     }
 }
 
-/// The channel serializes these writes with tap retirement. No hop to the
-/// main actor on link loss, and no retained node -> tap -> microphone cycle.
-private final class CallInputSource: @unchecked Sendable {
-    private weak var input: AVAudioInputNode?
-
-    init(_ input: AVAudioInputNode) { self.input = input }
-
-    func apply(_ policy: VoiceCaptureSourcePolicy) {
-        input?.isVoiceProcessingInputMuted = policy.sourceMuted
-    }
-}
-
 /// Only the serial input tap touches this converter. Reset its resampler
 /// history before accepting any samples from a new capture generation.
 private final class CallInputTap: @unchecked Sendable {
@@ -276,6 +264,7 @@ private final class CallInputTap: @unchecked Sendable {
     private let inputID: UUID
     private var generation: UUID?
 
+    @MainActor
     init(converter: PCM16k, microphone: VoiceCallMicrophone,
          sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation) {
         self.converter = converter
