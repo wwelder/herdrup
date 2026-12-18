@@ -24,7 +24,7 @@ final class VoiceCallChannelTests: XCTestCase {
         return try VoiceCallFrame(kind: .state, payload: Data(json.utf8)).encoded()
     }
 
-    private let fast = VoiceCallChannel.Timings(channelOpen: .milliseconds(250), dedicatedHandshake: .milliseconds(750),
+    private let fast = VoiceCallChannel.Timings(channelOpen: .milliseconds(250),
                                                 ping: .milliseconds(15), silence: .seconds(1),
                                                 initialRetry: .milliseconds(5), maximumRetry: .milliseconds(20),
                                                 grace: .seconds(2))
@@ -196,16 +196,17 @@ final class VoiceCallChannelTests: XCTestCase {
 
     func testVoiceSetupAndHostGraceBudgets() {
         let timings = VoiceCallChannel.Timings()
+        let handshake = Duration.nanoseconds(Int64(CitadelTransport.defaultConnectTimeoutNanoseconds))
         XCTAssertEqual(timings.channelOpen, .seconds(3))
-        XCTAssertEqual(timings.dedicatedHandshake, .seconds(15))
+        XCTAssertEqual(handshake, .seconds(15))
         XCTAssertEqual(timings.grace, .seconds(30))
-        XCTAssertLessThan(timings.channelOpen * 2 + timings.silence + timings.dedicatedHandshake, timings.grace)
+        XCTAssertLessThan(timings.channelOpen * 2 + timings.silence + timings.ping + handshake, timings.grace)
     }
 
     func testSharedFailureAndHeartbeatLossGiveDedicatedHandshakeItsOwnBudget() async {
         // Scale by 1/20. A 14 s handshake plus 2 s for the exec exceeds the
         // old combined limit. Backoff before the first fresh open would fail.
-        let clock = VoiceCallChannel.Timings(channelOpen: .milliseconds(150), dedicatedHandshake: .milliseconds(750),
+        let clock = VoiceCallChannel.Timings(channelOpen: .milliseconds(150),
                                             ping: .milliseconds(50), silence: .milliseconds(300),
                                             initialRetry: .seconds(2), grace: .milliseconds(1500))
         enum Failure: CaseIterable { case full, refused, stalledOpen, heartbeat }
@@ -244,6 +245,33 @@ final class VoiceCallChannelTests: XCTestCase {
             XCTAssertEqual(phases, failure == .heartbeat ? [.listening, .reconnecting, .speaking] : [.reconnecting, .speaking])
             XCTAssertEqual(last, "hangup")
         }
+    }
+
+    func testStalledDedicatedExecDoesNotSpendTheNextHandshakeBudget() async {
+        // A fast handshake followed by a silent exec should cost only the
+        // channel-open timeout. The next slow handshake must still fit.
+        var timings = fast
+        timings.channelOpen = .milliseconds(100)
+        timings.grace = .milliseconds(1000)
+        let attempts = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { path in
+            let attempt = attempts.increment()
+            XCTAssertEqual(path, attempt == 1 ? .shared : .dedicated)
+            if attempt == 1 { throw TransportError.closedBeforeResponse }
+            if attempt == 2 { return Link { stdin, _ in for await _ in stdin {} } }
+            XCTAssertEqual(attempt, 3)
+            try await Task.sleep(for: .milliseconds(650))
+            return Link { _, output in
+                await output(.stdout(ByteBuffer(bytes: try Self.state("listening") + Self.state("ended"))))
+            }
+        }, stop: { XCTFail("Ran out of grace") })
+        await channel.start()
+        var phases: [VoiceCallPhase] = []
+        for await event in channel.events {
+            if case .state(let state) = event { phases.append(state.state) }
+            if case .ended(let reason) = event { XCTAssertEqual(reason, "hangup") }
+        }
+        XCTAssertEqual(phases, [.reconnecting, .reconnecting, .listening])
     }
 
     func testFreshAttachAfterEOFAndFailedOpen() async {
@@ -336,7 +364,6 @@ final class VoiceCallChannelTests: XCTestCase {
         var timings = fast
         timings.grace = .milliseconds(180)
         timings.channelOpen = .milliseconds(30)
-        timings.dedicatedHandshake = .milliseconds(60)
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             Link { stdin, _ in for await _ in stdin {} }
         }, stop: {})

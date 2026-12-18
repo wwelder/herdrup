@@ -23,7 +23,6 @@ public actor VoiceCallChannel {
 
     struct Timings: Sendable {
         var channelOpen: Duration = .seconds(3)
-        var dedicatedHandshake: Duration = .nanoseconds(Int64(CitadelTransport.defaultConnectTimeoutNanoseconds))
         var ping: Duration = .seconds(2)
         var silence: Duration = .seconds(6)
         var initialRetry: Duration = .milliseconds(500)
@@ -169,10 +168,15 @@ public actor VoiceCallChannel {
         decoder = VoiceCallFrame.Decoder()
         lastState = nil
         control("hello")
+        // The shared attempt just leases an existing slot. A dedicated
+        // connection has its own 15 s handshake timeout in makeConnection().
+        // Start its exec timer only once that handshake has completed.
+        if path == .shared { waitForFirstByte(current) }
         runner = Task { [weak self, openLink, path] in
             do {
                 try Task.checkCancellation()
                 let link = try await openLink(path)
+                if path == .dedicated { await self?.waitForFirstByte(current) }
                 try await link.run(stdin: stream) { [weak self] chunk in
                     if case .stdout(let bytes) = chunk {
                         await self?.receive(Data(bytes.readableBytesView), current)
@@ -183,11 +187,12 @@ public actor VoiceCallChannel {
             }
             await self?.lost(current)
         }
-        // Citadel bounds the dedicated handshake itself. Allow the exec
-        // and first byte their own time in addition to that full budget.
-        let setup = timings.channelOpen + (path == .dedicated ? timings.dedicatedHandshake : .zero)
-        heartbeat = Task { [weak self] in
-            do { try await Task.sleep(for: setup) } catch { return }
+    }
+
+    private func waitForFirstByte(_ current: Int) {
+        guard current == generation else { return }
+        heartbeat = Task { [weak self, timings] in
+            do { try await Task.sleep(for: timings.channelOpen) } catch { return }
             await self?.setupExpired(current)
         }
     }
@@ -285,8 +290,7 @@ public actor VoiceCallChannel {
         }
     }
 
-    /// Independent of the SSH connect timeout. A connect can outlast the
-    /// host's entire grace period and a succession of failed opens must not reset it.
+    /// One host grace window across all attempts, including retry backoff.
     private func startDeadline() {
         deadline = Task { [weak self, timings] in
             do { try await Task.sleep(for: timings.grace) } catch { return }
