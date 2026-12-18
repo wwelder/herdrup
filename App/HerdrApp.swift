@@ -5815,8 +5815,9 @@ struct TerminalPaneContent: View {
     /// is no list to go back to, so it has no back button or edge swipe, and it does not
     /// offer to close the agent.
     let embedded: Bool
-    /// Machine and orchestrator name of this Gram page. Other panes never offer calls.
-    let voiceDestination: String?
+    /// Supplied by Gram's latest orchestrator lookup, independent of the
+    /// retained terminal composer state. Other panes never offer calls.
+    let voiceIdentity: VoiceCallIdentity?
     let voiceCallCapable: Bool
     /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
     /// the chat is in front and the app is active, from live pages only (see
@@ -6029,11 +6030,11 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false, voiceDestination: String? = nil, voiceCallCapable: Bool = false,
+         embedded: Bool = false, voiceIdentity: VoiceCallIdentity? = nil, voiceCallCapable: Bool = false,
          transcriptSeenAgent: String? = nil,
          onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
-        self.voiceDestination = voiceDestination
+        self.voiceIdentity = voiceIdentity
         self.voiceCallCapable = voiceCallCapable
         self.transcriptSeenAgent = transcriptSeenAgent
         self.onTranscriptSeen = onTranscriptSeen
@@ -6057,11 +6058,8 @@ struct TerminalPaneContent: View {
     }
 
     private var liveCallTarget: VoiceCallTarget? {
-        guard isForeground, let voiceDestination, let agent, let name = agent.name, name == transcriptSeenAgent,
-              agent.paneID == paneID, agent.archived == nil,
-              ChatPreference.isAgy(agent.agent), client.canMakeVoiceCalls,
-              agent.machineID == nil, PaneInputChannel.canStream(pane: paneID) else { return nil }
-        let identity = VoiceCallIdentity(destination: voiceDestination, session: agent.session, agent: name, paneID: paneID)
+        guard isForeground, let identity = voiceIdentity, identity.paneID == paneID,
+              client.canMakeVoiceCalls else { return nil }
         return VoiceCallTarget(identity: identity, client: client, model: chatModel, canStart: voiceCallCapable)
     }
 

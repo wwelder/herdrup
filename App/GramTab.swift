@@ -449,6 +449,16 @@ enum OrchestratorLookup {
         let client: HerdrClient
         let agent: AgentInfo
         let capabilities: ServerCapabilities?
+        var voiceCallCapable = false
+
+        /// The mounted terminal intentionally retains its own agent for input
+        /// routing. Voice always uses the harness and name from this lookup.
+        func voiceIdentity(destination: String, named expected: String) -> VoiceCallIdentity? {
+            guard let name = agent.name, name == expected, agent.archived == nil,
+                  agent.machineID == nil, PaneInputChannel.canStream(pane: agent.paneID),
+                  AgentChatSupport.isAgy(agent.agent) else { return nil }
+            return VoiceCallIdentity(destination: destination, session: agent.session, agent: name, paneID: agent.paneID)
+        }
     }
 
     /// The session it was found in last first, then every other running one (the default
@@ -510,7 +520,6 @@ private struct OrchestratorPage: View {
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(GramReadAloud.onKey) private var readAloud = false
     @State private var found: OrchestratorLookup.Match?
-    @State private var voiceCallCapable = false
     @State private var problem: String?
 
     private var destination: String { machine.connectionKey + "/" + agentName }
@@ -523,7 +532,8 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true,
-                                    voiceDestination: destination, voiceCallCapable: voiceCallCapable,
+                                    voiceIdentity: found.voiceIdentity(destination: destination, named: agentName),
+                                    voiceCallCapable: found.voiceCallCapable,
                                     transcriptSeenAgent: agentName,
                                     onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
@@ -612,7 +622,7 @@ private struct OrchestratorPage: View {
     /// that was restarted comes back in another pane, maybe in another session.
     private func follow() async {
         guard isActive else { return }
-        voiceCallCapable = false
+        found?.voiceCallCapable = false
         guard let client = FleetClients.shared.client(for: machine) else {
             problem = "This device holds no key or password for \(machine.label)."
             return
@@ -622,24 +632,21 @@ private struct OrchestratorPage: View {
             do {
                 let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
                 guard !Task.isCancelled else { return }
-                if match?.agent.paneID != found?.agent.paneID || match?.agent.session != found?.agent.session {
-                    voiceCallCapable = false
-                    found = match
-                }
+                // Keep the view's stable session/pane ID, but replace the
+                // lookup even when a harness starts in the existing pane.
+                found = match
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
                 // The FleetClients connection can outlive a daemon update.
                 // Read every fresh listing, even for an unchanged pane. Older
                 // listings need a fresh ping on this same session instead.
-                if let match, AgentChatSupport.isAgy(match.agent.agent) {
+                if let match, match.voiceIdentity(destination: destination, named: agentName) != nil {
                     let available = try await match.client.voiceCallAvailable(listed: match.capabilities)
                     guard !Task.isCancelled else { return }
-                    voiceCallCapable = available
-                } else {
-                    voiceCallCapable = false
+                    found?.voiceCallCapable = available
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                voiceCallCapable = false
+                found?.voiceCallCapable = false
                 retrySoon = true
                 if found == nil { problem = error.localizedDescription }
             }

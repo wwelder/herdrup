@@ -47,6 +47,27 @@ final class VoiceCallControllerTests: XCTestCase {
         XCTAssertEqual(call.focusRequest, 1)
     }
 
+    func testVoiceIdentityFollowsHarnessChangesOnTheSamePane() throws {
+        let client = page().client
+        func decode<T: Decodable>(_ json: String) throws -> T {
+            try JSONDecoder().decode(T.self, from: Data(json.utf8))
+        }
+        func match(_ harness: String) throws -> OrchestratorLookup.Match {
+            let json = #"{"name":"demo","pane_id":"w1:p1","agent":\#(harness)}"#
+            return try .init(client: client, agent: decode(json), capabilities: nil)
+        }
+
+        let starting = try match("null")
+        let live = try match(#""agy""#)
+        let replaced = try match(#""codex""#)
+        XCTAssertEqual(starting.agent.paneID, live.agent.paneID)
+        XCTAssertNil(starting.voiceIdentity(destination: "box/demo", named: "demo"))
+        XCTAssertEqual(live.voiceIdentity(destination: "box/demo", named: "demo"),
+                       VoiceCallIdentity(destination: "box/demo", session: nil, agent: "demo", paneID: "w1:p1"))
+        XCTAssertNil(live.voiceIdentity(destination: "box/other", named: "other"))
+        XCTAssertNil(replaced.voiceIdentity(destination: "box/demo", named: "demo"))
+    }
+
     func testActivityUsesHostStartOrPriorTranscriptTimestamp() {
         func steps(start: UInt64?, prior: UInt64?) -> [String] {
             VoiceCallController.recentSteps(in: [
