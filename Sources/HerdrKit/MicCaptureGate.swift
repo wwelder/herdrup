@@ -39,16 +39,22 @@ struct MicCaptureGate {
     /// to the first sample at or beyond the most recent cutoff.
     mutating func allowedFrames(start: TimeInterval?, count: Int, sampleRate: Double) -> Range<Int>? {
         guard generation != nil, count > 0, sampleRate.isFinite, sampleRate > 0 else { return nil }
-        let changed = !cutoffs.isEmpty
-        if let latest = cutoffs.last {
-            lastCutoff = latest
+        let cutoff = cutoffs.last ?? lastCutoff
+        let frames: Range<Int>?
+        if let start {
+            guard start.isFinite, start >= 0 else { return nil }
+            let skip = (max(0, cutoff - start) * sampleRate).rounded(.up)
+            // A delayed buffer wholly before the transition doesn't prove
+            // that the next untimestamped callback is safe.
+            guard skip < Double(count) else { return nil }
+            frames = Int(skip)..<count
+        } else {
+            frames = cutoffs.isEmpty ? 0..<count : nil
+        }
+        if !cutoffs.isEmpty {
+            lastCutoff = cutoff
             cutoffs.removeAll(keepingCapacity: true)
         }
-        guard let start else { return changed ? nil : 0..<count }
-        guard start.isFinite, start >= 0 else { return nil }
-        guard start < lastCutoff else { return 0..<count }
-        let skip = ((lastCutoff - start) * sampleRate).rounded(.up)
-        guard skip < Double(count) else { return nil }
-        return Int(skip)..<count
+        return frames
     }
 }

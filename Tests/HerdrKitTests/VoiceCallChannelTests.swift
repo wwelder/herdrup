@@ -161,6 +161,17 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertTrue(mic.append(Data(count: 2), generation: next).isEmpty)
     }
 
+    func testChannelReleaseClosesARetainedTap() throws {
+        var channel: VoiceCallChannel? = VoiceCallChannel(callID: "id", version: "2",
+            openLink: { _ in Link { _, _ in XCTFail("Unexpected attachment") } }, stop: {})
+        let mic = try XCTUnwrap(channel?.microphone)
+        mic.setChannelReady(true)
+        let live = try XCTUnwrap(mic.captureGeneration)
+        channel = nil
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertTrue(mic.append(Data(count: 640), generation: live).isEmpty)
+    }
+
     func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() throws {
         let mic = VoiceCallMicrophone()
         mic.setChannelReady(true)

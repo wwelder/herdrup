@@ -62,6 +62,7 @@ public actor VoiceCallChannel {
     }
 
     deinit {
+        microphone.setChannelReady(false)
         stdin?.finish()
         runner?.cancel()
         heartbeat?.cancel()

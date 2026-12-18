@@ -87,6 +87,18 @@ final class VoiceMicCaptureGateTests: XCTestCase {
         XCTAssertEqual(frames(nil), 0..<8)
     }
 
+    func testPreTransitionCallbacksDoNotConsumeTheMissingTimeSafeguard() {
+        gate.setAttached(true, at: 1)
+        gate.setMuted(true, at: 2)
+        gate.setMuted(false, at: 5)
+        XCTAssertNil(frames(3))
+        XCTAssertNil(frames(4))
+        XCTAssertNil(frames(.nan))
+        XCTAssertNil(frames(nil))
+        XCTAssertEqual(frames(nil), 0..<8)
+        XCTAssertEqual(frames(4.75), 2..<8)
+    }
+
     func testInvalidLengthsRatesAndTimesFailClosed() {
         gate.setAttached(true, at: 1)
         for invalid in [Double.nan, .infinity, -.infinity, -1] {
