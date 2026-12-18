@@ -28,6 +28,7 @@ public actor VoiceCallChannel {
         var initialRetry: Duration = .milliseconds(500)
         var maximumRetry: Duration = .seconds(2)
         var grace: Duration = .seconds(30)
+        var healthyAfter: Duration = .seconds(5)
     }
 
     private enum Outbound: Sendable {
@@ -44,6 +45,7 @@ public actor VoiceCallChannel {
     private var path: LinkPath = .shared
     private var retry: Duration
     private var lastState: ContinuousClock.Instant?
+    private var stateRunStart: ContinuousClock.Instant?
     private var attached = false
     private var lastMuteSent: (value: Bool, time: ContinuousClock.Instant)?
     private var hangingUp = false
@@ -121,6 +123,8 @@ public actor VoiceCallChannel {
         guard !ended, !hangingUp else { return }
         hangingUp = true
         microphone.endCapture()
+        deadline?.cancel()
+        deadline = nil
         guard attached else { return finish("hangup") }
         control("hangup")
         guard !ended else { return }
@@ -243,14 +247,7 @@ public actor VoiceCallChannel {
                     guard status.v == 1, status.state != .unknown, status.state != .reconnecting else {
                         return lost(current)
                     }
-                    lastState = .now
-                    if !attached {
-                        attached = true
-                        deadline?.cancel()
-                        deadline = nil
-                        retry = timings.initialRetry
-                        lastMuteSent = nil
-                    }
+                    recordAttachment()
                     reconcileMute(remote: status.muted ?? (status.state == .muted ? true : nil))
                     guard current == generation else { return }
                     microphone.setChannelReady(true)
@@ -264,10 +261,34 @@ public actor VoiceCallChannel {
         }
     }
 
+    /// One S is enough to talk, but only a sustained sequence of S frames
+    /// earns another grace period. A gap of half the heartbeat timeout
+    /// already misses several of the host's one-second snapshots.
+    private func recordAttachment() {
+        let now = ContinuousClock.now
+        if !attached {
+            attached = true
+            lastMuteSent = nil
+        }
+        if let lastState, now - lastState >= timings.silence / 2 { stateRunStart = nil }
+        lastState = now
+        guard deadline != nil else { return }
+        guard let stateRunStart else {
+            stateRunStart = now
+            return
+        }
+        if now - stateRunStart >= timings.healthyAfter {
+            deadline?.cancel()
+            deadline = nil
+            retry = timings.initialRetry
+        }
+    }
+
     private func disconnect() {
         microphone.setChannelReady(false)
         generation += 1
         attached = false
+        stateRunStart = nil
         stdin?.finish()
         stdin = nil
         heartbeat?.cancel()
@@ -279,9 +300,9 @@ public actor VoiceCallChannel {
     private func lost(_ current: Int) {
         guard current == generation, !ended else { return }
         if hangingUp { return finish("hangup") }
-        // Only successive failures to establish a fresh link cost backoff.
-        // A live link going silent always gets an immediate new connection.
-        let retryImmediately = attached || path == .shared
+        // Try a fresh connection immediately after the shared attempt or
+        // a healthy link. Flapping dedicated links spend the same budget.
+        let retryImmediately = deadline == nil || path == .shared
         path = .dedicated
         disconnect()
         if deadline == nil { startDeadline() }
@@ -307,7 +328,7 @@ public actor VoiceCallChannel {
     }
 
     private func expire() {
-        if !Task.isCancelled, !attached { finish("connection_lost") }
+        if !Task.isCancelled, deadline != nil { finish("connection_lost") }
     }
 
     private func finish(_ reason: String?, hostEnded: Bool = false) {

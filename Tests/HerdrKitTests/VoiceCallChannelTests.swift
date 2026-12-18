@@ -270,6 +270,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(timings.channelOpen, .seconds(3))
         XCTAssertEqual(handshake, .seconds(15))
         XCTAssertEqual(timings.grace, .seconds(30))
+        XCTAssertEqual(timings.healthyAfter, .seconds(5))
         XCTAssertLessThan(timings.channelOpen * 2 + timings.silence + timings.ping + handshake, timings.grace)
     }
 
@@ -446,6 +447,67 @@ final class VoiceCallChannelTests: XCTestCase {
         }
         XCTAssertTrue(reconnecting)
         XCTAssertEqual(endings, ["connection_lost"])
+    }
+
+    func testFlappingAttachmentsSpendOneGraceEvenWhenLastLinkIsAttached() async {
+        // Scale 30 s to 300 ms. Send one S per connection, including the
+        // last one, which hangs without sending another S or EOF.
+        var timings = fast
+        timings.grace = .milliseconds(300)
+        timings.healthyAfter = .milliseconds(50)
+        timings.initialRetry = .milliseconds(40)
+        timings.maximumRetry = .milliseconds(80)
+        let attempts = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
+            let attempt = attempts.increment()
+            return Link { stdin, output in
+                await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                if attempt == 5 { for await _ in stdin {} }
+                if attempt > 5 { await output(.stdout(ByteBuffer(bytes: try Self.state("ended")))) }
+            }
+        }, stop: {})
+        let start = ContinuousClock.now
+        await channel.start()
+        var arrivals: [ContinuousClock.Instant] = []
+        var last: String?
+        for await event in channel.events {
+            if case .state(let state) = event, state.state == .listening { arrivals.append(.now) }
+            if case .ended(let reason) = event { last = reason }
+        }
+        XCTAssertEqual(last, "connection_lost")
+        XCTAssertNil(channel.microphone.captureGeneration)
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .milliseconds(300))
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(800))
+        XCTAssertEqual(arrivals.count, 5)
+        for (index, pair) in zip(arrivals, arrivals.dropFirst()).enumerated() {
+            if index > 0 { XCTAssertGreaterThanOrEqual(pair.1 - pair.0, .milliseconds(index == 1 ? 35 : 75)) }
+        }
+    }
+
+    func testSustainedDedicatedLinkEarnsImmediateRecoveryAndNewGrace() async {
+        var timings = fast
+        timings.grace = .milliseconds(300)
+        timings.healthyAfter = .milliseconds(60)
+        timings.initialRetry = .seconds(1) // any delay would exhaust grace
+        let attempts = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
+            let attempt = attempts.increment()
+            if attempt == 1 { throw TransportError.closedBeforeResponse }
+            return Link { _, output in
+                if attempt == 2 {
+                    for _ in 0..<5 {
+                        await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                        try await Task.sleep(for: .milliseconds(75))
+                    }
+                } else {
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                }
+            }
+        }, stop: { XCTFail("A stable attachment should reset the budget") })
+        await channel.start()
+        var last: VoiceCallChannel.Event?
+        for await event in channel.events { last = event }
+        XCTAssertEqual(last, .ended("hangup"))
     }
 
     func testEndWhileDetachedUsesStopInsteadOfOpeningAnotherLink() async {
