@@ -3226,6 +3226,8 @@ struct LiveTerminalView: UIViewRepresentable {
                     noteStreamData()
                     publishTopRowProbe()
                 case .data(_, _, let data):
+                    // Before the bytes land, so the cover is the frame from before the wipe.
+                    if startsReprint(data) { coverReprint() }
                     noteStreamData()
                     // Typing-latency diagnostics: only the pane being typed into can echo.
                     if foreground, !data.isEmpty { TypingLatencyRecorder.shared.outputArrived() }
@@ -3318,6 +3320,7 @@ struct LiveTerminalView: UIViewRepresentable {
             if changed {
                 resizeCount += 1
                 prediction.reset()
+                lastStreamResizeAt = .now
             }
             // A wider grid widens every row, so the same ring costs more, and rows count
             // against the budget too: the ring is re-budgeted for the new grid IN THE SAME
@@ -3863,6 +3866,47 @@ struct LiveTerminalView: UIViewRepresentable {
                 let maxOffset = max(0, view.contentSize.height - view.bounds.height)
                 reportTailState(atTail: view.contentOffset.y >= maxOffset - 1)
             }
+        }
+
+        // MARK: transcript reprint after a resize
+        //
+        // Some agents answer a SIGWINCH twice: a quick redraw at the new size, then, ~0.5 s
+        // later, `ESC[2J ESC[3J ESC[H` and their WHOLE transcript printed again from its first
+        // line (agy does). The resize's cover is long gone by then (the quick redraw ended its
+        // batch), so without one of its own the reader watches the transcript scroll from the
+        // top down to the tail every time the pane is opened at a new width.
+
+        /// How long after the stream's grid last changed an `ESC[3J` counts as that reflow.
+        /// A wipe outside it (a shell's `clear`) shows at once, as it always did.
+        static let reprintWindow: Duration = .seconds(2)
+        private var lastStreamResizeAt: ContinuousClock.Instant?
+        /// The previous chunk's last bytes, so an `ESC[3J` split across two chunks is seen.
+        private var reprintScanCarry: [UInt8] = []
+        private static let eraseScrollback: [UInt8] = [0x1B, 0x5B, 0x33, 0x4A]   // ESC [ 3 J
+
+        /// Whether `data` wipes the scrollback soon after a resize: a reprint is starting.
+        private func startsReprint(_ data: Data) -> Bool {
+            let keep = Self.eraseScrollback.count - 1
+            defer { reprintScanCarry = Array((reprintScanCarry + data.suffix(keep)).suffix(keep)) }
+            guard let resized = lastStreamResizeAt,
+                  ContinuousClock.now - resized < Self.reprintWindow else { return false }
+            return (reprintScanCarry + data).firstRange(of: Self.eraseScrollback) != nil
+        }
+
+        /// Holds the frame on screen over the reprint, exactly like a server resize: it comes
+        /// off when the reprint's synchronized batch ends (or its output goes quiet), at the
+        /// tail, or at the presentation deadline. Only for a reader at the tail of the normal
+        /// screen; one scrolled into history is left where the agent puts them, never moved.
+        private func coverReprint() {
+            guard foreground, let view, !view.getTerminal().isCurrentBufferAlternate,
+                  view.contentOffset.y >= view.contentSize.height - view.bounds.height
+                      - CGFloat(max(cellPixels().height, 2)) / 2 else { return }
+            // A burst still open is the resize's, which this reprint supersedes; and a closed
+            // one does not make the reprint a late marker of it, so it may retain a frame.
+            if presentationActive { finishPresentation(keepingAnchor: true) }
+            presentationClosed = false
+            beginResizePresentation(reason: .server)
+            evaluateGeometrySettled()   // the grid is the stream's already; only the reprint is awaited
         }
 
         private func discardPresentationReadiness() {
