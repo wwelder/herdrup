@@ -122,11 +122,12 @@ jobs:
 
   # Mac Catalyst ships with every release (PLATFORM=mac scripts/testflight.sh), so every run
   # compiles it. It waits for the four ui shards: a fifth concurrent macOS job would exceed
-  # the account's shared limit (see below). always() still builds Catalyst when a shard fails.
+  # the account's shared limit (see below). !cancelled() still builds Catalyst when a shard
+  # fails, but not when a newer push cancelled this run (always() would).
   catalyst:
     name: Mac Catalyst build
     needs: uitest
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
