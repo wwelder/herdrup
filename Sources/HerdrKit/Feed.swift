@@ -392,10 +392,16 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
                    generation: question?.generation)
     }
 
-    /// A kept answer: a round herdr archived under its question (`<id>/<answer>`, or an older
-    /// herdr's `<id>@<time>`), not the card as it stands. Its work block is history.
+    /// A kept answer, not the card as it stands; its work block is history. A herdr with
+    /// receipts names its question (`question.id != cardID`). Without one: an answer kept as
+    /// `<id>/<answer>`, or herdr's own copy of an answered card its script removed,
+    /// `<id>@<time>` (an older herdr sends neither `state` nor `question`).
     public var isKept: Bool {
-        question.map { $0.id != cardID } ?? cardID.contains("/")
+        if let question { return question.id != cardID }
+        if cardID.contains("/") { return true }
+        guard reply != nil, let at = cardID.lastIndex(of: "@") else { return false }
+        let time = cardID[cardID.index(after: at)...]
+        return !time.isEmpty && time.allSatisfy(\.isASCII) && time.allSatisfy(\.isNumber)
     }
 
     /// `source/id` of the question a kept answer answered: what the question's push and its

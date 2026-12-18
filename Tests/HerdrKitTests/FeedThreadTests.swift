@@ -187,19 +187,29 @@ final class FeedThreadTests: XCTestCase {
                                      question: FeedQuestion(id: "q-a", generation: "g1"))])
         XCTAssertEqual(FeedThreads.threads(kept, at: now).first?.bucket, .settled)
         XCTAssertNil(FeedThreads.threads(kept, at: now).first?.work)
-        // An older herdr's archive (`<id>@<time>`) is a kept answer too, by its question.
+        // herdr's own copy of an answered card its script removed, as an older herdr serves
+        // it: `<id>@<time>`, with no state and no question.
         let older = try entries([file("q-a@1793872800", #"{"title":"t","date":"2026-12-17T09:00:00Z","work":{"state":"blocked","blocked_on":"you: approve","until":"2026-12-19T00:00:00Z","priority":1}}"#,
-                                      state: .failed, reply: #"{"text":"ok","at":"2026-12-17T10:00:00Z"}"#,
-                                      question: FeedQuestion(id: "q-a", generation: "g1"))])
-        let thread = try XCTUnwrap(FeedThreads.threads(older, at: now).first)
+                                      state: nil, reply: #"{"text":"ok","at":"2026-12-17T10:00:00Z"}"#)])
         XCTAssertTrue(older[0].isKept)
-        XCTAssertEqual(thread.bucket, .blocked)   // the failed answer, not the old "you: approve"
+        let thread = try XCTUnwrap(FeedThreads.threads(older, at: now).first)
+        XCTAssertEqual(thread.bucket, .settled)   // answered, not the old "you: approve"
         XCTAssertNil(thread.work)                 // no old wait or priority shown as current
         XCTAssertNil(thread.priority)
+        // A kept round a herdr with receipts names by its question, failed: blocked, no old work.
+        let failed = try entries([file("q-b/x", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve","until":"2026-12-19T00:00:00Z"}}"#,
+                                       state: .failed, reply: #"{"text":"ok","at":"2026-12-17T10:00:00Z"}"#,
+                                       question: FeedQuestion(id: "q-b", generation: "g1"))])
+        XCTAssertEqual(FeedThreads.threads(failed, at: now).first?.bucket, .blocked)
+        XCTAssertNil(FeedThreads.threads(failed, at: now).first?.work)
         // With the live card back, its work is the thread's.
-        let live = try entries(older.map { _ in file("q-a", #"{"title":"t","work":{"state":"moving","priority":2}}"#,
-                                                     question: FeedQuestion(id: "q-a", generation: "g2")) })
-        XCTAssertEqual(FeedThreads.threads(older + live, at: now).first?.work?.priority, 2)
+        let live = try entries([file("q-b", #"{"title":"t","work":{"state":"moving","priority":2}}"#,
+                                     question: FeedQuestion(id: "q-b", generation: "g2"))])
+        XCTAssertEqual(FeedThreads.threads(failed + live, at: now).first?.work?.priority, 2)
+        // A live card without a question whose id has an "@" but no reply is not a copy.
+        XCTAssertFalse(try FeedCards.entry(file("deploy@1793872800", #"{"title":"t"}"#, state: nil)).isKept)
+        XCTAssertFalse(try FeedCards.entry(file("me@host", #"{"title":"t"}"#, state: nil,
+                                                reply: #"{"text":"ok","at":"2026-12-17T10:00:00Z"}"#)).isKept)
         // An overdue round whose reply can't be read still blocks the thread.
         let unread = try entries([
             file("q-a/1", #"{"title":"t","date":"2026-12-17T09:00:00Z"}"#, state: .overdue, reply: "not json",
