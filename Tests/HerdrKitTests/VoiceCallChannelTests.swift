@@ -174,17 +174,23 @@ final class VoiceCallChannelTests: XCTestCase {
 
     func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() throws {
         let mic = VoiceCallMicrophone()
+        let initial = mic.resetInput()
         mic.setChannelReady(true)
-        let old = try XCTUnwrap(mic.captureGeneration)
+        let old = try XCTUnwrap(mic.captureGeneration(for: initial))
         XCTAssertTrue(mic.append(Data(count: 638), generation: old).isEmpty)
-        mic.resetInput()
-        let fresh = try XCTUnwrap(mic.captureGeneration)
+        let replacement = mic.resetInput()
+        XCTAssertNil(mic.captureGeneration(for: initial))
+        let fresh = try XCTUnwrap(mic.captureGeneration(for: replacement))
         XCTAssertNotEqual(fresh, old)
         XCTAssertTrue(mic.append(Data(count: 640), generation: old).isEmpty)
         XCTAssertTrue(mic.append(Data(count: 2), generation: fresh).isEmpty)
         mic.setMuted(true)
-        mic.resetInput()
-        XCTAssertNil(mic.captureGeneration)
+        let mutedInput = mic.resetInput()
+        XCTAssertTrue(mic.localMuteIntent)
+        XCTAssertNil(mic.captureGeneration(for: mutedInput))
+        mic.setMuted(false)
+        XCTAssertNil(mic.captureGeneration(for: replacement))
+        XCTAssertNotNil(mic.captureGeneration(for: mutedInput))
     }
 
     func testStalledSharedLinkRecoversImmediatelyOnDedicatedConnection() async {

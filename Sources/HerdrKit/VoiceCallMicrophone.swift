@@ -10,29 +10,36 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var gate = MicCaptureGate()
+    private var muted = false
+    private var attached = false
+    private var inputID = UUID()
+    private var generation: UUID?
     private var pending = Data()
 
-    // DispatchTime and AVAudioTime.hostTime both use Mach absolute time on Apple platforms.
-    private var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+    var captureGeneration: UUID? { lock.withLock { generation } }
 
-    var captureGeneration: UUID? { lock.withLock { gate.generation } }
+    /// Also applied to the voice processing input before starting each new audio graph.
+    public var localMuteIntent: Bool { lock.withLock { muted } }
 
-    var localMuteIntent: Bool { lock.withLock { gate.localMuteIntent } }
+    // Called with the lock held. Discard partial PCM and invalidate all queued chunks.
+    private func flush() {
+        pending.removeAll(keepingCapacity: true)
+        generation = attached && !muted ? UUID() : nil
+    }
 
-    func setMuted(_ muted: Bool) {
+    func setMuted(_ value: Bool) {
         lock.withLock {
-            guard muted != gate.localMuteIntent else { return }
-            gate.setMuted(muted, at: now)
-            pending.removeAll(keepingCapacity: true)
+            guard muted != value else { return }
+            muted = value
+            flush()
         }
     }
 
     func setChannelReady(_ ready: Bool) {
         lock.withLock {
-            guard ready != gate.attached else { return }
-            gate.setAttached(ready, at: now)
-            pending.removeAll(keepingCapacity: true)
+            guard ready != attached else { return }
+            attached = ready
+            flush()
         }
     }
 
@@ -40,27 +47,21 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
     @discardableResult
     public func resetInput() -> UUID {
         lock.withLock {
-            gate.replaceInput(at: now)
-            pending.removeAll(keepingCapacity: true)
-            return gate.inputID
+            inputID = UUID()
+            flush()
+            return inputID
         }
     }
 
-    public func capture(inputID: UUID, start: TimeInterval?, count: Int, sampleRate: Double)
-        -> (frames: Range<Int>, generation: UUID)? {
-        lock.withLock {
-            guard gate.inputID == inputID, let generation = gate.generation,
-                  let frames = gate.allowedFrames(start: start, count: count, sampleRate: sampleRate)
-            else { return nil }
-            return (frames, generation)
-        }
+    public func captureGeneration(for input: UUID) -> UUID? {
+        lock.withLock { input == inputID ? generation : nil }
     }
 
     /// A transition during conversion discards the whole buffer. Tap sizes
     /// vary, so keep the tail only within this generation (320 samples / 20 ms).
     public func append(_ bytes: Data, generation captured: UUID) -> [Chunk] {
         lock.withLock {
-            guard captured == gate.generation else { return [] }
+            guard captured == generation else { return [] }
             pending.append(bytes)
             var frames: [Chunk] = []
             while pending.count >= 640 {

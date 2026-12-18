@@ -36,6 +36,12 @@ final class LiveVoiceEngine {
         try prepare()
     }
 
+    /// Mute the source synchronously. A tap callback can arrive long after
+    /// the input was captured, even after the user has unmuted again.
+    func setMuted(_ muted: Bool) {
+        engine?.inputNode.isVoiceProcessingInputMuted = muted
+    }
+
     private func prepare() throws {
         guard let channel, !interrupted else { return }
         tearDownGraph()
@@ -74,8 +80,8 @@ final class LiveVoiceEngine {
         let (audio, sink) = AsyncStream<VoiceCallMicrophone.Chunk>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let tap = CallInputTap(converter: converter, microphone: channel.microphone, sink: sink)
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
-                         format: inputFormat) { buffer, when in
-            tap.append(buffer, at: when, level: inputLevel)
+                         format: inputFormat) { buffer, _ in
+            tap.append(buffer, level: inputLevel)
         }
         micWriter = Task.detached {
             for await chunk in audio {
@@ -84,6 +90,8 @@ final class LiveVoiceEngine {
             }
         }
         engine.prepare()
+        // Every rebuild has a new voice processing unit, including on resume.
+        input.isVoiceProcessingInputMuted = channel.microphone.localMuteIntent
         try engine.start()
         updateRoute()
     }
@@ -161,6 +169,7 @@ final class LiveVoiceEngine {
 
     private func stopCapture() {
         guard let micWriter else { return }
+        setMuted(true)
         channel?.microphone.resetInput()
         micWriter.cancel()
         self.micWriter = nil
@@ -261,35 +270,14 @@ private final class CallInputTap: @unchecked Sendable {
         inputID = microphone.resetInput()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime, level: VoiceLevelRelay) {
-        let start = when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : nil
-        guard let capture = microphone.capture(inputID: inputID, start: start, count: Int(buffer.frameLength),
-                                               sampleRate: buffer.format.sampleRate),
-              let audio = allowedAudio(buffer, frames: capture.frames) else { return }
-        if capture.generation != generation {
+    func append(_ buffer: AVAudioPCMBuffer, level: VoiceLevelRelay) {
+        guard let current = microphone.captureGeneration(for: inputID) else { return }
+        if current != generation {
             converter.reset()
-            generation = capture.generation
+            generation = current
         }
-        level.publish(VoiceLevelRelay.rms(of: audio))
-        guard let bytes = converter.convert(audio) else { return }
-        for chunk in microphone.append(bytes, generation: capture.generation) { sink.yield(chunk) }
-    }
-
-    /// Copy only on a boundary. Never feed the discarded prefix to the
-    /// resampler, whose filter history can affect subsequent output.
-    private func allowedAudio(_ buffer: AVAudioPCMBuffer, frames: Range<Int>) -> AVAudioPCMBuffer? {
-        if frames.lowerBound == 0 { return buffer }
-        let count = AVAudioFrameCount(frames.count)
-        guard let source = buffer.floatChannelData,
-              let suffix = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: count),
-              let target = suffix.floatChannelData else { return nil }
-        suffix.frameLength = count
-        let stride = buffer.stride
-        let planes = stride == 1 ? Int(buffer.format.channelCount) : 1
-        for plane in 0..<planes {
-            target[plane].update(from: source[plane].advanced(by: frames.lowerBound * stride),
-                                 count: frames.count * stride)
-        }
-        return suffix
+        level.publish(VoiceLevelRelay.rms(of: buffer))
+        guard let bytes = converter.convert(buffer) else { return }
+        for chunk in microphone.append(bytes, generation: current) { sink.yield(chunk) }
     }
 }
