@@ -69,12 +69,11 @@ final class LiveVoiceEngine {
             outputLevel.publish(VoiceLevelRelay.rms(of: buffer))
         }
 
-        let (audio, sink) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
-        let tap = CallInputTap(converter: converter, sink: sink)
+        let (audio, sink) = AsyncStream<VoiceCallMicrophone.Chunk>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        let tap = CallInputTap(converter: converter, microphone: channel.microphone, sink: sink)
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
                          format: inputFormat) { buffer, _ in
-            inputLevel.publish(VoiceLevelRelay.rms(of: buffer))
-            tap.append(buffer)
+            tap.append(buffer, level: inputLevel)
         }
         micWriter = Task.detached {
             for await chunk in audio {
@@ -126,6 +125,7 @@ final class LiveVoiceEngine {
 
     func stop() {
         guard channel != nil else { return }
+        channel?.microphone.setInputEnabled(false)
         channel = nil
         recovery?.cancel()
         recovery = nil
@@ -216,24 +216,29 @@ final class LiveVoiceEngine {
     }
 }
 
-/// Used exclusively by this graph's serial input tap. Hardware tap sizes
-/// can vary, so keep the tail between conversions and only emit 320 samples.
+/// Only the serial input tap touches this converter. Reset its resampler
+/// history before accepting any samples from a new capture generation.
 private final class CallInputTap: @unchecked Sendable {
     private let converter: PCM16k
-    private let sink: AsyncStream<Data>.Continuation
-    private var pending = Data()
+    private let microphone: VoiceCallMicrophone
+    private let sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation
+    private var generation: UUID?
 
-    init(converter: PCM16k, sink: AsyncStream<Data>.Continuation) {
+    init(converter: PCM16k, microphone: VoiceCallMicrophone,
+         sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation) {
         self.converter = converter
+        self.microphone = microphone
         self.sink = sink
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
-        guard let bytes = converter.convert(buffer) else { return }
-        pending.append(bytes)
-        while pending.count >= 640 {
-            sink.yield(Data(pending.prefix(640)))
-            pending.removeFirst(640)
+    func append(_ buffer: AVAudioPCMBuffer, level: VoiceLevelRelay) {
+        guard let current = microphone.captureGeneration else { return }
+        if current != generation {
+            converter.reset()
+            generation = current
         }
+        level.publish(VoiceLevelRelay.rms(of: buffer))
+        guard let bytes = converter.convert(buffer) else { return }
+        for chunk in microphone.append(bytes, generation: current) { sink.yield(chunk) }
     }
 }

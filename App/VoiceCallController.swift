@@ -144,7 +144,10 @@ final class VoiceCallController {
             agentCaption = state.agentCaption
             if let remote = state.muted {
                 if remote == pendingMute { pendingMute = nil }
-                if pendingMute == nil, !held { muted = remote }
+                if pendingMute == nil, !held {
+                    muted = remote
+                    channel?.microphone.setInputEnabled(!remote)
+                }
             }
         }
         if let rate = state.speakerRate { engine.useSpeakerRate(rate) }
@@ -166,6 +169,7 @@ final class VoiceCallController {
         let value = muted || held
         pendingMute = value
         guard let channel else { return }
+        channel.microphone.setInputEnabled(!value)
         Task {
             if value { await channel.mute() } else { await channel.unmute() }
         }

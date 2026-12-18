@@ -12,6 +12,7 @@ public actor VoiceCallChannel {
     }
 
     public nonisolated let events: AsyncStream<Event>
+    public nonisolated let microphone = VoiceCallMicrophone()
     private let output: AsyncStream<Event>.Continuation
     private let callID: String
     private let client: String
@@ -73,9 +74,9 @@ public actor VoiceCallChannel {
 
     /// The host supplies silence while detached or muted. Drop live samples
     /// under backpressure instead of queuing seconds of stale audio.
-    public func send(mic: Data) {
-        guard attached, !hangingUp, !muted, !mic.isEmpty,
-              let frame = try? VoiceCallFrame(kind: .mic, payload: mic) else { return }
+    public func send(mic: VoiceCallMicrophone.Chunk) {
+        guard attached, !hangingUp, !muted, mic.generation == microphone.captureGeneration,
+              let frame = try? VoiceCallFrame(kind: .mic, payload: mic.bytes) else { return }
         stdin?.yield(ByteBuffer(bytes: frame.encoded()))
     }
 
@@ -85,6 +86,7 @@ public actor VoiceCallChannel {
     private func setMute(_ value: Bool) {
         guard !ended, !hangingUp else { return }
         muted = value
+        microphone.setChannelReady(attached && !muted)
         pendingMute = value
         if attached { control(value ? "mute" : "unmute") }
     }
@@ -94,6 +96,7 @@ public actor VoiceCallChannel {
     public func hangup() {
         guard !ended, !hangingUp else { return }
         hangingUp = true
+        microphone.setChannelReady(false)
         guard attached else { return finish("hangup") }
         control("hangup")
         guard !ended else { return }
@@ -191,7 +194,7 @@ public actor VoiceCallChannel {
                     if status.state == .ended { return finish(status.reason, hostEnded: true) }
                     guard !hangingUp else { continue }
                     lastState = .now
-                    if let remote = status.muted {
+                    if let remote = status.muted ?? (status.state == .muted ? true : nil) {
                         if pendingMute == remote { pendingMute = nil }
                         if pendingMute == nil { muted = remote }
                     }
@@ -205,6 +208,7 @@ public actor VoiceCallChannel {
                             guard current == generation else { return }
                         }
                     }
+                    microphone.setChannelReady(!muted)
                     output.yield(.state(status))
                 case .pong: break
                 case .mic, .control: return finish("error:unexpected voice frame")
@@ -216,6 +220,7 @@ public actor VoiceCallChannel {
     }
 
     private func disconnect() {
+        microphone.setChannelReady(false)
         generation += 1
         attached = false
         stdin?.finish()

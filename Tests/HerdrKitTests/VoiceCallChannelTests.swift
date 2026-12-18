@@ -52,7 +52,7 @@ final class VoiceCallChannelTests: XCTestCase {
                         await output(.stdout(ByteBuffer(bytes: audio.encoded())))
                     case "hangup":
                         XCTAssertEqual(controls, ["hello", "mute", "unmute", "hangup"])
-                        XCTAssertEqual(mics, [Data([1, 2]), Data([5, 6])])
+                        XCTAssertEqual(mics, [Data(repeating: 1, count: 640), Data(repeating: 5, count: 640)])
                         await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
                         return
                     default: break
@@ -68,11 +68,21 @@ final class VoiceCallChannelTests: XCTestCase {
             switch event {
             case .state(let state):
                 XCTAssertEqual(state.state, .listening)
-                await channel.send(mic: Data([1, 2]))
+                let mic = channel.microphone
+                guard let first = mic.captureGeneration else { return XCTFail("Missing capture") }
+                let queued = mic.append(Data(repeating: 1, count: 1282), generation: first)
+                XCTAssertEqual(queued.count, 2)
+                await channel.send(mic: queued[0])
                 await channel.mute()
-                await channel.send(mic: Data([9, 9]))
+                XCTAssertNil(mic.captureGeneration)
+                XCTAssertTrue(mic.append(Data(count: 640), generation: first).isEmpty)
                 await channel.unmute()
-                await channel.send(mic: Data([5, 6]))
+                guard let second = mic.captureGeneration else { return XCTFail("Missing capture") }
+                XCTAssertNotEqual(first, second)
+                await channel.send(mic: queued[1]) // a stalled writer resumes
+                XCTAssertTrue(mic.append(Data(count: 640), generation: first).isEmpty)
+                XCTAssertTrue(mic.append(Data(repeating: 5, count: 638), generation: second).isEmpty)
+                for chunk in mic.append(Data([5, 5]), generation: second) { await channel.send(mic: chunk) }
             case .audio(let data):
                 XCTAssertEqual(data, Data([3, 4]))
                 gotAudio = true
@@ -83,6 +93,66 @@ final class VoiceCallChannelTests: XCTestCase {
             }
         }
         XCTAssertTrue(gotAudio && ended)
+        XCTAssertNil(channel.microphone.captureGeneration)
+    }
+
+    func testReattachRejectsOldFramesAndPartialSamples() async throws {
+        let attempts = Recorder()
+        let (drop, gate) = AsyncStream<Void>.makeStream()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            let attempt = attempts.increment()
+            return Link { stdin, output in
+                await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                if attempt == 1 {
+                    for await _ in drop {}
+                    return
+                }
+                var decoder = VoiceCallFrame.Decoder()
+                for await bytes in stdin {
+                    for frame in try decoder.append(Data(bytes.readableBytesView)) where frame.kind == .mic {
+                        XCTAssertEqual(frame.payload, Data(repeating: 3, count: 640))
+                        await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                        return
+                    }
+                }
+            }
+        }, stop: { XCTFail("Host ended the call") })
+        let mic = channel.microphone
+        XCTAssertNil(mic.captureGeneration)
+        await channel.start()
+        var queued: VoiceCallMicrophone.Chunk?
+        var last: String?
+        for await event in channel.events {
+            if case .ended(let reason) = event { last = reason }
+            guard case .state(let state) = event, state.state == .listening else { continue }
+            let generation = try XCTUnwrap(mic.captureGeneration)
+            if let queued {
+                await channel.send(mic: queued)
+                let frames = mic.append(Data(repeating: 3, count: 640), generation: generation)
+                await channel.send(mic: try XCTUnwrap(frames.first))
+            } else {
+                queued = try XCTUnwrap(mic.append(Data(repeating: 1, count: 700), generation: generation).first)
+                gate.finish()
+            }
+        }
+        XCTAssertEqual(last, "hangup")
+    }
+
+    func testLocalMuteClosesCaptureBeforeChannelProcessesControl() throws {
+        let mic = VoiceCallMicrophone()
+        mic.setChannelReady(true)
+        let initial = try XCTUnwrap(mic.captureGeneration)
+        XCTAssertTrue(mic.append(Data(count: 638), generation: initial).isEmpty)
+        mic.setInputEnabled(false)
+        mic.setChannelReady(true) // in-flight state event
+        XCTAssertNil(mic.captureGeneration)
+        mic.setChannelReady(false)
+        mic.setInputEnabled(true)
+        XCTAssertNil(mic.captureGeneration)
+        mic.setChannelReady(true)
+        let next = try XCTUnwrap(mic.captureGeneration)
+        XCTAssertNotEqual(initial, next)
+        XCTAssertTrue(mic.append(Data(count: 2), generation: next).isEmpty)
     }
 
     func testFreshAttachAfterEOFAndFailedOpen() async {
@@ -253,7 +323,7 @@ final class VoiceCallChannelTests: XCTestCase {
                     await channel.mute()
                     gate.finish()
                 }
-                await channel.send(mic: Data([1, 2]))
+                XCTAssertNil(channel.microphone.captureGeneration)
             }
             if case .ended(let reason) = event { last = reason }
         }
