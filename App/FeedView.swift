@@ -336,8 +336,11 @@ final class FeedStore: ObservableObject {
     func load(fresh: Bool = false) async {
         #if DEBUG
         if let mock = FeedMock.listing {
-            if machines.isEmpty {
+            if machines[FeedMock.machine] == nil {
+                // The fixture alone, whatever an earlier run cached, in its own order.
+                orders = [:]
                 let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
+                machines = [:]
                 machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
                                                     messages: mock.messages ?? [])
             }
