@@ -762,6 +762,114 @@ public actor HerdrClient {
         return await citadel.openPaneInput(openLine: openLine)
     }
 
+    public nonisolated var canMakeVoiceCalls: Bool {
+        (transport as? VoiceCallTransport)?.supportsVoiceCalls == true
+    }
+
+    /// A daemon can change underneath a long-lived Gram client. Prefer the
+    /// current agent listing and bypass the capability cache if it omitted flags.
+    public func voiceCallAvailable(listed: ServerCapabilities?) async throws -> Bool {
+        guard canMakeVoiceCalls else { return false }
+        if let listed { return listed.voiceCall }
+        // Give this lookup its own bounded ping. Joining a shared in-flight
+        // ping could reuse a reply from a previous, already expired lookup.
+        return try await SerialDeadlineQueue.race(timeout: 2) {
+            try await self.call("ping", EmptyParams(), as: CapabilityPingResult.self).capabilities?.voiceCall == true
+        }
+    }
+
+    /// A successful start reserves the host even if the rest of the reply
+    /// is malformed. Keep its ID independently of the typed metadata.
+    private struct VoiceAllocation: Decodable {
+        let callID: String
+        let start: Result<VoiceCallStart, Error>
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: VoiceCallStart.CodingKeys.self)
+            callID = try values.decode(String.self, forKey: .callID)
+            guard VoiceCallID.isValid(callID) else {
+                throw DecodingError.dataCorruptedError(forKey: .callID, in: values, debugDescription: "Invalid voice call ID")
+            }
+            start = Result { try VoiceCallStart(from: decoder) }
+        }
+    }
+
+    /// All call control bypasses the shared SSH transport. Only stop is
+    /// retried, once on transport failure. Never replay a start or a host
+    /// refusal. Each attempt has a 20 s overall cap, including the SSH
+    /// handshake and up to 12 s for the RPC. Stop takes at most 40 s.
+    private func voiceControl<R: Decodable>(
+        _ method: String, _ params: [String: String], as type: R.Type
+    ) async throws -> R {
+        guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
+        else { throw VoiceCallError.unsupported }
+        if let id = params["call_id"] { try VoiceCallID.validate(id) }
+        let line = try encodeRequest(method, params)
+        var retry = method == "voice.call.stop"
+        while true {
+            let response: String
+            do {
+                response = try await SerialDeadlineQueue.race(timeout: 20) {
+                    try await voice.voiceControlRoundTrip(line)
+                }
+            } catch {
+                guard retry else { throw error }
+                retry = false
+                continue
+            }
+            do {
+                return try decodeResult(response, as: type)
+            } catch DecodingError.dataCorrupted where retry {
+                // A clean SSH EOF can end mid-JSON. The bridge parser
+                // returns that final fragment even without a newline.
+                retry = false
+            } catch let error as APIError {
+                if retry, error.code == "transport_error" {
+                    retry = false
+                    continue
+                }
+                if let voice = VoiceCallError(error, response: Data(response.utf8)) { throw voice }
+                throw error
+            }
+        }
+    }
+
+    /// Start a live call on this session. A caller attaches separately with the returned ID.
+    public func voiceCallStart(target: String) async throws -> VoiceCallStart {
+        let allocation = try await voiceControl("voice.call.start", ["target": target], as: VoiceAllocation.self)
+        do {
+            return try allocation.start.get()
+        } catch {
+            do { try await voiceCallStop(callID: allocation.callID) }
+            catch { throw VoiceCallError.unconfirmedHangup }
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func voiceCallStop(callID: String) async throws -> VoiceCallStop {
+        let reply = try await voiceControl("voice.call.stop", ["call_id": callID], as: VoiceCallStop.self)
+        guard reply.callID == callID, reply.state == .ended else { throw VoiceCallError.unconfirmedHangup }
+        return reply
+    }
+
+    public func voiceCallStatus(callID: String? = nil) async throws -> VoiceCallStatus {
+        let params = callID.map { ["call_id": $0] } ?? [:]
+        return try await voiceControl("voice.call.status", params, as: VoiceCallStatus.self)
+    }
+
+    /// Attach to a call on the same SSH machine and session that started it.
+    public func voiceCallChannel(callID: String, version: String, initiallyMuted: Bool = false) async throws -> VoiceCallChannel {
+        guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
+        else { throw VoiceCallError.unsupported }
+        let channel = try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
+            try await voiceCallStop(callID: callID)
+        }
+        if initiallyMuted { await channel.mute() }
+        await channel.start()
+        return channel
+    }
+
     /// Whether `streamAgentVoice` can reach `pane`: an SSH machine and a local pane.
     /// Reads only the immutable transport, so a view can ask without awaiting the actor.
     public nonisolated func canStreamAgentVoice(pane: String) -> Bool {

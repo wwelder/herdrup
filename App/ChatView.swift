@@ -226,7 +226,9 @@ final class ChatModel: ObservableObject {
             let woken = await waitForPoll()
             guard !Task.isCancelled else { return }
             // A send woke the sleep: start over at the send's faster interval.
-            if woken { continue }
+            // A live call polls this same store every second, even while
+            // its page is hidden. Keep the event stream, skip duplicate polls.
+            if woken || VoiceCallController.shared.polls(self) { continue }
             await store.refresh(client: client)
         }
     }
@@ -400,7 +402,7 @@ private enum ChatRow: Identifiable, Equatable {
             case .work(let work):
                 return (work.thoughts + work.steps.map { $0.intent + "\n" + ($0.detail ?? "") }).joined(separator: "\n")
             case .reply(_, let reply, _), .summary(_, let reply): return reply
-            case .note(_, _, let note): return note.title + "\n" + note.body
+            case .note(_, _, let note): return note.isVoiceCall ? note.voiceText : note.title + "\n" + note.body
             case .plan(_, let items):
                 return items.map { [$0.phase, $0.text].compactMap { $0 }.joined(separator: "\n") }.joined(separator: "\n")
             case .ask(_, let ask, _):
@@ -427,6 +429,10 @@ private final class ChatSearchTextCache {
 
     func row(for row: ChatRow) -> TranscriptSearchRow {
         let source = row.searchSource
+        if case .item(.note(_, _, let note)) = row, note.isVoiceCall {
+            // Voice bubbles use Text(verbatim:), including Markdown punctuation.
+            return TranscriptSearchRow(id: row.id, text: source)
+        }
         if let entry = entries[row.id], entry.source == source {
             return TranscriptSearchRow(id: row.id, text: entry.text)
         }
@@ -1825,7 +1831,11 @@ private struct ChatRowView: View, Equatable {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("chat-reply")
         case .note(_, let tsMs, let note):
-            noteCard(note, tsMs: tsMs)
+            if note.isVoiceCall {
+                voiceNote(note)
+            } else {
+                noteCard(note, tsMs: tsMs)
+            }
         case .plan:
             EmptyView() // The current snapshot stays visible once at the conversation's end.
         case .ask(let id, let ask, let pending):
@@ -2123,6 +2133,47 @@ private struct ChatRowView: View, Equatable {
         return running ? "\(label), running" : label
     }
 
+    @ViewBuilder private func voiceNote(_ note: TranscriptNote) -> some View {
+        if let lines = note.voiceLines, !lines.isEmpty {
+            VStack(spacing: 14) {
+                // Timestamps can repeat within a spoken exchange.
+                ForEach(lines.indices, id: \.self) { index in
+                    let line = lines[index]
+                    voiceBubble(line.text, user: line.role == .user, at: line.at)
+                }
+            }
+        } else {
+            voiceBubble(note.voiceText, user: false, at: nil)
+        }
+    }
+
+    private func voiceBubble(_ text: String, user: Bool, at: String?) -> some View {
+        VStack(alignment: user ? .trailing : .leading, spacing: 4) {
+            Text(verbatim: text)
+                .font(Typography.app(16 * textScale))
+                .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: user ? 18 : 6,
+                                                   bottomTrailingRadius: user ? 6 : 18, topTrailingRadius: 18)
+                    .fill(user ? Palette.surfaceRaised : Palette.surface))
+                .stableContextMenu(previewCornerRadius: 18) { messageMenu(text, markdown: false) }
+            HStack(spacing: 5) {
+                Label(user ? "You" : "Voice", systemImage: user ? "mic.fill" : "speaker.wave.2.fill")
+                if let at, let time = try? Date(at, strategy: .iso8601) {
+                    Text(time, style: .time)
+                }
+            }
+            .font(Typography.app(11.5 * textScale, .medium))
+            .foregroundStyle(Palette.textDim)
+            .padding(.horizontal, 5)
+        }
+        .frame(maxWidth: sizeClass == .regular ? 480 : 296, alignment: user ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
+        .padding(user ? .leading : .trailing, 40)
+        .accessibilityIdentifier(user ? "chat-voice-user" : "chat-voice-talker")
+    }
+
     private func noteCard(_ note: TranscriptNote, tsMs: UInt64) -> some View {
         Button { actions.openNote(note) } label: {
             HStack(spacing: 10) {
@@ -2365,6 +2416,7 @@ enum ChatNoteStyle {
         case .gitmoot: return "envelope"
         case .asyncResult: return "tray.and.arrow.down"
         case .advisor: return "lightbulb"
+        case .voiceCall: return "waveform"
         case .other: return "bell"
         }
     }
@@ -2374,6 +2426,7 @@ enum ChatNoteStyle {
         case .gitmoot: return "Gitmoot"
         case .asyncResult: return "Async result"
         case .advisor: return "Advisor"
+        case .voiceCall: return "Voice call"
         case .other: return "Agent"
         }
     }

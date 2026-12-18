@@ -158,7 +158,7 @@ struct RootView: View {
                 push.pendingGuest = nil
                 return
             }
-            if openGuest?.id != share.id { openGuest = share }
+            if openGuest?.id != share.id { openGuestHome(share) }
         }
         // Shares with push on hold this phone's token too: a new one is registered with each.
         .onChange(of: push.deviceToken) { _, _ in
@@ -217,7 +217,7 @@ struct RootView: View {
             .onChange(of: mute.mutedPanes) { _, _ in registerPush() }
             .transition(reduceMotion ? .opacity : .push(from: .trailing))
         } else {
-            ConnectView(onConnect: { connect($0) }, onOpenShared: { openGuest = $0 },
+            ConnectView(onConnect: { connect($0) }, onOpenShared: { openGuestHome($0) },
                         connecting: client == nil ? nil : credentials)
             .transition(reduceMotion ? .opacity : .push(from: .trailing))
         }
@@ -228,6 +228,11 @@ struct RootView: View {
         client != nil || !SavedHostsStore.shared.hosts.isEmpty || sharedMachines.groups.count > 1
     }
 
+    private func openGuestHome(_ access: GuestAccess) {
+        VoiceCallController.shared.ownerHomeDismissed()
+        openGuest = access
+    }
+
     private func autoOpenSharedMachine() {
         #if DEBUG
         guard ScreenshotMock.mode == nil else { return }
@@ -235,7 +240,7 @@ struct RootView: View {
         guard !didAutoOpenGuest else { return }
         didAutoOpenGuest = true
         if SavedHostsStore.shared.hosts.isEmpty, sharedMachines.groups.count == 1 {
-            openGuest = sharedMachines.groups.first?.accesses.first
+            if let access = sharedMachines.groups.first?.accesses.first { openGuestHome(access) }
         }
     }
 
@@ -251,7 +256,7 @@ struct RootView: View {
             onAccepted: { access in
                 sharedMachines.add(access)
                 invites.pending = nil
-                openGuest = access
+                openGuestHome(access)
             },
             onCancel: { invites.pending = nil })
     }
@@ -505,7 +510,7 @@ struct RootView: View {
                     accept: { GuestMockTransport.access },
                     onAccepted: { access in
                         sharedMachines.add(access)
-                        openGuest = access
+                        openGuestHome(access)
                     },
                     onCancel: {})
             }
@@ -644,6 +649,7 @@ struct RootView: View {
     }
 
     private func disconnect() {
+        VoiceCallController.shared.ownerHomeDismissed()
         // Unregister the Live Activity token, THEN close the transport — in ONE task so the
         // unregister reaches the server over the still-open connection before close tears it down.
         // Independent tasks would race, and close winning would strand the registration
@@ -2576,7 +2582,7 @@ struct TerminalHomeView: View {
                 // No transition: a sliding rail animates the detail column's width, and
                 // every intermediate width reflows the live terminal (see `toggleSidebar`).
                 if columnVisibility == .detailOnly { sidebarRail }
-                detailColumn
+                detailColumn.modifier(voiceCallLayout)
             }
             // A floor under the detail column, so a window just wider than two columns keeps
             // them side by side. Without it the split's automatic minimum for the detail does
@@ -2816,7 +2822,21 @@ struct TerminalHomeView: View {
     private static let sidebarTabBarMaxWidth: CGFloat = DesignTokens.Size.tabBarMaxWidth
 
     private func select(_ tab: HomeTab) {
+        // This also covers notification taps and fronting a terminal before
+        // SwiftUI delivers the outgoing tab's disappearance.
+        if selectedTab == .gram, tab != .gram { VoiceCallController.shared.adopt(nil) }
         selectedTab = tab
+    }
+
+    private var voiceCallLayout: VoiceCallLayout {
+        let gramVisible = selectedTab == .gram && (hSizeClass == .regular || frontID == nil)
+        return VoiceCallLayout(gramVisible: gramVisible) {
+            if let destination = VoiceCallController.shared.destination {
+                OrchestratorTabsStore.shared.selectCallDestination(destination)
+            }
+            if hSizeClass != .regular { frontID = nil }
+            select(.gram)
+        }
     }
 
     /// Whether the sidebar column shows. Every section, Gram included (its column lists the
@@ -3158,6 +3178,7 @@ struct TerminalHomeView: View {
                 // `frontID != nil` only flips on the list<->terminal open/close.
                 .animation(.easeOut(duration: 0.26), value: frontID != nil)
             }
+            .modifier(voiceCallLayout)
             }
         }
         #if DEBUG
@@ -5809,6 +5830,10 @@ struct TerminalPaneContent: View {
     /// is no list to go back to, so it has no back button or edge swipe, and it does not
     /// offer to close the agent.
     let embedded: Bool
+    /// Supplied by Gram's latest orchestrator lookup, independent of the
+    /// retained terminal composer state. Other panes never offer calls.
+    let voiceIdentity: VoiceCallIdentity?
+    let voiceCallCapable: Bool
     /// The newest turn completion (herdr's clock, ms) the chat has shown, reported while
     /// the chat is in front and the app is active, from live pages only (see
     /// `followTranscriptSeen`). Gram's unread marks advance from this alone.
@@ -6020,9 +6045,12 @@ struct TerminalPaneContent: View {
     init(client: HerdrClient, paneID: String, title: String, agent: AgentInfo? = nil,
          initialReply: String = "", draft: String = "", isForeground: Bool = true,
          onNavigate: @escaping (Int) -> Void = { _ in }, onClose: @escaping () -> Void = {},
-         embedded: Bool = false, transcriptSeenAgent: String? = nil,
+         embedded: Bool = false, voiceIdentity: VoiceCallIdentity? = nil, voiceCallCapable: Bool = false,
+         transcriptSeenAgent: String? = nil,
          onTranscriptSeen: ((Int64) -> Void)? = nil) {
         self.embedded = embedded
+        self.voiceIdentity = voiceIdentity
+        self.voiceCallCapable = voiceCallCapable
         self.transcriptSeenAgent = transcriptSeenAgent
         self.onTranscriptSeen = onTranscriptSeen
         self.client = client
@@ -6042,6 +6070,22 @@ struct TerminalPaneContent: View {
         _autoDelivering = State(initialValue: hasPrefill)
         _chatModel = StateObject(wrappedValue: ChatModel(target: paneID))
         _showsChat = State(initialValue: !sideQuestions && ChatPreference.showsChat(paneID: paneID))
+    }
+
+    private var liveCallTarget: VoiceCallTarget? {
+        guard isForeground, let identity = voiceIdentity, identity.paneID == paneID,
+              client.canMakeVoiceCalls else { return nil }
+        return VoiceCallTarget(identity: identity, client: client, model: chatModel, canStart: voiceCallCapable)
+    }
+
+    private var ownsCall: Bool {
+        VoiceCallController.shared.owns(liveCallTarget)
+    }
+
+    @ViewBuilder private var callPill: some View {
+        if ownsCall, !VoiceCallController.shared.expanded {
+            VoiceCallPill().conversationColumn(showingChat)
+        }
     }
 
     private var group: AgentGroup? { agent.map { AgentRow(info: $0).group } }
@@ -6356,6 +6400,7 @@ struct TerminalPaneContent: View {
                                         // reporting only that nothing happened.
                                         .accessibilityIdentifier("terminal-action-note")
                                 }
+                                callPill
                                 // Chat hides the key row: the composer is its only input.
                                 if !showingChat {
                                     controlBar
@@ -6428,6 +6473,16 @@ struct TerminalPaneContent: View {
             await deliverPrefillIfNeeded()
         }
         .task(id: paneID) { await adoptVirtualMic() }
+        .preference(key: VoiceCallTargetKey.self, value: liveCallTarget)
+        .onChange(of: ownsCall && VoiceCallController.shared.expanded) { _, expanded in
+            if expanded { replyFocused = false; terminalInputFocused = false }
+        }
+        .onChange(of: VoiceCallController.shared.focusRequest) { _, _ in
+            guard isForeground, VoiceCallController.shared.canType(on: liveCallTarget) else { return }
+            if findOpen { toggleFind() }
+            terminalInputFocused = false
+            replyFocused = true
+        }
         // Gram's unread mark. Restarted whenever what is on screen changes, so the loop
         // never reads a stale front, chat or scene state; every live page is checked as it lands.
         .task(id: [isForeground ? "front" : "", showingChat ? "chat" : "", scenePhase == .active ? "active" : ""]) {

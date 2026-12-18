@@ -57,6 +57,7 @@ public enum TranscriptNoteSource: String, Sendable, Equatable {
     case gitmoot
     case asyncResult = "async_result"
     case advisor
+    case voiceCall = "voice_call"
     case other
 }
 
@@ -79,17 +80,39 @@ public struct TranscriptStep: Sendable, Equatable {
     }
 }
 
+public struct TranscriptVoiceLine: Decodable, Sendable, Equatable {
+    public enum Role: String, Decodable, Sendable { case user, talker }
+    public let role: Role
+    /// RFC 3339 as written by agy, including the original offset.
+    public let at: String
+    public let text: String
+}
+
 public struct TranscriptNote: Sendable, Equatable {
     public let source: TranscriptNoteSource
     public let title: String
     public let from: String?
     public let body: String
+    public let voiceLines: [TranscriptVoiceLine]?
 
-    public init(source: TranscriptNoteSource, title: String, from: String? = nil, body: String) {
+    /// Current daemons keep source "other" for compatibility. The first
+    /// branch builds used a dedicated source, including for body-only notes.
+    public var isVoiceCall: Bool { voiceLines != nil || source == .voiceCall }
+
+    /// Literal bubble text, in display order. The cleaned body is only a
+    /// fallback and may differ from the structured exchange.
+    public var voiceText: String {
+        guard let voiceLines, !voiceLines.isEmpty else { return body.isEmpty ? title : body }
+        return voiceLines.map(\.text).joined(separator: "\n")
+    }
+
+    public init(source: TranscriptNoteSource, title: String, from: String? = nil, body: String,
+                voiceLines: [TranscriptVoiceLine]? = nil) {
         self.source = source
         self.title = title
         self.from = from
         self.body = body
+        self.voiceLines = voiceLines
     }
 }
 
@@ -274,6 +297,7 @@ public struct TranscriptEntry: Decodable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, kind, text, author, final, tool, intent, status, detail, source, title, from, body
         case items, questions, answer, error, seq
+        case voiceLines = "voice_lines"
         case tsMs = "ts_ms"
         case authorName = "author_name"
     }
@@ -311,7 +335,9 @@ public struct TranscriptEntry: Decodable, Sendable, Equatable, Identifiable {
                 source: source,
                 title: try c.decodeIfPresent(String.self, forKey: .title) ?? "",
                 from: try c.decodeIfPresent(String.self, forKey: .from),
-                body: try c.decodeIfPresent(String.self, forKey: .body) ?? ""))
+                body: try c.decodeIfPresent(String.self, forKey: .body) ?? "",
+                // A new role or malformed line falls back to the cleaned note body.
+                voiceLines: try? c.decode([TranscriptVoiceLine].self, forKey: .voiceLines)))
         case "plan":
             kind = .plan(try c.decodeIfPresent([TranscriptPlanItem].self, forKey: .items) ?? [])
         case "ask":

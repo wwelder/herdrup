@@ -120,6 +120,39 @@ jobs:
             exit 1
           fi
 
+  # Mac Catalyst ships with every release (PLATFORM=mac scripts/testflight.sh), so every run
+  # compiles it. It waits for the four ui shards: a fifth concurrent macOS job would exceed
+  # the account's shared limit (see below). !cancelled() still builds Catalyst when a shard
+  # fails, but not when a newer push cancelled this run (always() would).
+  catalyst:
+    name: Mac Catalyst build
+    needs: uitest
+    if: ${{ !cancelled() }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          echo "Xcodes present:"; ls -d /Applications/Xcode*.app || true
+          LATEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "selecting: $LATEST"; sudo xcode-select -s "$LATEST"; xcodebuild -version
+
+      - name: Download the Metal toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -20 || \
+            echo "::warning::-downloadComponent MetalToolchain returned nonzero (may already be present); continuing"
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build Mac Catalyst
+        run: xcodebuild -scheme Herdr -destination "platform=macOS,variant=Mac Catalyst" CODE_SIGNING_ALLOWED=NO build
+
   # THE DEVICE SUITE, AS PARALLEL SIMULATOR JOBS. It used to be one serial job: the
   # iPhone suite (~45 min of tests), then the iPad rounds (~25 min) waiting behind it,
   # ~90 min per green run and 2-3 h whenever a failure triggered a whole-suite rerun.
@@ -128,7 +161,8 @@ jobs:
   # 3-CPU runner (build 11-14 min against 3 min), so the boot waits for the build.
   # Tools/ci/ui-shard.sh defines what each shard runs. The settings-gram shard builds
   # its own optimized Distribution app instead (herdrup#416). Four macOS jobs stay under
-  # the account's limit of five concurrent macOS jobs, which other repos share.
+  # the account's limit of five concurrent macOS jobs, which other repos share; the
+  # catalyst job above runs after them.
   uitest:
     name: ui (${{ matrix.shard }})
     # Xcode 27, as the builds that ship (scripts/testflight.sh on the Mac). macos-latest

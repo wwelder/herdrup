@@ -89,6 +89,7 @@ final class SpeechDictator: ObservableObject {
             guard let self else { return }
             // A stop() (or another start) may have superseded this request meanwhile.
             guard self.state == .requesting else { return }
+            guard !VoiceCallController.shared.active else { self.state = .idle; return }
             guard granted else {
                 self.state = .denied
                 self.note = "To dictate, enable Microphone and Speech Recognition for herdrup in Settings."
@@ -156,6 +157,7 @@ final class SpeechDictator: ObservableObject {
         AVAudioApplication.requestRecordPermission { granted in
             Task { @MainActor in
                 guard self.state == .requesting else { return }
+                guard !VoiceCallController.shared.active else { self.state = .idle; return }
                 guard granted else {
                     self.state = .denied
                     self.note = deniedNote
@@ -384,8 +386,10 @@ final class SpeechDictator: ObservableObject {
         box.set(nil)   // ends the current request
         task?.cancel()
         task = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        Self.micHolders.remove(self)
+        if Self.micHolders.contains(self) {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            Self.micHolders.remove(self)
+        }
     }
 
     /// The dictators that hold the mic, from taking the audio session to letting it go. Weak,
@@ -479,7 +483,7 @@ enum DictationLocale {
 
 /// Converts the mic's buffers to the 16 kHz mono s16le the agent's voice expects. Used only
 /// on the audio tap's thread.
-private final class PCM16k: @unchecked Sendable {
+final class PCM16k: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let format: AVAudioFormat
 
@@ -625,7 +629,10 @@ struct MicButton: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.75), value: dictator.state)
         }
         .buttonStyle(.plain)
-        .disabled(finishing)
+        // An outstanding machine transcription has already released the mic.
+        // The spinner must remain tappable to cancel it and unlock the field.
+        .disabled((finishing || VoiceCallController.shared.active) &&
+                  !dictator.isRecording && dictator.state != .finishing)
         .background { if dictator.isRecording { VoiceRipples() } }
         .accessibilityLabel(finishing ? "Finishing dictation"
                             : dictator.state == .finishing ? "Transcribing. Tap to cancel."

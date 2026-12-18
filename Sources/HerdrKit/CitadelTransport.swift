@@ -70,7 +70,7 @@ final class LateContinuation<T>: @unchecked Sendable {
     }
 }
 
-public actor CitadelTransport: HerdrTransport, MachineFederationTransport, SessionListingTransport {
+public actor CitadelTransport: HerdrTransport, MachineFederationTransport, SessionListingTransport, VoiceCallTransport {
     private let credentials: SSHCredentials
     /// The SSH connection one-off requests share. Siblings made with
     /// `forSession(_:)` hold the SAME core, so switching herdr sessions reuses the
@@ -478,6 +478,49 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             return nil
         }
         return channel
+    }
+
+    /// The macOS 14 dedicated fallback (ExecStreamLink) only reads stdout.
+    nonisolated var supportsVoiceCalls: Bool {
+        if #available(macOS 15.0, *) { return true }
+        return false
+    }
+
+    /// Never probe or borrow the request pool during call recovery. Even a
+    /// recently used shared connection may be half-open after a handoff.
+    func voiceControlRoundTrip(_ requestLine: String) async throws -> String {
+        let command = try Self.bridgeCommand(for: requestLine, session: credentials.session)
+        let link = try await backend.openVoiceLink(command, .dedicated)
+        // Start the RPC clock after the SSH handshake. Leave headroom
+        // for the host's five-second stop confirmation and the return trip.
+        return try await SerialDeadlineQueue.race(timeout: 12) { [host = credentials.host] in
+            let (stdin, feed) = AsyncStream<ByteBuffer>.makeStream()
+            let (output, sink) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
+            let runner = Task {
+                do {
+                    try await link.run(stdin: stdin) { sink.yield($0) }
+                    sink.finish()
+                } catch { sink.finish(throwing: error) }
+            }
+            defer {
+                runner.cancel() // DedicatedChannel closes its connection on cancellation.
+                feed.finish()
+            }
+            return try await Self.parseBridgeOutput(output, host: host)
+        }
+    }
+
+    /// Always build the command here. The start reply's attach array is
+    /// descriptive, never shell input. Only the first attempt may lease
+    /// a shared slot. A silent TCP connection can still report isConnected.
+    func voiceCallChannel(callID: String, version: String,
+                          stop: @escaping @Sendable () async throws -> Void) async throws -> VoiceCallChannel {
+        guard supportsVoiceCalls else { throw VoiceCallError.unsupported }
+        try VoiceCallID.validate(callID)
+        let command = Self.herdrCommand(["voice-attach", "--call"], payload: callID, session: credentials.session)
+        return VoiceCallChannel(callID: callID, version: version, openLink: { [backend] path in
+            try await backend.openVoiceLink(command, path)
+        }, stop: stop)
     }
 
     /// Claude Code's own voice dictation, fed from the phone: stdin is 16 kHz mono s16le
@@ -1029,6 +1072,12 @@ struct ExecBackend: Sendable {
     /// Nothing, not even the connect, happens until `run`.
     let openStreamLink: @Sendable (_ command: String) -> RequestChannelLink
 
+    /// Voice owns the transition between attempts. A shared open must never
+    /// start a dedicated handshake under the shared channel's short timeout.
+    var openVoiceLink: @Sendable (String, VoiceCallChannel.LinkPath) async throws -> RequestChannelLink = {
+        _, _ in throw VoiceCallError.unsupported
+    }
+
     static func ssh(_ connection: SSHConnectionCore) -> ExecBackend {
         ExecBackend(
             execute: { command in
@@ -1042,6 +1091,17 @@ struct ExecBackend: Sendable {
                 SharedFirstLink(
                     shared: { try await connection.sharedChannel(running: command) },
                     dedicated: { try await connection.dedicatedChannel(running: command) })
+            },
+            openVoiceLink: { command, path in
+                switch path {
+                case .shared:
+                    guard let slot = await connection.existingSharedChannel(running: command) else {
+                        throw TransportError.closedBeforeResponse
+                    }
+                    return slot
+                case .dedicated:
+                    return try await connection.dedicatedChannel(running: command)
+                }
             })
     }
 }
@@ -1059,18 +1119,54 @@ private final class ExecEnd: @unchecked Sendable {
 }
 
 /// A held channel's slot on the shared connection.
-struct SharedChannelSlot: Sendable {
+struct SharedChannelSlot: RequestChannelLink {
     let link: RequestChannelLink
     /// Gives the slot back. Called exactly once, when the channel has ended.
     let release: @Sendable () async -> Void
     /// sshd never answered the channel open: the connection is dead.
     let openTimedOut: @Sendable () async -> Void
+
+    func run(
+        stdin: AsyncStream<ByteBuffer>,
+        onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
+    ) async throws {
+        do {
+            try Task.checkCancellation()
+            try await link.run(stdin: stdin, onOutput: onOutput)
+        } catch {
+            if SharedFirstLink.isOpenUnanswered(error) { await openTimedOut() }
+            await release()
+            throw error
+        }
+        await release()
+    }
 }
 
 /// A held channel on a connection of its own; `close` closes that connection.
-struct DedicatedChannel: Sendable {
+struct DedicatedChannel: RequestChannelLink {
     let link: RequestChannelLink
     let close: @Sendable () async -> Void
+
+    func run(
+        stdin: AsyncStream<ByteBuffer>,
+        onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
+    ) async throws {
+        // Cancelling a task does not interrupt an await on a NIO promise, and a channel
+        // close awaits the peer's CHANNEL_CLOSE, which a dead link never sends. Closing
+        // the connection fails that promise, so the stream ends on cancel regardless.
+        try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                try await link.run(stdin: stdin, onOutput: onOutput)
+            } catch {
+                await close()
+                throw error
+            }
+            await close()
+        } onCancel: {
+            Task { await close() }
+        }
+    }
 }
 
 /// Where a long-lived stream's channel runs: on the shared SSH connection when it has
@@ -1115,45 +1211,18 @@ struct SharedFirstLink: RequestChannelLink {
         onOutput: @escaping @Sendable (ExecCommandOutput) async -> Void
     ) async throws {
         if let slot = try await shared() {
-            if Task.isCancelled {
-                // The stream was dropped while the connection came up: open nothing.
-                await slot.release()
-                throw CancellationError()
-            }
             do {
-                try await slot.link.run(stdin: stdin, onOutput: onOutput)
-                await slot.release()
+                try await slot.run(stdin: stdin, onOutput: onOutput)
                 return
             } catch where isRefused(error) {
                 // The connection is at sshd's channel limit right now (per-request
                 // execs count too). Nothing ran: the open itself was refused, before
                 // stdin was read, so the stream opens on its own connection instead.
-                await slot.release()
-            } catch where Self.isOpenUnanswered(error) {
-                await slot.openTimedOut()
-                await slot.release()
-                throw error
-            } catch {
-                await slot.release()
-                throw error
             }
         }
         try Task.checkCancellation()
         let own = try await dedicated()
-        // Cancelling a task does not interrupt an await on a NIO promise, and a channel
-        // close awaits the peer's CHANNEL_CLOSE, which a dead link never sends. Closing
-        // the connection fails that promise, so the stream ends on cancel regardless.
-        try await withTaskCancellationHandler {
-            do {
-                try await own.link.run(stdin: stdin, onOutput: onOutput)
-            } catch {
-                await own.close()
-                throw error
-            }
-            await own.close()
-        } onCancel: {
-            Task { await own.close() }
-        }
+        try await own.run(stdin: stdin, onOutput: onOutput)
     }
 
     /// sshd refused to open the channel (OpenSSH: `MaxSessions` reached).
@@ -1556,6 +1625,17 @@ actor SSHConnectionCore {
     func sharedChannel(running command: String) async throws -> SharedChannelSlot? {
         guard #available(macOS 15.0, *) else { return nil }
         let client = try await connectedClient()
+        return reserveSharedChannel(on: client, running: command)
+    }
+
+    /// The first voice attempt can use an existing connection only. Never
+    /// start or join a shared handshake just to open a voice channel.
+    func existingSharedChannel(running command: String) -> SharedChannelSlot? {
+        guard #available(macOS 15.0, *), let client, client.isConnected else { return nil }
+        return reserveSharedChannel(on: client, running: command)
+    }
+
+    private func reserveSharedChannel(on client: SSHClient, running command: String) -> SharedChannelSlot? {
         let key = ObjectIdentifier(client)
         // No suspension between this check and the increment: concurrent opens cannot
         // both take the last slot.

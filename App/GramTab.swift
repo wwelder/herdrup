@@ -169,6 +169,20 @@ final class OrchestratorTabsStore: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
 
+    /// Return can be pressed while Gram is unmounted. Restore the listed
+    /// destination when it still exists. The call panel works without it.
+    func selectCallDestination(_ destination: String) {
+        let hosts = SavedHostsStore.shared.hosts
+        let gram = UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey)
+        guard let machine = hosts.first(where: { $0.id.uuidString == gram }) else { return }
+        for tab in tabs(for: machine.connectionKey) {
+            guard let host = Self.machine(for: tab, gramMachine: machine, in: hosts),
+                  host.connectionKey + "/" + tab.agentName == destination else { continue }
+            UserDefaults.standard.set(tab.name, forKey: OrchestratorPreference.selectedTabKey)
+            return
+        }
+    }
+
     /// The saved machine a tab names exactly (`MachineName.pick`), when exactly one does; the
     /// Gram machine when the tab names none.
     static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
@@ -199,6 +213,14 @@ struct GramTab: View {
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
     /// The pages opened since Gram's machine was picked, by destination.
     @State private var opened: [String] = []
+    @State private var isMountedForCall = false
+    @State private var callTarget: VoiceCallTarget?
+    private var call: VoiceCallController { .shared }
+    private var shownKey: String? { (try? current?.get())?.key }
+    private var shownTarget: VoiceCallTarget? {
+        guard isMountedForCall, isActive, callTarget?.identity.destination == shownKey else { return nil }
+        return callTarget
+    }
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
     private var tabs: [OrchestratorTab] { store.tabs(for: machine?.connectionKey ?? "") }
@@ -244,10 +266,14 @@ struct GramTab: View {
                 HStack(spacing: 0) {
                     // Even one: its pill names the orchestrator the file put in place of Settings' one.
                     if showsPills, !tabs.isEmpty { pills } else { Spacer() }
-                    GramReadAloudButton().padding(.trailing, 8)
+                    callButton
+                    GramReadAloudButton()
+                        .disabled(call.active)
+                        .opacity(call.active ? 0.45 : 1)
+                        .padding(.trailing, 8)
                 }
                 .padding(.vertical, showsPills && !tabs.isEmpty ? 8 : 2)
-                if let note = reader.note {
+                if !call.active, let note = reader.note {
                     Text(verbatim: note)
                         .font(Typography.app(12))
                         .foregroundStyle(Palette.textFaint)
@@ -281,6 +307,15 @@ struct GramTab: View {
             }
         }
         .background(Palette.groundMachine.ignoresSafeArea())
+        .onPreferenceChange(VoiceCallTargetKey.self) { callTarget = $0 }
+        .onAppear { isMountedForCall = true }
+        .onChange(of: shownTarget) { _, target in
+            if isMountedForCall { call.adopt(target) }
+        }
+        .onDisappear {
+            isMountedForCall = false
+            call.adopt(nil)
+        }
         .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
         .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
             if let key, !opened.contains(key) { opened.append(key) }
@@ -289,6 +324,37 @@ struct GramTab: View {
             guard isActive, let machine, let client = FleetClients.shared.client(for: machine) else { return }
             await store.refresh(machine, from: client)
         }
+    }
+
+    @ViewBuilder private var callButton: some View {
+        if call.owns(shownTarget) {
+            Button { call.expanded = true } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Palette.orchestrator)
+                    .frame(width: 40, height: 34).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show call with \(call.name)")
+        } else if !call.active, let target = shownTarget, target.canStart {
+            let label = selected?.name ?? agentName
+            Button { call.start(target, name: label) } label: {
+                Image(systemName: "phone.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.orchestrator)
+                    .frame(width: 40, height: 34).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel("Call \(label)")
+            .accessibilityIdentifier("gram-call-start")
+        }
+    }
+
+    private func key(for tab: OrchestratorTab) -> String? {
+        guard let machine, let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts)
+        else { return nil }
+        return host.connectionKey + "/" + tab.agentName
     }
 
     private var pills: some View {
@@ -300,14 +366,19 @@ struct GramTab: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         selectedName = tab.name
                     } label: {
-                        Text(verbatim: tab.name)
-                            .font(Typography.app(15, .medium))
-                            .foregroundStyle(on ? Palette.ground : Palette.text)
-                            .lineLimit(1)
-                            .padding(.horizontal, 13)
-                            .frame(minHeight: 34)
-                            .background(Capsule().fill(on ? Palette.text : Palette.surface))
-                            .contentShape(Capsule())
+                        HStack(spacing: 6) {
+                            if call.active, key(for: tab) == call.destination {
+                                Circle().fill(Palette.done).frame(width: 7, height: 7)
+                            }
+                            Text(verbatim: tab.name)
+                        }
+                        .font(Typography.app(15, .medium))
+                        .foregroundStyle(on ? Palette.ground : Palette.text)
+                        .lineLimit(1)
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 34)
+                        .background(Capsule().fill(on ? Palette.text : Palette.surface))
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
@@ -363,20 +434,39 @@ final class OrchestratorReadMarks: ObservableObject {
 
 /// Finds an orchestrator's agent on its machine, for its page and for Gram's sidebar.
 enum OrchestratorLookup {
+    struct Match {
+        let lookupID = UUID()
+        let client: HerdrClient
+        let agent: AgentInfo
+        let capabilities: ServerCapabilities?
+        var voiceCallCapable = false
+
+        /// The mounted terminal intentionally retains its own agent for input
+        /// routing. Voice always uses the harness and name from this lookup.
+        func voiceIdentity(destination: String, named expected: String) -> VoiceCallIdentity? {
+            guard let name = agent.name, name == expected, agent.archived == nil,
+                  agent.machineID == nil, PaneInputChannel.canStream(pane: agent.paneID),
+                  AgentChatSupport.isAgy(agent.agent) else { return nil }
+            return VoiceCallIdentity(destination: destination, session: agent.session, agent: name, paneID: agent.paneID)
+        }
+    }
+
     /// The session it was found in last first, then every other running one (the default
     /// first). Agent names are the machine's, so the first live match is the agent. A session
     /// that could not be asked makes the search fail rather than say the agent is gone, so
     /// the page in use stays.
     // ponytail: a miss costs a session listing and one agent list per running session.
-    static func locate(_ agentName: String, on client: HerdrClient, last: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+    static func locate(_ agentName: String, on client: HerdrClient, last: String) async throws -> Match? {
         // Marked as another session's, as FeedAgentPage does: the avatar and the push mute
         // belong to the machine open in Agents, which may not be this one, under pane ids
         // that can repeat across machines, so the page does not offer them.
-        func look(_ session: String) async throws -> (client: HerdrClient, agent: AgentInfo)? {
+        func look(_ session: String) async throws -> Match? {
             guard let sessionClient = session == "default" ? client : client.forSession(session) else { return nil }
-            return try await sessionClient.agentList()
+            let listing = try await sessionClient.agentListing()
+            return listing.agents
                 .first { $0.name == agentName && $0.archived == nil && !$0.paneID.isEmpty }
-                .map { (sessionClient, $0.inSession(session)) }
+                .map { Match(client: sessionClient, agent: $0.inSession(session),
+                             capabilities: listing.originCapabilities) }
         }
         var failure: Error?
         do {
@@ -419,7 +509,7 @@ private struct OrchestratorPage: View {
     let picksMachine: Bool
     @AppStorage(OrchestratorPreference.machineKey) private var machineID = ""
     @AppStorage(GramReadAloud.onKey) private var readAloud = false
-    @State private var found: (client: HerdrClient, agent: AgentInfo)?
+    @State private var found: OrchestratorLookup.Match?
     @State private var problem: String?
 
     private var destination: String { machine.connectionKey + "/" + agentName }
@@ -432,6 +522,8 @@ private struct OrchestratorPage: View {
                                     agent: found.agent, isForeground: isActive,
                                     // The pane went away: look for the orchestrator again.
                                     onClose: { self.found = nil }, embedded: true,
+                                    voiceIdentity: found.voiceIdentity(destination: destination, named: agentName),
+                                    voiceCallCapable: found.voiceCallCapable,
                                     transcriptSeenAgent: agentName,
                                     onTranscriptSeen: { OrchestratorReadMarks.shared.mark(destination, $0) })
                     .id(machine.connectionKey + "/" + (found.agent.session ?? "") + "/" + found.agent.paneID)
@@ -440,7 +532,7 @@ private struct OrchestratorPage: View {
             }
         }
         .task(id: "\(machine.connectionKey)/\(agentName)/\(isActive)") { await follow() }
-        .task(id: "\(destination)/\(isActive)/\(readAloud)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
+        .task(id: "\(destination)/\(isActive)/\(readAloud)/\(VoiceCallController.shared.active)/\(found?.agent.session ?? "")/\(found?.agent.paneID ?? "")") {
             await readReplies()
         }
     }
@@ -451,7 +543,7 @@ private struct OrchestratorPage: View {
     /// read whole, once, however many turns ended meanwhile. The page owns what is read until
     /// this ends, and gives it up the moment its task is cancelled, not when a fetch returns.
     private func readReplies() async {
-        guard readAloud, isActive, let found else { return }
+        guard readAloud, !VoiceCallController.shared.active, isActive, let found else { return }
         let reader = GramReadAloud.shared
         let owner = reader.listen()
         defer { reader.release(owner) }
@@ -521,20 +613,39 @@ private struct OrchestratorPage: View {
     private func follow() async {
         guard isActive else { return }
         guard let client = FleetClients.shared.client(for: machine) else {
+            found?.voiceCallCapable = false
             problem = "This device holds no key or password for \(machine.label)."
             return
         }
         while !Task.isCancelled {
+            var retrySoon = false
             do {
                 let match = try await OrchestratorLookup.locate(agentName, on: client, last: found?.agent.session ?? "default")
-                if match?.agent.paneID != found?.agent.paneID || match?.agent.session != found?.agent.session {
-                    found = match
-                }
+                guard !Task.isCancelled else { return }
+                // Chat follows the resolved pane immediately. Calling starts
+                // disabled until this exact lookup proves support.
+                found = match
                 problem = match == nil ? "No agent named “\(agentName)” is running on \(machine.label)." : nil
+                if let page = match, page.voiceIdentity(destination: destination, named: agentName) != nil {
+                    if let listed = page.capabilities {
+                        found?.voiceCallCapable = page.client.canMakeVoiceCalls && listed.voiceCall
+                    } else {
+                        do {
+                            let available = try await page.client.voiceCallAvailable(listed: nil)
+                            guard !Task.isCancelled else { return }
+                            if found?.lookupID == page.lookupID { found?.voiceCallCapable = available }
+                        } catch {
+                            retrySoon = true
+                        }
+                    }
+                }
             } catch {
+                guard !Task.isCancelled else { return }
+                found?.voiceCallCapable = false
+                retrySoon = true
                 if found == nil { problem = error.localizedDescription }
             }
-            try? await Task.sleep(nanoseconds: (found == nil ? 5 : 15) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: (found == nil || retrySoon ? 5 : 15) * 1_000_000_000)
         }
     }
 
@@ -699,6 +810,11 @@ struct GramOrchestratorList: View {
                         .font(Typography.app(15, .semibold))
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .overlay(alignment: .trailing) {
+                            if let key = row.key, key == VoiceCallController.shared.destination {
+                                Circle().fill(Palette.orchestrator).frame(width: 7, height: 7).offset(x: 13)
+                            }
+                        }
                     Text(verbatim: row.host?.label ?? "“\(row.machineName ?? "")” not saved here")
                         .font(Typography.app(12))
                         .foregroundStyle(Palette.textDim)
