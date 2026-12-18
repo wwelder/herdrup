@@ -38,6 +38,35 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertFalse(snapshot.setPending(on: "r2", 9, readAt: now.addingTimeInterval(100)))
     }
 
+    /// A device whose app shows a machine without `[[accounts]]` (it only federates the
+    /// others) must not empty the usage another machine reported.
+    func testAMachineWithoutAccountsDoesNotTakeTheUsageAway() {
+        let usage = [WidgetSnapshot.Usage(provider: "claude", name: "Claude a", remainingPercent: 60,
+                                          window: "5h", resetsAt: nil)]
+        var snapshot = WidgetSnapshot(apm: 2, usage: usage, pendingCards: nil, updatedAt: now)
+        snapshot.machine = "me@accounts:22#work"
+
+        // The machine with no accounts answers a minute later: the usage stays.
+        XCTAssertFalse(snapshot.isReplaced(by: [], from: "me@fleet:22", readAt: now.addingTimeInterval(60)))
+        // Once the usage is stale, the machine on screen takes over.
+        XCTAssertTrue(snapshot.isReplaced(by: [], from: "me@fleet:22",
+                                          readAt: now.addingTimeInterval(WidgetSnapshot.staleAfter)))
+        // The same machine reporting no usage any more is believed at once.
+        XCTAssertTrue(snapshot.isReplaced(by: [], from: "me@accounts:22#work", readAt: now.addingTimeInterval(60)))
+        // Another machine that reports usage replaces it, as before.
+        XCTAssertTrue(snapshot.isReplaced(by: usage, from: "me@fleet:22", readAt: now.addingTimeInterval(60)))
+        // An older answer never does.
+        XCTAssertFalse(snapshot.isReplaced(by: usage, from: "me@fleet:22", readAt: now.addingTimeInterval(-1)))
+
+        // The other way round: the machine on screen saved its empty answer after the look
+        // at the machine with accounts began. That machine's usage still lands.
+        var empty = WidgetSnapshot(apm: 2, usage: [], pendingCards: nil, updatedAt: now)
+        empty.machine = "me@fleet:22"
+        XCTAssertTrue(empty.isReplaced(by: usage, from: "me@accounts:22#work", readAt: now.addingTimeInterval(-3)))
+        // An older empty answer from the same machine still loses to a newer one.
+        XCTAssertFalse(empty.isReplaced(by: [], from: "me@fleet:22", readAt: now.addingTimeInterval(-3)))
+    }
+
     func testAnOlderBuildsSnapshotStillDecodes() throws {
         let old = #"{"host":"r2","apm":3.5,"running":2,"blocked":1,"updatedAt":0,"#
             + #""usage":[{"provider":"claude","remainingPercent":62,"window":"5h"}],"#

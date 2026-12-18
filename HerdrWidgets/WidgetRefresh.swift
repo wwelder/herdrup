@@ -2,7 +2,9 @@ import Foundation
 import HerdrKit
 
 /// The widget's own refresh, so its numbers move while the app is closed: one `accounts.list`
-/// over SSH to the machine the app last showed (usage and APM in one answer), the way the share
+/// over SSH to the machine the snapshot came from (usage and APM in one answer): the one the app
+/// last showed, or the saved machine reporting usage when that one has none
+/// (`WidgetSync.updateUsage`). It goes the way the share
 /// extension reaches it, and that machine's `feed.pending`, so cards answered on another device
 /// leave the count. iOS decides when a timeline reloads (roughly every 15-30 min for a
 /// widget on screen); this runs at each reload.

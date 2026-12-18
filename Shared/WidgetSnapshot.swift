@@ -110,6 +110,23 @@ struct WidgetSnapshot: Codable, Equatable {
         return true
     }
 
+    /// Whether one `accounts.list` answer from `machine`, read at `readAt`, replaces these
+    /// numbers. herdr answers `accounts.list` from its own `[[accounts]]` only, so a machine
+    /// without any (one that only federates others, say) must not empty the usage rows
+    /// whenever the app shows it:
+    /// - Usage from another machine fills numbers that have none, even if those were read
+    ///   later (the app polls the machine on screen every few seconds).
+    /// - No usage from another machine leaves numbers that have some until they go stale.
+    /// - Otherwise the answer read later wins.
+    func isReplaced(by usage: [Usage], from machine: String, readAt: Date) -> Bool {
+        let otherMachine = self.machine != machine
+        if otherMachine, !usage.isEmpty, self.usage.isEmpty { return true }
+        guard readAt > updatedAt else { return false }
+        let keepsUsage = otherMachine && usage.isEmpty && !self.usage.isEmpty
+            && readAt.timeIntervalSince(updatedAt) < Self.staleAfter
+        return !keepsUsage
+    }
+
     /// The accounts one row per provider, in the machine's order: Claude's, Codex's, agy's.
     var usageByProvider: [(provider: String, accounts: [Usage])] {
         var rows: [(provider: String, accounts: [Usage])] = []

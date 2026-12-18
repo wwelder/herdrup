@@ -1789,7 +1789,8 @@ struct TerminalHomeView: View {
     /// Canonical `host:port` key that scopes saved terminals to THIS connection (a terminal is a pane
     /// on one daemon). Empty only in the DEBUG mock, which has no real terminals.
     var hostKey: String = ""
-    /// `user@host:port#session`: where the home-screen widget's own refresh asks (WidgetRefresh).
+    /// `user@host:port#session`: where the home-screen widget's numbers come from, unless this
+    /// machine reports no account usage (`syncWidgets`).
     var widgetMachine: String = ""
     /// The herdr session this home shows (#347); nil is the default session.
     var session: String? = nil
@@ -3681,10 +3682,15 @@ struct TerminalHomeView: View {
     }
 
     /// Hand the home-screen widgets the last `accounts.list` answer: usage, APM and cards
-    /// together (WidgetSync skips unchanged snapshots).
+    /// together (WidgetSync skips unchanged snapshots). A machine without accounts of its
+    /// own leaves the usage to a saved machine that has some (`WidgetSync.updateUsage`).
     private func syncWidgets() {
         guard let machineNumbers else { return }
         WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine)
+        if accountUsage(accounts: machineNumbers.numbers.accounts).isEmpty, !widgetMachine.isEmpty {
+            let shown = String(widgetMachine.split(separator: "#")[0])
+            Task { await WidgetSync.updateUsage(notFrom: shown) }
+        }
     }
 
     /// The connected session's name as the pills show it.
