@@ -55,13 +55,14 @@ final class VoiceCallController {
     var expanded = false
 
     var active: Bool { destination != nil }
+    var showingPanel: Bool { active && expanded }
     var displayPhase: VoiceCallPhase {
         if phase == .reconnecting || phase == .ended { return phase }
         return muted || engine.interrupted ? .muted : phase
     }
 
     @ObservationIgnored private var target: VoiceCallTarget?
-    @ObservationIgnored private var selected: VoiceCallIdentity?
+    private var selected: VoiceCallIdentity?
     @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var channel: VoiceCallChannel?
     @ObservationIgnored private var poll: Task<Void, Never>?
@@ -254,8 +255,12 @@ final class VoiceCallController {
         return target?.identity == page.identity
     }
 
+    func canType(on page: VoiceCallTarget?) -> Bool {
+        owns(page) && selected == page?.identity
+    }
+
     func type(on page: VoiceCallTarget?) {
-        guard owns(page), selected == page?.identity else { return }
+        guard canType(on: page) else { return }
         expanded = false
         focusRequest += 1
     }

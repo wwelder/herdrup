@@ -352,9 +352,8 @@ struct GramTab: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
             }
-            .disabled(tab == nil)
+            .accessibilityLabel(tab == nil ? "Show call with \(call.name)" : "Return to call with \(call.name)")
             .accessibilityIdentifier("gram-call-return")
-            // End remains available even if the tabs file or saved machine changes.
             Button { call.hangup() } label: {
                 Image(systemName: "phone.down.fill").foregroundStyle(Palette.died)
                     .frame(width: 40, height: 34).contentShape(Rectangle())

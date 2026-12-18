@@ -47,6 +47,31 @@ final class VoiceCallControllerTests: XCTestCase {
         XCTAssertEqual(call.focusRequest, 1)
     }
 
+    func testPanelAndMuteSurviveMissingOrReplacedPage() {
+        let call = VoiceCallController()
+        let original = page()
+        call.start(original, name: "Demo")
+        for target in [nil, page(destination: "elsewhere/demo"), page(pane: "w2:p1"), page(session: "work")] {
+            call.expanded = false
+            call.adopt(target)
+            call.expanded = true
+            XCTAssertTrue(call.showingPanel)
+            XCTAssertFalse(call.canType(on: target))
+            XCTAssertFalse(call.canType(on: original))
+            call.type(on: target)
+            XCTAssertTrue(call.showingPanel)
+            XCTAssertEqual(call.focusRequest, 0)
+            let before = call.muted
+            call.toggleMute()
+            XCTAssertNotEqual(call.muted, before)
+        }
+        call.adopt(original)
+        XCTAssertTrue(call.canType(on: original))
+        call.adopt(nil)
+        call.hangup()
+        XCTAssertFalse(call.showingPanel)
+    }
+
     func testVoiceIdentityFollowsHarnessChangesOnTheSamePane() throws {
         let client = page().client
         func decode<T: Decodable>(_ json: String) throws -> T {

@@ -9,7 +9,9 @@ struct VoiceCallLayout: ViewModifier {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var focusAfterDismiss = false
     private var call: VoiceCallController { .shared }
-    private var showing: Bool { isActive && call.owns(target) && call.expanded }
+    // A tab edit or a replaced pane can remove the composer mid-call.
+    // The panel and its audio controls belong to the call itself.
+    private var showing: Bool { isActive && call.showingPanel }
 
     /// A Mac or regular-width device can still have a 320 pt detail column.
     /// Leave 360 pt for chat and 8 pt for the inspector's trailing padding.
@@ -27,7 +29,7 @@ struct VoiceCallLayout: ViewModifier {
             HStack(spacing: 0) {
                 content.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 if let width, showing {
-                    VoiceCallPanel(inspector: true) { call.type(on: target) }
+                    VoiceCallPanel(inspector: true, target: target) { call.type(on: target) }
                         .frame(width: width)
                         .clipShape(RoundedRectangle(cornerRadius: 22))
                         .overlay(RoundedRectangle(cornerRadius: 22).stroke(Palette.hairline))
@@ -42,7 +44,7 @@ struct VoiceCallLayout: ViewModifier {
                 if focusAfterDismiss { call.type(on: target) }
                 focusAfterDismiss = false
             }) {
-                VoiceCallPanel(inspector: false) {
+                VoiceCallPanel(inspector: false, target: target) {
                     focusAfterDismiss = true
                     call.expanded = false
                 }
@@ -212,6 +214,7 @@ struct VoiceCallPill: View {
 
 private struct VoiceCallPanel: View {
     let inspector: Bool
+    let target: VoiceCallTarget?
     let type: () -> Void
     private var call: VoiceCallController { .shared }
     private var phase: VoiceCallPhase { call.displayPhase }
@@ -404,6 +407,7 @@ private struct VoiceCallPanel: View {
             }
             .frame(maxWidth: .infinity)
             Button(action: type) { control("Type", symbol: "keyboard", size: size) }
+                .disabled(!call.canType(on: target))
             Button { call.hangup() } label: {
                 control("End", symbol: "phone.down.fill", size: size, end: true)
             }
