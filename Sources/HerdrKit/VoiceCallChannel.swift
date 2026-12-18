@@ -43,8 +43,7 @@ public actor VoiceCallChannel {
     private var retry: Duration
     private var lastState: ContinuousClock.Instant?
     private var attached = false
-    private var muted = false
-    private var pendingMute: Bool?
+    private var lastMuteSent: (value: Bool, time: ContinuousClock.Instant)?
     private var hangingUp = false
     private var ended = false
 
@@ -80,19 +79,32 @@ public actor VoiceCallChannel {
     /// The host supplies silence while detached or muted. Drop live samples
     /// under backpressure instead of queuing seconds of stale audio.
     public func send(mic: VoiceCallMicrophone.Chunk) {
-        guard attached, !hangingUp, !muted, mic.generation == microphone.captureGeneration else { return }
+        guard attached, !hangingUp, mic.generation == microphone.captureGeneration else { return }
         stdin?.yield(.mic(mic))
     }
 
-    public func mute() { setMute(true) }
-    public func unmute() { setMute(false) }
+    public nonisolated func mute() { setMute(true) }
+    public nonisolated func unmute() { setMute(false) }
 
-    private func setMute(_ value: Bool) {
-        guard !ended, !hangingUp else { return }
-        muted = value
-        microphone.setChannelReady(attached && !muted)
-        pendingMute = value
-        if attached { control(value ? "mute" : "unmute") }
+    // Close synchronously on the caller's thread. Never replay a captured
+    // Boolean in a task that could run after a later toggle.
+    private nonisolated func setMute(_ value: Bool) {
+        microphone.setMuted(value)
+        Task { await reconcileMute() }
+    }
+
+    /// S frames are periodic snapshots with no command sequence number.
+    /// Send immediately on attach or a local change. Limit repeated repairs
+    /// while the host still reports the opposite state.
+    private func reconcileMute(remote: Bool? = nil) {
+        guard attached, !ended, !hangingUp else { return }
+        let intent = microphone.localMuteIntent
+        let now = ContinuousClock.now
+        if let sent = lastMuteSent, sent.value == intent {
+            guard let remote, remote != intent, now - sent.time >= .milliseconds(500) else { return }
+        }
+        lastMuteSent = (intent, now)
+        control(intent ? "mute" : "unmute")
     }
 
     /// Give the host time to send its final state. If the link is missing
@@ -213,21 +225,16 @@ public actor VoiceCallChannel {
                     if status.state == .ended { return finish(status.reason, hostEnded: true) }
                     guard !hangingUp else { continue }
                     lastState = .now
-                    if let remote = status.muted ?? (status.state == .muted ? true : nil) {
-                        if pendingMute == remote { pendingMute = nil }
-                        if pendingMute == nil { muted = remote }
-                    }
                     if !attached {
                         attached = true
                         deadline?.cancel()
                         deadline = nil
                         retry = timings.initialRetry
-                        if let pendingMute {
-                            control(pendingMute ? "mute" : "unmute")
-                            guard current == generation else { return }
-                        }
+                        lastMuteSent = nil
                     }
-                    microphone.setChannelReady(!muted)
+                    reconcileMute(remote: status.muted ?? (status.state == .muted ? true : nil))
+                    guard current == generation else { return }
+                    microphone.setChannelReady(true)
                     output.yield(.state(status))
                 case .pong: break
                 case .mic, .control: return finish("error:unexpected voice frame")
@@ -256,7 +263,7 @@ public actor VoiceCallChannel {
         disconnect()
         if deadline == nil { startDeadline() }
         output.yield(.state(VoiceCallState(v: 1, callID: callID, paneID: nil, agent: nil,
-                                         state: .reconnecting, muted: muted, userCaption: nil,
+                                         state: .reconnecting, muted: microphone.localMuteIntent, userCaption: nil,
                                          agentCaption: nil, elapsedMs: nil, micRate: nil,
                                          speakerRate: nil, reason: nil)))
         let delay = retry

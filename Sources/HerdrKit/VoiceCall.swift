@@ -117,6 +117,7 @@ public enum VoiceCallError: Error, Equatable, Sendable {
 /// stdin. A transport that can only issue JSON requests cannot make a call.
 protocol VoiceCallTransport: HerdrTransport {
     var supportsVoiceCalls: Bool { get }
+    /// Construct an idle channel so the client can install mute intent before the first attach.
     func voiceCallChannel(callID: String, version: String,
                           stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel
 }

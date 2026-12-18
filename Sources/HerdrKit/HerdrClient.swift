@@ -796,12 +796,15 @@ public actor HerdrClient {
     }
 
     /// Attach to a call on the same SSH machine and session that started it.
-    public func voiceCallChannel(callID: String, version: String) async throws -> VoiceCallChannel {
+    public func voiceCallChannel(callID: String, version: String, initiallyMuted: Bool = false) async throws -> VoiceCallChannel {
         guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
         else { throw VoiceCallError.unsupported }
-        return try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
+        let channel = try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
             _ = try? await voiceCallStop(callID: callID)
         }
+        if initiallyMuted { channel.mute() }
+        await channel.start()
+        return channel
     }
 
     /// Whether `streamAgentVoice` can reach `pane`: an SSH machine and a local pane.

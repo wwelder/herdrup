@@ -496,10 +496,8 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
             throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
         }
         let command = Self.herdrCommand(["voice-attach", "--call"], payload: callID, session: credentials.session)
-        let channel = VoiceCallChannel(callID: callID, version: version,
-                                       openLink: { [backend] in backend.openStreamLink(command) }, stop: stop)
-        await channel.start()
-        return channel
+        return VoiceCallChannel(callID: callID, version: version,
+                                openLink: { [backend] in backend.openStreamLink(command) }, stop: stop)
     }
 
     /// Claude Code's own voice dictation, fed from the phone: stdin is 16 kHz mono s16le

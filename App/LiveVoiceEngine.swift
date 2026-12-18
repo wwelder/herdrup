@@ -128,7 +128,6 @@ final class LiveVoiceEngine {
     /// The final A and S frames can arrive together. Silence the mic now,
     /// keeping the output graph alive only for buffers already scheduled.
     func drainPlayback() async {
-        channel?.microphone.setInputEnabled(false)
         stopObserving()
         stopCapture()
         guard let player else { return }
@@ -141,10 +140,9 @@ final class LiveVoiceEngine {
 
     func stop() {
         guard channel != nil else { return }
-        channel?.microphone.setInputEnabled(false)
-        channel = nil
         stopObserving()
         tearDownGraph()
+        channel = nil
         interrupted = false
         speakerRate = 24_000
         route = "Speaker"

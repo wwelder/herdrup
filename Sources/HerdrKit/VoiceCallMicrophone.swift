@@ -18,10 +18,12 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
 
     var captureGeneration: UUID? { lock.withLock { gate.generation } }
 
-    public func setInputEnabled(_ enabled: Bool) {
+    var localMuteIntent: Bool { lock.withLock { gate.localMuteIntent } }
+
+    func setMuted(_ muted: Bool) {
         lock.withLock {
-            guard enabled == gate.localMuteIntent else { return }
-            gate.setMuted(!enabled, at: now)
+            guard muted != gate.localMuteIntent else { return }
+            gate.setMuted(muted, at: now)
             pending.removeAll(keepingCapacity: true)
         }
     }

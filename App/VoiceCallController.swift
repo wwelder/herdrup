@@ -67,7 +67,6 @@ final class VoiceCallController {
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var hostStart: UInt64?
     @ObservationIgnored private var toast: Task<Void, Never>?
-    @ObservationIgnored private var pendingMute: Bool?
     @ObservationIgnored private var held = false
 
     func start(_ target: VoiceCallTarget, name: String) {
@@ -129,7 +128,8 @@ final class VoiceCallController {
         let link: VoiceCallChannel
         do {
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            link = try await client.voiceCallChannel(callID: call.callID, version: version ?? "unknown")
+            link = try await client.voiceCallChannel(callID: call.callID, version: version ?? "unknown",
+                                                     initiallyMuted: muted)
         } catch {
             if session == token { finish("Couldn't open the voice channel.") }
             _ = try? await client.voiceCallStop(callID: call.callID)
@@ -144,9 +144,8 @@ final class VoiceCallController {
         engine.onHold = { [weak self] hold in self?.hold(hold) }
         engine.onFailure = { [weak self] message in self?.hangup(message: message) }
         do {
-            if muted { await link.mute() }
-            guard session == token else { return }
-            guard selected == identity else { return hangup(message: changed) }
+            // A toggle can also land while awaiting the channel.
+            applyMute()
             try engine.start(channel: link)
         } catch {
             finish("Couldn't start call audio. Check the microphone and audio output.")
@@ -170,7 +169,8 @@ final class VoiceCallController {
     }
 
     private func update(_ state: VoiceCallState) {
-        phase = state.state
+        // A delayed host mute must never label a live local mic as off.
+        phase = state.state == .muted ? .unknown : state.state
         if let elapsed = state.elapsedMs {
             let origin = Date.now.addingTimeInterval(-Double(elapsed) / 1000)
             if abs(origin.timeIntervalSince(began)) > 0.5 { began = origin }
@@ -179,13 +179,6 @@ final class VoiceCallController {
         if state.state != .reconnecting {
             userCaption = state.userCaption
             agentCaption = state.agentCaption
-            if let remote = state.muted {
-                if remote == pendingMute { pendingMute = nil }
-                if pendingMute == nil, !held {
-                    muted = remote
-                    channel?.microphone.setInputEnabled(!remote)
-                }
-            }
         }
         if let rate = state.speakerRate { engine.useSpeakerRate(rate) }
     }
@@ -203,13 +196,7 @@ final class VoiceCallController {
     }
 
     private func applyMute() {
-        let value = muted || held
-        pendingMute = value
-        guard let channel else { return }
-        channel.microphone.setInputEnabled(!value)
-        Task {
-            if value { await channel.mute() } else { await channel.unmute() }
-        }
+        if muted || held { channel?.mute() } else { channel?.unmute() }
     }
 
     /// Gram uses a FleetClients connection independent of the Agents transport.
@@ -242,7 +229,6 @@ final class VoiceCallController {
         activity = []
         held = false
         muted = false
-        pendingMute = nil
         userCaption = nil
         agentCaption = nil
         show(message)

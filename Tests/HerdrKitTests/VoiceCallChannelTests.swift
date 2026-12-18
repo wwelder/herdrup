@@ -54,7 +54,9 @@ final class VoiceCallChannelTests: XCTestCase {
                         let audio = try VoiceCallFrame(kind: .audio, payload: Data([3, 4]))
                         await output(.stdout(ByteBuffer(bytes: audio.encoded())))
                     case "hangup":
-                        XCTAssertEqual(controls, ["hello", "mute", "unmute", "hangup"])
+                        // The rapid pair may coalesce before the actor runs.
+                        XCTAssertEqual(controls.prefix(2), ["hello", "unmute"])
+                        XCTAssertEqual(controls.suffix(2), ["unmute", "hangup"])
                         XCTAssertEqual(mics, [Data(repeating: 5, count: 640)])
                         await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
                         return
@@ -76,10 +78,10 @@ final class VoiceCallChannelTests: XCTestCase {
                 let queued = mic.append(Data(repeating: 1, count: 1282), generation: first)
                 XCTAssertEqual(queued.count, 2)
                 await channel.send(mic: queued[0])
-                await channel.mute()
+                channel.mute()
                 XCTAssertNil(mic.captureGeneration)
                 XCTAssertTrue(mic.append(Data(count: 640), generation: first).isEmpty)
-                await channel.unmute()
+                channel.unmute()
                 guard let second = mic.captureGeneration else { return XCTFail("Missing capture") }
                 XCTAssertNotEqual(first, second)
                 await channel.send(mic: queued[1]) // a stalled writer resumes
@@ -147,11 +149,11 @@ final class VoiceCallChannelTests: XCTestCase {
         mic.setChannelReady(true)
         let initial = try XCTUnwrap(mic.captureGeneration)
         XCTAssertTrue(mic.append(Data(count: 638), generation: initial).isEmpty)
-        mic.setInputEnabled(false)
+        mic.setMuted(true)
         mic.setChannelReady(true) // in-flight state event
         XCTAssertNil(mic.captureGeneration)
         mic.setChannelReady(false)
-        mic.setInputEnabled(true)
+        mic.setMuted(false)
         XCTAssertNil(mic.captureGeneration)
         mic.setChannelReady(true)
         let next = try XCTUnwrap(mic.captureGeneration)
@@ -169,7 +171,7 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNotEqual(fresh, old)
         XCTAssertTrue(mic.append(Data(count: 640), generation: old).isEmpty)
         XCTAssertTrue(mic.append(Data(count: 2), generation: fresh).isEmpty)
-        mic.setInputEnabled(false)
+        mic.setMuted(true)
         mic.resetInput()
         XCTAssertNil(mic.captureGeneration)
     }
@@ -332,6 +334,107 @@ final class VoiceCallChannelTests: XCTestCase {
         } catch TransportError.machineCommandFailed {}
     }
 
+    func testDelayedMuteSnapshotCannotAcknowledgeLostMuteAcrossReattach() async throws {
+        let attempts = Recorder()
+        let (mutedAgain, resume) = AsyncStream<Void>.makeStream()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            let first = attempts.increment() == 1
+            return Link { stdin, output in
+                var decoder = VoiceCallFrame.Decoder()
+                for await bytes in stdin {
+                    for frame in try decoder.append(Data(bytes.readableBytesView)) {
+                        XCTAssertEqual(frame.kind, .control)
+                        let object = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                        let op = try XCTUnwrap(object?["op"] as? String)
+                        if op == "ping" { continue }
+                        if op == "hello" {
+                            let snapshot = try Self.state(first ? "muted" : "listening", muted: first)
+                            await output(.stdout(ByteBuffer(bytes: snapshot)))
+                        } else if !first {
+                            XCTAssertEqual(op, "mute") // even inside the 500 ms repair window
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                            return
+                        } else if op == "mute" {
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("thinking", muted: true))))
+                        } else {
+                            XCTAssertEqual(op, "unmute")
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("speaking"))))
+                            for await _ in mutedAgain {}
+                            // A periodic snapshot predating the unmute arrives.
+                            // Drop before the host can read the final mute.
+                            await output(.stdout(ByteBuffer(bytes: try Self.state("muted", muted: true))))
+                            return
+                        }
+                    }
+                }
+            }
+        }, stop: { XCTFail("Host ended the call") })
+        channel.mute()
+        await channel.start()
+        var phases: [VoiceCallPhase] = []
+        var ending: String?
+        for await event in channel.events {
+            if case .ended(let reason) = event { ending = reason }
+            guard case .state(let state) = event else { continue }
+            phases.append(state.state)
+            if state.state == .thinking {
+                channel.unmute()
+                XCTAssertNotNil(channel.microphone.captureGeneration)
+                continue
+            }
+            if state.state == .speaking {
+                channel.mute()
+                resume.finish()
+            }
+            XCTAssertTrue(channel.microphone.localMuteIntent)
+            XCTAssertNil(channel.microphone.captureGeneration)
+        }
+        XCTAssertEqual(phases, [.muted, .thinking, .speaking, .muted, .reconnecting, .listening])
+        XCTAssertEqual(ending, "hangup")
+    }
+
+    func testHostMuteDisagreementIsRateLimitedAndNeverClosesLocalInput() async {
+        let link = Link { stdin, output in
+            let mismatch = try Self.state("muted", muted: true)
+            var decoder = VoiceCallFrame.Decoder()
+            var repairs = 0
+            for await bytes in stdin {
+                for frame in try decoder.append(Data(bytes.readableBytesView)) {
+                    let object = try JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
+                    switch object?["op"] as? String {
+                    case "hello":
+                        await output(.stdout(ByteBuffer(bytes: mismatch + mismatch + mismatch)))
+                    case "unmute":
+                        repairs += 1
+                        if repairs == 1 {
+                            try await Task.sleep(for: .milliseconds(550))
+                            await output(.stdout(ByteBuffer(bytes: mismatch)))
+                        }
+                    case "hangup":
+                        XCTAssertEqual(repairs, 2)
+                        await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                        return
+                    case "ping": break
+                    default: XCTFail("Unexpected control")
+                    }
+                }
+            }
+        }
+        let channel = VoiceCallChannel(callID: "id", version: "2",
+                                       openLink: { link }, stop: { XCTFail("Host ended the call") })
+        await channel.start()
+        var snapshots = 0
+        for await event in channel.events {
+            guard case .state(let state) = event else { continue }
+            XCTAssertEqual(state.muted, true)
+            XCTAssertFalse(channel.microphone.localMuteIntent)
+            XCTAssertNotNil(channel.microphone.captureGeneration)
+            snapshots += 1
+            if snapshots == 4 { await channel.hangup() }
+        }
+        XCTAssertEqual(snapshots, 4)
+    }
+
     func testMutedDuringReconnectIsSentBeforeFreshMic() async {
         let count = Recorder()
         let (ready, gate) = AsyncStream<Void>.makeStream()
@@ -361,7 +464,7 @@ final class VoiceCallChannelTests: XCTestCase {
         for await event in channel.events {
             if case .state(let state) = event {
                 if state.state == .reconnecting {
-                    await channel.mute()
+                    channel.mute()
                     gate.finish()
                 }
                 XCTAssertNil(channel.microphone.captureGeneration)
@@ -389,6 +492,7 @@ final class VoiceCallChannelTests: XCTestCase {
                         var input = stdin.makeAsyncIterator()
                         _ = await input.next() // hello
                         await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                        _ = await input.next() // initial unmute
                         _ = await input.next() // hangup
                     }
                     await output(.stdout(ByteBuffer(bytes: bytes)))
