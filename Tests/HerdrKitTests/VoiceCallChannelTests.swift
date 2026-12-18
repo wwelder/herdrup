@@ -24,7 +24,8 @@ final class VoiceCallChannelTests: XCTestCase {
         return try VoiceCallFrame(kind: .state, payload: Data(json.utf8)).encoded()
     }
 
-    private let fast = VoiceCallChannel.Timings(ping: .milliseconds(15), silence: .seconds(1),
+    private let fast = VoiceCallChannel.Timings(channelOpen: .milliseconds(250), dedicatedHandshake: .milliseconds(750),
+                                                ping: .milliseconds(15), silence: .seconds(1),
                                                 initialRetry: .milliseconds(5), maximumRetry: .milliseconds(20),
                                                 grace: .seconds(2))
 
@@ -193,29 +194,41 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertNotNil(mic.captureGeneration(for: mutedInput))
     }
 
-    func testStalledSharedLinkRecoversImmediatelyOnDedicatedConnection() async {
-        // Scale 20 s grace, 6 s silence and a 7 s handshake by 1/20.
-        // Any backoff before the first fresh open would exhaust the budget.
-        let clock = VoiceCallChannel.Timings(setup: .milliseconds(750), ping: .milliseconds(50),
-                                            silence: .milliseconds(300), initialRetry: .seconds(2),
-                                            grace: .seconds(1))
-        for established in [true, false] {
+    func testVoiceSetupAndHostGraceBudgets() {
+        let timings = VoiceCallChannel.Timings()
+        XCTAssertEqual(timings.channelOpen, .seconds(3))
+        XCTAssertEqual(timings.dedicatedHandshake, .seconds(15))
+        XCTAssertEqual(timings.grace, .seconds(30))
+        XCTAssertLessThan(timings.channelOpen * 2 + timings.silence + timings.dedicatedHandshake, timings.grace)
+    }
+
+    func testSharedFailureAndHeartbeatLossGiveDedicatedHandshakeItsOwnBudget() async {
+        // Scale by 1/20. A 14 s handshake plus 2 s for the exec exceeds the
+        // old combined limit. Backoff before the first fresh open would fail.
+        let clock = VoiceCallChannel.Timings(channelOpen: .milliseconds(150), dedicatedHandshake: .milliseconds(750),
+                                            ping: .milliseconds(50), silence: .milliseconds(300),
+                                            initialRetry: .seconds(2), grace: .milliseconds(1500))
+        enum Failure: CaseIterable { case full, refused, stalledOpen, heartbeat }
+        for failure in Failure.allCases {
             let shared = Recorder()
             let fresh = Recorder()
             let channel = VoiceCallChannel(callID: "id", version: "2", timings: clock, openLink: { path in
                 switch path {
-                case .sharedFirst:
+                case .shared:
                     XCTAssertEqual(shared.increment(), 1, "Reused the half-open shared connection")
+                    if failure == .full { throw TransportError.closedBeforeResponse }
                     return Link { stdin, output in
-                        if established {
+                        if failure == .refused { throw TransportError.closedBeforeResponse }
+                        if failure == .heartbeat {
                             await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
                         }
                         for await _ in stdin {} // no more output, no EOF
                     }
                 case .dedicated:
                     XCTAssertEqual(fresh.increment(), 1)
+                    try await Task.sleep(for: .milliseconds(700))
                     return Link { _, output in
-                        try await Task.sleep(for: .milliseconds(350))
+                        try await Task.sleep(for: .milliseconds(100))
                         let bytes = try Self.state("speaking") + Self.state("ended")
                         await output(.stdout(ByteBuffer(bytes: bytes)))
                     }
@@ -228,7 +241,7 @@ final class VoiceCallChannelTests: XCTestCase {
                 if case .state(let state) = event { phases.append(state.state) }
                 if case .ended(let reason) = event { last = reason }
             }
-            XCTAssertEqual(phases, established ? [.listening, .reconnecting, .speaking] : [.reconnecting, .speaking])
+            XCTAssertEqual(phases, failure == .heartbeat ? [.listening, .reconnecting, .speaking] : [.reconnecting, .speaking])
             XCTAssertEqual(last, "hangup")
         }
     }
@@ -237,7 +250,7 @@ final class VoiceCallChannelTests: XCTestCase {
         let count = Recorder()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
             let attempt = count.increment()
-            XCTAssertEqual(path, attempt == 1 ? .sharedFirst : .dedicated)
+            XCTAssertEqual(path, attempt == 1 ? .shared : .dedicated)
             return Link { stdin, output in
                 var iterator = stdin.makeAsyncIterator()
                 let first = await iterator.next()
@@ -279,7 +292,7 @@ final class VoiceCallChannelTests: XCTestCase {
     func testSlowOpenDoesNotConsumeLiveHeartbeat() async {
         var timings = fast
         timings.silence = .milliseconds(45)
-        timings.setup = .milliseconds(500)
+        timings.channelOpen = .milliseconds(500)
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             Link { _, output in
                 try await Task.sleep(for: .milliseconds(120))
@@ -322,7 +335,8 @@ final class VoiceCallChannelTests: XCTestCase {
     func testDeadlineIncludesSilentLinksAndBackoff() async {
         var timings = fast
         timings.grace = .milliseconds(180)
-        timings.setup = .milliseconds(30)
+        timings.channelOpen = .milliseconds(30)
+        timings.dedicatedHandshake = .milliseconds(60)
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: { _ in
             Link { stdin, _ in for await _ in stdin {} }
         }, stop: {})
@@ -356,17 +370,25 @@ final class VoiceCallChannelTests: XCTestCase {
         await fulfillment(of: [stopped], timeout: 1)
     }
 
-    func testCitadelUsesSessionAndOnlyStreamBudget() async throws {
+    func testCitadelUsesSessionAndExplicitVoiceAttempts() async throws {
         var credentials = SSHCredentials(host: "box", username: "u", password: "p", remoteSocketPath: "")
         credentials.session = "work"
         let connection = SSHConnectionCore(credentials: credentials, hostKeyValidator: .acceptAnything(),
                                            connectTimeoutNanoseconds: 1_000_000)
+        let attempts = Recorder()
         let backend = ExecBackend(
             execute: { _ in XCTFail("Unexpected exec"); throw TransportError.closedBeforeResponse },
             openLink: { _ in XCTFail("Unexpected open"); throw TransportError.closedBeforeResponse },
-            openStreamLink: { command in
+            openStreamLink: { _ in
+                XCTFail("Voice must not use the stream's implicit fallback")
+                return Link { _, _ in throw TransportError.closedBeforeResponse }
+            },
+            openVoiceLink: { command, path in
                 XCTAssertEqual(command, CitadelTransport.herdrCommand(["voice-attach", "--call"],
                                                                      payload: "id", session: "work"))
+                let attempt = attempts.increment()
+                XCTAssertEqual(path, attempt == 1 ? .shared : .dedicated)
+                if attempt == 1 { throw TransportError.closedBeforeResponse }
                 return Link { _, output in
                     await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
                 }
@@ -385,7 +407,10 @@ final class VoiceCallChannelTests: XCTestCase {
         let channel = try await client.voiceCallChannel(callID: "id", version: "2")
         var events: [VoiceCallChannel.Event] = []
         for await event in channel.events { events.append(event) }
-        XCTAssertEqual(events, [.ended("hangup")])
+        XCTAssertEqual(events.count, 2)
+        guard case .state(let state) = events.first else { return XCTFail("Missing reconnect") }
+        XCTAssertEqual(state.state, .reconnecting)
+        XCTAssertEqual(events.last, .ended("hangup"))
         do {
             _ = try await client.voiceCallChannel(callID: "can't", version: "2")
             XCTFail("Expected unsafe call ID to be rejected before exec")

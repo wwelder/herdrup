@@ -16,18 +16,19 @@ public actor VoiceCallChannel {
     private let output: AsyncStream<Event>.Continuation
     private let callID: String
     private let client: String
-    enum LinkPath { case sharedFirst, dedicated }
-    private let openLink: @Sendable (LinkPath) -> RequestChannelLink
+    enum LinkPath: Sendable { case shared, dedicated }
+    private let openLink: @Sendable (LinkPath) async throws -> RequestChannelLink
     private let stop: @Sendable () async -> Void
     private let timings: Timings
 
     struct Timings: Sendable {
-        var setup: Duration = .seconds(15)
+        var channelOpen: Duration = .seconds(3)
+        var dedicatedHandshake: Duration = .nanoseconds(Int64(CitadelTransport.defaultConnectTimeoutNanoseconds))
         var ping: Duration = .seconds(2)
         var silence: Duration = .seconds(6)
         var initialRetry: Duration = .milliseconds(500)
         var maximumRetry: Duration = .seconds(2)
-        var grace: Duration = .seconds(20)
+        var grace: Duration = .seconds(30)
     }
 
     private enum Outbound: Sendable {
@@ -41,7 +42,7 @@ public actor VoiceCallChannel {
     private var deadline: Task<Void, Never>?
     private var decoder = VoiceCallFrame.Decoder()
     private var generation = 0
-    private var path: LinkPath = .sharedFirst
+    private var path: LinkPath = .shared
     private var retry: Duration
     private var lastState: ContinuousClock.Instant?
     private var attached = false
@@ -50,7 +51,7 @@ public actor VoiceCallChannel {
     private var ended = false
 
     init(callID: String, version: String, timings: Timings = Timings(),
-         openLink: @escaping @Sendable (LinkPath) -> RequestChannelLink,
+         openLink: @escaping @Sendable (LinkPath) async throws -> RequestChannelLink,
          stop: @escaping @Sendable () async -> Void) {
         self.callID = callID
         client = "herdrup/" + version
@@ -168,9 +169,10 @@ public actor VoiceCallChannel {
         decoder = VoiceCallFrame.Decoder()
         lastState = nil
         control("hello")
-        let link = openLink(path)
-        runner = Task { [weak self] in
+        runner = Task { [weak self, openLink, path] in
             do {
+                try Task.checkCancellation()
+                let link = try await openLink(path)
                 try await link.run(stdin: stream) { [weak self] chunk in
                     if case .stdout(let bytes) = chunk {
                         await self?.receive(Data(bytes.readableBytesView), current)
@@ -181,9 +183,9 @@ public actor VoiceCallChannel {
             }
             await self?.lost(current)
         }
-        // Reserve half the initial grace for a fresh handshake if the
-        // shared open stalls. All attempts still share one overall deadline.
-        let setup = path == .sharedFirst ? min(timings.setup, timings.grace / 2) : timings.setup
+        // Citadel bounds the dedicated handshake itself. Allow the exec
+        // and first byte their own time in addition to that full budget.
+        let setup = timings.channelOpen + (path == .dedicated ? timings.dedicatedHandshake : .zero)
         heartbeat = Task { [weak self] in
             do { try await Task.sleep(for: setup) } catch { return }
             await self?.setupExpired(current)
@@ -266,7 +268,7 @@ public actor VoiceCallChannel {
         if hangingUp { return finish("hangup") }
         // Only successive failures to establish a fresh link cost backoff.
         // A live link going silent always gets an immediate new connection.
-        let retryImmediately = attached || path == .sharedFirst
+        let retryImmediately = attached || path == .shared
         path = .dedicated
         disconnect()
         if deadline == nil { startDeadline() }
