@@ -8,9 +8,14 @@ Fail-closed: a file is only listed when it is
     (main run 49833715993) whatever the app does; or
   - an .ips of a process inside the iOS simulator (platform 7), in the runner user's
     folder, that the job's own simctl shutdown killed: EXC_CRASH SIGKILL with LIBXPC's
-    XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), timestamped after the
-    stop step started (STOP_STARTED, epoch seconds, that step's output; without it,
-    nothing counts as a shutdown kill); or
+    XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), and either
+      - timestamped after the stop step started (STOP_STARTED, epoch seconds, that step's
+        output; without it, no report is the stop step's kill), or
+      - within MID_JOB_WINDOW seconds after ui-shard.sh began a shutdown of the very device
+        it ran on, one simctl reported done, of a process launched before that shutdown
+        (procLaunch; so not one from a later boot of the device) (its coalition names the UDID; SHUTDOWNS, the
+        lines "UDID epoch-seconds" in TestReceipts/simulator-shutdowns.txt; without the
+        file, no report is a mid-job kill); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
@@ -24,7 +29,7 @@ Fail-closed: a file is only listed when it is
     than macOS (the host's memory-pressure snapshot; a kill that matters shows as a
     failed result).
 Anything else, an unreadable file or one this cannot parse, is red: a process outside
-SIMULATOR_DAEMONS that crashed before the stop step, or died any other way, is red.
+SIMULATOR_DAEMONS that crashed outside those two shutdowns, or died any other way, is red.
 """
 import datetime
 import json
@@ -85,6 +90,11 @@ MACOS = 1
 SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 STOP_STARTED = None  # set by main() from the STOP_STARTED environment variable
+SHUTDOWNS = []  # (UDID, epoch seconds): set by main() from SHUTDOWNS_FILE
+SHUTDOWNS_FILE = "TestReceipts/simulator-shutdowns.txt"
+# Main run 50233952991's apsd died 4 s after its device's shutdown began; the stop step's
+# kills land within ~20 s.
+MID_JOB_WINDOW = 300
 
 
 def from_macos(header, need_platform):
@@ -101,8 +111,9 @@ def from_macos(header, need_platform):
 
 def killed_at_shutdown(header, text):
     """The report's own fields say the job's simctl shutdown killed it: SIGKILL after the
-    SIGTERM timeout, at or after the stop step started."""
-    if STOP_STARTED is None:
+    SIGTERM timeout, at or after the stop step started, or soon after a recorded mid-job
+    shutdown of the device the process ran on."""
+    if STOP_STARTED is None and not SHUTDOWNS:
         return False
     try:
         when = datetime.datetime.strptime(header.get("timestamp"), "%Y-%m-%d %H:%M:%S.%f %z")
@@ -112,11 +123,19 @@ def killed_at_shutdown(header, text):
     if not isinstance(body, dict):
         return False
     exception, termination = body.get("exception"), body.get("termination")
+    try:  # a mid-job kill must be of a process already running when the shutdown began
+        launched = datetime.datetime.strptime(body.get("procLaunch"), "%Y-%m-%d %H:%M:%S.%f %z").timestamp()
+    except (TypeError, ValueError):
+        launched = None
     return (isinstance(exception, dict) and isinstance(termination, dict)
             and exception.get("type") == "EXC_CRASH" and exception.get("signal") == "SIGKILL"
             and termination.get("namespace") == "LIBXPC"
             and termination.get("indicator") == "XPC_EXIT_REASON_SIGTERM_TIMEOUT"
-            and when.timestamp() >= STOP_STARTED)
+            and ((STOP_STARTED is not None and when.timestamp() >= STOP_STARTED)
+                 or any(body.get("coalitionName") == "com.apple.CoreSimulator.SimDevice." + udid
+                        and began <= when.timestamp() <= began + MID_JOB_WINDOW
+                        and launched is not None and launched < began
+                        for udid, began in SHUTDOWNS)))
 
 
 def classify(path):
@@ -147,7 +166,7 @@ def classify(path):
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
         if (not on_host and type(header.get("platform")) is int and header["platform"] == IOS_SIMULATOR
                 and killed_at_shutdown(header, head)):
-            return "listed", f"iOS simulator process {name} killed by the stop step's shutdown (SIGTERM timeout)"
+            return "listed", f"iOS simulator process {name} killed by the job's simulator shutdown (SIGTERM timeout)"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
         if path.startswith(SYSTEM_REPORTS) and os.path.basename(path).startswith(".") and not head:
@@ -170,9 +189,19 @@ def main():
     sys.stdout.reconfigure(errors="backslashreplace")
     global STOP_STARTED
     # Only the exact form the stop step writes (epoch seconds, 3 decimals): anything else,
-    # such as a cut-off write, counts as no output, and then no report is a shutdown kill.
+    # such as a cut-off write, counts as no output, and then no report is the stop step's kill.
     started = os.environ.get("STOP_STARTED", "")
     STOP_STARTED = float(started) if re.fullmatch(r"[0-9]{10}\.[0-9]{3}", started) else None
+    # The same exact form for each mid-job shutdown, one ASCII record per "\n" as
+    # ui-shard.sh writes them; any other record, or odd bytes, grants nothing and stops nothing.
+    global SHUTDOWNS
+    try:
+        with open(SHUTDOWNS_FILE, "rb") as f:
+            records = f.read().split(b"\n")
+    except OSError:
+        records = []
+    SHUTDOWNS = [(m[1].decode(), float(m[2])) for m in
+                 (re.fullmatch(rb"([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}) ([0-9]{10}\.[0-9]{3})", r) for r in records) if m]
     for path in sys.stdin.read().splitlines():
         if path:
             try:

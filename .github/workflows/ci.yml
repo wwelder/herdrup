@@ -363,7 +363,7 @@ jobs:
           # When this step started, for the crash check: a simulator process that this
           # shutdown kills after its SIGTERM grace writes a report timestamped after it.
           # Published as a step output only when read whole; a failure must not skip the
-          # cleanup below, and without the output no report counts as a shutdown kill.
+          # cleanup below, and without the output no report counts as this step's kill.
           if started=$(python3 -I -c 'import time; print(f"{time.time():.3f}")') && [ -n "$started" ] \
               && echo "started=$started" >>"$GITHUB_OUTPUT"; then
             :
@@ -394,9 +394,11 @@ jobs:
         # result bundle; any error while scanning (a folder that is missing, unreadable or
         # behind a parent that denies traversal, a find or sort that fails) is red too.
         # Tools/ci/crash-reports.py sorts the runner's files, fail-closed, and is the list:
-        # only crashes of the iOS simulator system daemons it names, simulator processes the
-        # stop step's shutdown killed (SIGKILL after the SIGTERM timeout, after the step's
-        # steps.stop.outputs.started), and three host kinds that are not crashes (.diag resource
+        # only crashes of the iOS simulator system daemons it names, simulator processes a
+        # shutdown of the job's killed (SIGKILL after the SIGTERM timeout: after the stop
+        # step's steps.stop.outputs.started, or in the 5 minutes after a mid-job shutdown of
+        # that device, which ui-shard.sh records in TestReceipts/simulator-shutdowns.txt when
+        # simctl reports it done, of a process whose procLaunch is before it), and three host kinds that are not crashes (.diag resource
         # reports, ExcUserFault reports whose process was not terminated, JetsamEvent
         # memory-pressure reports) are listed by name in the job summary instead of red;
         # anything else is red. Every
@@ -429,7 +431,7 @@ jobs:
             exit 1
           fi
           # STOP_STARTED (env, from the stop step's output): without it no report counts as
-          # killed by the stop step's shutdown.
+          # killed by the stop step's shutdown (mid-job kills rest on TestReceipts' own record).
           if ! sorted=$(printf '%s\n' "$host" | sed '/^$/d' | sort | python3 -I Tools/ci/crash-reports.py); then
             echo "::error::could not sort the runner's crash reports"
             exit 1
@@ -439,7 +441,7 @@ jobs:
           listed=$(printf '%s\n' "$sorted" | awk -F'\t' '$1 == "listed" { print $2 ": " $3 }')
           if [ -n "$listed" ]; then
             printf '%s\n' "$listed" | while read -r line; do echo "::warning::not red, listed: $line"; done
-            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the stop step's shutdown; host resource, fault and memory reports)"
+            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the job's simulator shutdowns; host resource, fault and memory reports)"
               printf '%s\n' "$listed" | sed 's/^/- /'; } >>"$GITHUB_STEP_SUMMARY"
           fi
           unread=0

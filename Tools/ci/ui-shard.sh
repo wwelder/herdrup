@@ -94,6 +94,19 @@ ready_devices=" "
 # The answer is kept in `service_devices`.
 service_settle_budget=900
 service_devices=
+# A shutdown in the middle of the job kills the simulator's slow daemons the way the stop
+# step's does (SIGKILL after the SIGTERM timeout). Its start goes to
+# TestReceipts/simulator-shutdowns.txt ("UDID epoch-seconds"), where the crash check
+# (Tools/ci/crash-reports.py) lists such kills of this device in the minutes after it:
+# only once simctl says the shutdown succeeded, so a device left running grants nothing.
+shutdown_simulator() {
+  local started
+  started=$(python3 -I -c 'import time; print(f"{time.time():.3f}")') || started=
+  if xcrun simctl shutdown "$1" >/dev/null 2>&1 && [ -n "$started" ]; then
+    echo "$1 $started" >>TestReceipts/simulator-shutdowns.txt
+  fi
+}
+
 wait_for_simulator_service() {
   local log="$1" start probe=0
   start=$(date +%s)
@@ -512,7 +525,7 @@ case "$shard" in
     swiftterm_api iPhone "$IPHONE_UDID" || failed=1
     # Herdrup Desktop's 11-inch references; the 13-inch ones run in the ipad shard. This
     # shard had the most room (31 min against the ipad shard's 60 in run 40655871305).
-    xcrun simctl shutdown "$IPHONE_UDID" >/dev/null 2>&1 || true
+    shutdown_simulator "$IPHONE_UDID"
     desktop_reference_round iPad11DesktopReference "$IPAD11_UDID" || failed=1
     ;;
   ipad)
@@ -622,7 +635,7 @@ case "$shard" in
       # The references are a pair: both reference iPads, each under the pinned status bar.
       echo "::notice::focused dispatch: HerdrUITests/DesktopReferenceShots on both reference iPads"
       desktop_reference_round iPadDesktopReference "$IPAD_UDID" || failed=1
-      xcrun simctl shutdown "$IPAD_UDID" >/dev/null 2>&1 || true
+      shutdown_simulator "$IPAD_UDID"
       # A shut-down device must be booted and checked again by any later round.
       ready_devices="${ready_devices/ $IPAD_UDID / }"
       desktop_reference_round iPad11DesktopReference "$IPAD11_UDID" || failed=1
