@@ -182,8 +182,11 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     /// Every entry of the thread, the head included, oldest first.
     public let members: [FeedEntry]
     public let bucket: FeedBucket
-    /// The order inside buckets 1–3: the work's priority, or the owner's newer order.
-    public let priority: Double?
+    /// The work as it stands: the live card's work block; nil when only kept answers are
+    /// left, whose blocks are history. What buckets, orders and shows the workstream.
+    public let work: FeedWork?
+    /// The order inside buckets 1–3: the work's priority.
+    public var priority: Double? { work?.priority }
     /// The newest activity: what orders bucket 4.
     public let updatedAt: Date?
 
@@ -254,7 +257,7 @@ public enum FeedThreads {
             let members = groups[key]!.sorted(by: roundOrder)
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
-            let head = members.last { !$0.cardID.contains("/") } ?? members.last!
+            let head = members.last { !$0.isKept } ?? members.last!
             // Every round's own state counts, whatever later rounds did and whether or not its
             // reply could be read: an answer still with its asker keeps the workstream moving,
             // an overdue or failed one blocks it, until that asker reports.
@@ -264,12 +267,12 @@ public enum FeedThreads {
             }
             // The work is the live card's. A kept answer's work block is what the card said when
             // it was asked, not what the work is now.
-            let live = !head.cardID.contains("/")
+            let work = head.isKept ? nil : head.work
             var current = head
-            if !live { current.work = nil }
+            current.work = work
             let bucket = ([bucket(current, at: now)] + rounds).min()!
             let updated = (members.compactMap(activity) + members.flatMap { ($0.history ?? []).compactMap(\.date) }).max()
-            return FeedThread(head: head, members: members, bucket: bucket, priority: current.work?.priority, updatedAt: updated)
+            return FeedThread(head: head, members: members, bucket: bucket, work: work, updatedAt: updated)
         }
         return threads.enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
@@ -286,10 +289,10 @@ public enum FeedThreads {
             case .needsYou: keys = (askedAt(x.head), askedAt(y.head), false)
             case .blocked:
                 // Real blocks before scheduled waits; the longest block first; waits by their end.
-                let (wx, wy) = (x.head.work?.until, y.head.work?.until)
+                let (wx, wy) = (x.work?.until, y.work?.until)
                 if (wx == nil) != (wy == nil) { return wx == nil }
-                keys = wx != nil ? (wx, wy, true) : (x.head.work?.blockedSince, y.head.work?.blockedSince, true)
-            case .moving: keys = (x.head.work?.progressAt ?? x.updatedAt, y.head.work?.progressAt ?? y.updatedAt, false)
+                keys = wx != nil ? (wx, wy, true) : (x.work?.blockedSince, y.work?.blockedSince, true)
+            case .moving: keys = (x.work?.progressAt ?? x.updatedAt, y.work?.progressAt ?? y.updatedAt, false)
             case .settled: keys = (x.updatedAt, y.updatedAt, false)
             }
             switch (keys.0, keys.1) {
@@ -305,7 +308,7 @@ public enum FeedThreads {
     /// then by when each was answered (unanswered after), the live card last of all.
     static func roundOrder(_ a: FeedEntry, _ b: FeedEntry) -> Bool {
         func rank(_ e: FeedEntry) -> (Date, Date, Int) {
-            (askedAt(e) ?? .distantFuture, e.reply?.at ?? .distantFuture, e.cardID.contains("/") ? 0 : 1)
+            (askedAt(e) ?? .distantFuture, e.reply?.at ?? .distantFuture, e.isKept ? 0 : 1)
         }
         let (x, y) = (rank(a), rank(b))
         return x.0 != y.0 ? x.0 < y.0 : x.1 != y.1 ? x.1 < y.1 : x.2 < y.2

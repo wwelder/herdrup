@@ -784,7 +784,7 @@ final class FeedStore: ObservableObject {
     func takesDiscussion(_ entry: FeedEntry) -> Bool {
         guard current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
               let listed = self.entry(entry.asking), listed.shown == entry.shown else { return false }
-        return entry.question?.generation != nil || !entry.cardID.contains("/")
+        return entry.question?.generation != nil || !entry.isKept
     }
 
     /// The owner's messages about a thread's card, oldest first: what its machine lists, and
@@ -1148,9 +1148,9 @@ struct FeedView: View {
 
     /// The thread blocked longest, when more than one is really blocked (not a scheduled wait).
     private func longestBlock(_ shown: [FeedThread]) -> String? {
-        let blocked = shown.filter { $0.bucket == .blocked && $0.head.work?.until == nil && $0.head.work?.blockedSince != nil }
+        let blocked = shown.filter { $0.bucket == .blocked && $0.work?.until == nil && $0.work?.blockedSince != nil }
         guard blocked.count > 1 else { return nil }
-        return blocked.min { $0.head.work!.blockedSince! < $1.head.work!.blockedSince! }?.id
+        return blocked.min { $0.work!.blockedSince! < $1.work!.blockedSince! }?.id
     }
 
     /// A settled thread: the card's row and one line about its thread.
@@ -1424,7 +1424,7 @@ private struct FeedWorkRow: View {
 
     var body: some View {
         let entry = thread.head
-        let work = entry.work
+        let work = thread.work
         HStack(alignment: .top, spacing: 8) {
             Circle()
                 .fill(read ? Color.clear : Palette.brand)
@@ -1470,7 +1470,7 @@ private struct FeedWorkRow: View {
 
     @ViewBuilder
     private func status(_ thread: FeedThread, now: Date) -> some View {
-        let work = thread.head.work
+        let work = thread.work
         let receiptOwed = ([thread.head] + thread.members).last { $0.state == .overdue || $0.state == .failed }
         if thread.bucket == .moving, let progress = work?.progress {
             // Grey once the last verified progress is 4 h old: a "moving" claim to doubt.
@@ -2000,7 +2000,8 @@ struct FeedReaderView: View {
                     .foregroundStyle(Palette.textFaint)
                     .padding(.top, 4)
             }
-            if let work = entry.work {
+            // The work as it stands, on the live card only: a kept answer's block is history.
+            if !entry.isKept, let work = entry.work {
                 FeedWorkPanel(work: work, priority: thread?.priority)
                     .padding(.top, 14)
             }
