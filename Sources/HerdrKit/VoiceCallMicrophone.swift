@@ -34,6 +34,15 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
         }
     }
 
+    /// A route change replaces the converter and tap without necessarily
+    /// changing mute or attachment. The old input's tail ends with that tap.
+    public func resetInput() {
+        lock.withLock {
+            pending.removeAll(keepingCapacity: true)
+            if generation != nil { generation = UUID() }
+        }
+    }
+
     private func updateCapture() {
         let enabled = channelReady && inputEnabled
         guard enabled != (generation != nil) else { return }

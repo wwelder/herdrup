@@ -155,6 +155,21 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertTrue(mic.append(Data(count: 2), generation: next).isEmpty)
     }
 
+    func testReplacingInputInvalidatesItsTailWithoutReopeningAMutedMic() throws {
+        let mic = VoiceCallMicrophone()
+        mic.setChannelReady(true)
+        let old = try XCTUnwrap(mic.captureGeneration)
+        XCTAssertTrue(mic.append(Data(count: 638), generation: old).isEmpty)
+        mic.resetInput()
+        let fresh = try XCTUnwrap(mic.captureGeneration)
+        XCTAssertNotEqual(fresh, old)
+        XCTAssertTrue(mic.append(Data(count: 640), generation: old).isEmpty)
+        XCTAssertTrue(mic.append(Data(count: 2), generation: fresh).isEmpty)
+        mic.setInputEnabled(false)
+        mic.resetInput()
+        XCTAssertNil(mic.captureGeneration)
+    }
+
     func testFreshAttachAfterEOFAndFailedOpen() async {
         let count = Recorder()
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {

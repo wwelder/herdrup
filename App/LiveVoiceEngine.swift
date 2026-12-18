@@ -166,6 +166,7 @@ final class LiveVoiceEngine {
         micWriter.cancel()
         self.micWriter = nil
         engine?.inputNode.removeTap(onBus: 0)
+        channel?.microphone.resetInput()
         mic.end()
     }
 
