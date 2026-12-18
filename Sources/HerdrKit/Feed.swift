@@ -160,11 +160,17 @@ public struct FeedReply: Codable, Sendable, Hashable {
     public let action: String?
     public let text: String?
     public let at: Date?
+    /// The answer's token: what `feed.image` takes as `token` for the answer's images.
+    public var answer: String? = nil
+    /// The images the owner answered with, on a herdr that keeps them.
+    public var images: [FeedImage]? = nil
 
-    public init(action: String?, text: String?, at: Date?) {
+    public init(action: String?, text: String?, at: Date?, answer: String? = nil, images: [FeedImage]? = nil) {
         self.action = action
         self.text = text
         self.at = at
+        self.answer = answer
+        self.images = images.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -275,6 +281,10 @@ public struct FeedImage: Codable, Sendable, Hashable {
     public let size: UInt64
     /// The file's name on the asking machine, without its folder.
     public let name: String
+
+    public init(sha256: String, mime: String, size: UInt64, name: String) {
+        (self.sha256, self.mime, self.size, self.name) = (sha256, mime, size, name)
+    }
 
     /// What herdr takes: at most four per card, each at most 5 MiB.
     public static let maxPerCard = 4
@@ -439,7 +449,8 @@ public enum FeedCards {
         }
         let reply = file.reply
             .flatMap { try? JSONDecoder().decode(Reply.self, from: Data($0.utf8)) }
-            .map { FeedReply(action: $0.action, text: $0.text, at: $0.at.flatMap(parseDate)) }
+            .map { FeedReply(action: $0.action, text: $0.text, at: $0.at.flatMap(parseDate), answer: $0.answer,
+                             images: $0.images.map { FeedImage.valid($0.items) }) }
         let body = card.body ?? ""
         let title = card.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = file.source + "/" + file.id
@@ -614,6 +625,20 @@ public enum FeedCards {
         let action: String?
         let text: String?
         let at: String?
+        let answer: String?
+        /// Read image by image: one malformed never loses the answer.
+        let images: LenientList<FeedImage>?
+
+        enum CodingKeys: String, CodingKey { case action, text, at, answer, images }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            action = try fields.decodeIfPresent(String.self, forKey: .action)
+            text = try fields.decodeIfPresent(String.self, forKey: .text)
+            at = try fields.decodeIfPresent(String.self, forKey: .at)
+            answer = try? fields.decodeIfPresent(String.self, forKey: .answer)
+            images = try? fields.decodeIfPresent(LenientList<FeedImage>.self, forKey: .images)
+        }
     }
 }
 

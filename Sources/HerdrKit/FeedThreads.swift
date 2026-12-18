@@ -209,12 +209,14 @@ public struct FeedRequest: Decodable, Sendable, Equatable, Hashable {
     public let title: String
     public let body: String
     public let at: String
+    /// The owner's images, for `feed.image` with `id` and `token` the request's token.
+    public let images: [FeedImage]?
 
-    public init(request: String, source: String, title: String, body: String, at: String) {
-        (self.request, self.source, self.title, self.body, self.at) = (request, source, title, body, at)
+    public init(request: String, source: String, title: String, body: String, at: String, images: [FeedImage]? = nil) {
+        (self.request, self.source, self.title, self.body, self.at, self.images) = (request, source, title, body, at, images)
     }
 
-    enum CodingKeys: String, CodingKey { case request, source, title, body, at }
+    enum CodingKeys: String, CodingKey { case request, source, title, body, at, images }
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -223,6 +225,8 @@ public struct FeedRequest: Decodable, Sendable, Equatable, Hashable {
                                         fields.decode(String.self, forKey: .title))
         body = (try? fields.decodeIfPresent(String.self, forKey: .body)) ?? ""
         at = try fields.decode(String.self, forKey: .at)
+        images = (try? fields.decodeIfPresent(LenientList<FeedImage>.self, forKey: .images)).flatMap { $0 }
+            .map { FeedImage.valid($0.items) }.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -448,6 +452,10 @@ public struct FeedEvent: Hashable, Sendable, Identifiable {
     /// For an owner's message: its token, images, and whether its publisher has replied.
     public var message: FeedMessage? = nil
     public var answered = false
+    /// The images the owner sent with an answer or a message, and the token `feed.image`
+    /// serves them by.
+    public var images: [FeedImage]? = nil
+    public var imageToken: String? = nil
 
     public init(id: String, at: Date?, kind: Kind, by: String?, text: String, round: Int?) {
         (self.id, self.at, self.kind, self.by, self.text, self.round) = (id, at, kind, by, text, round)
@@ -476,8 +484,10 @@ extension FeedThread {
                                             text: entry.title, round: r)))
             }
             if let reply = entry.reply, let summary = entry.replySummary {
-                events.append((1, FeedEvent(id: "answered:" + FeedThreads.exact(entry.id), at: reply.at, kind: .answered, by: "owner",
-                                            text: summary, round: r)))
+                var event = FeedEvent(id: "answered:" + FeedThreads.exact(entry.id), at: reply.at, kind: .answered, by: "owner",
+                                      text: summary, round: r)
+                if let token = reply.answer { (event.images, event.imageToken) = (reply.images, token) }
+                events.append((1, event))
             }
             if let receipt = entry.receipt {
                 let done = entry.state != .failed
@@ -490,6 +500,7 @@ extension FeedThread {
             var event = FeedEvent(id: "message:" + FeedThreads.exact(message.message), at: message.date, kind: .message, by: "owner",
                                   text: message.text, round: round(message.generation))
             event.message = message
+            (event.images, event.imageToken) = (message.images.map(FeedImage.valid), message.message)
             event.answered = replied.contains(FeedThreads.exact(message.message))
             events.append((2, event))
         }

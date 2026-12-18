@@ -331,4 +331,49 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertEqual(request.request, "r1")
         XCTAssertEqual(created.calls[0].1 as NSDictionary, ["source": "fleet", "title": "T", "body": "B"])
     }
+    // MARK: - (B) the owner's images
+
+    func testAnAnswersImagesAndTokenAreReadAndAMalformedOneNeverLosesTheAnswer() throws {
+        let sha = String(repeating: "a", count: 64)
+        let reply = #"{"text":"ok","at":"2026-12-18T10:00:00Z","answer":"tok1","images":[{"sha256":"\#(sha)","mime":"image/png","size":10,"name":"a.png","path":"/x/a.png"},{"sha256":1}]}"#
+        let entry = try FeedCards.entry(file("q-a", #"{"title":"t"}"#, reply: reply))
+        XCTAssertEqual(entry.reply?.answer, "tok1")
+        XCTAssertEqual(entry.reply?.images?.map(\.sha256), [sha])
+        XCTAssertEqual(try FeedCards.entry(file("q-b", #"{"title":"t"}"#, reply: #"{"text":"ok","images":7}"#)).reply?.text, "ok")
+    }
+
+    func testImagesAreStagedThenSentWithTheAnswerMessageAndRequest() async throws {
+        let staged = Scripted(["feed.upload_chunk": #"{"id":"1","result":{"type":"feed_uploaded","upload_id":"u","size":3}}"#])
+        let client = HerdrClient(transport: staged)
+        let id = try await client.feedUploadImage(Data([1, 2, 3]))
+        XCTAssertEqual(staged.calls.map(\.0), ["feed.upload_chunk"])
+        XCTAssertEqual(staged.calls[0].1["upload_id"] as? String, id)
+        XCTAssertEqual(staged.calls[0].1["offset"] as? Int, 0)
+        let old = Scripted(["feed.upload_chunk": Self.failure("unknown_method")])
+        do {
+            _ = try await HerdrClient(transport: old).feedUploadImage(Data([1]))
+            XCTFail("staged an image on a herdr without owner images")
+        } catch HerdrClient.FeedFeatureError.unsupported {}
+
+        let sha = String(repeating: "b", count: 64)
+        let kept = #"{"id":"1","result":{"type":"feed_act","output":null,"images":[{"sha256":"\#(sha)","mime":"image/png","size":3,"name":"a.png"}]}}"#
+        let act = Scripted(["feed.act_shown": kept])
+        let ref = HerdrClient.FeedImageRef(uploadID: "u1", name: "a.png")
+        let answered = try await HerdrClient(transport: act).feedAnswer(source: "s", id: "q", generation: "g", revision: "r",
+                                                                        action: nil, text: "see", images: [ref])
+        XCTAssertEqual(answered.images?.map(\.sha256), [sha])
+        XCTAssertEqual(act.calls[0].1["images"] as? [[String: String]], [["upload_id": "u1", "name": "a.png"]])
+        let plain = Scripted([:])
+        let none = try await HerdrClient(transport: plain).feedAnswer(source: "s", id: "q", generation: nil, action: "ok", text: nil)
+        XCTAssertNil(none.images, "a herdr that keeps no images says none")
+        XCTAssertNil(plain.calls[0].1["images"], "no images, no field")
+
+        let talk = Scripted(["feed.discuss": #"{"id":"1","result":{"type":"feed_discussed","message":{"source":"s","id":"q","message":"m","at":"2026-12-18T10:00:00Z","text":"x"}}}"#,
+                             "feed.create": #"{"id":"1","result":{"type":"feed_created","request":{"request":"r","source":"s","title":"T","at":"2026-12-18T10:00:00Z","images":[{"sha256":"\#(sha)","mime":"image/png","size":3,"name":"a.png"}]}}}"#])
+        let talker = HerdrClient(transport: talk)
+        _ = try await talker.feedDiscuss(source: "s", id: "q", text: "x", generation: nil, images: [ref])
+        let request = try await talker.feedCreate(source: "s", title: "T", body: "", images: [ref])
+        XCTAssertEqual(request.images?.count, 1)
+        XCTAssertEqual(talk.calls.map { $0.1["images"] as? [[String: String]] }, [[["upload_id": "u1", "name": "a.png"]], [["upload_id": "u1", "name": "a.png"]]])
+    }
 }

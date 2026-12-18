@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// The Unified Feed (#106) over the `feed` mock listing (FeedMock): the four buckets in the
@@ -55,12 +56,24 @@ final class UnifiedFeedTests: XCTestCase {
         mode.buttons["讨论 · Discuss"].tap()
         let field = element(app, "feed-discuss-field")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertFalse(element(app, "feed-attach").exists, "images on a discussion wait for herdr's uploads (#106 part B)")
+        // An image goes with it: pasted, shown on the bar, then in the card with the message.
+        XCTAssertTrue(element(app, "feed-attach").exists, "no way to attach an image to a discussion")
+        UIPasteboard.general.image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 30)).image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 30))
+        }
+        let paste = app.buttons["Paste"].firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), "no Paste on the discussion bar")
+        paste.tap()
+        XCTAssertTrue(element(app, "feed-attachments").waitForExistence(timeout: 5), "the pasted image is not on the bar")
         field.tap()
         field.typeText("Can the Mac build wait until tomorrow?")
         element(app, "feed-discuss-send").tap()
         XCTAssertTrue(labelled(app, "Can the Mac build wait until tomorrow?").waitForExistence(timeout: 5),
                       "the message did not land in the card")
+        let sent = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'feed-image-'")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), "the message's image is not in the card")
+        XCTAssertFalse(element(app, "feed-attachments").exists, "the image stayed on the bar after it went")
         XCTAssertTrue(mode.exists, "the card stopped waiting for a decision after a discussion turn")
         attach(app, "unified-feed-discussed")
     }
