@@ -157,6 +157,9 @@ final class VoiceCallController {
             case .audio(let pcm): engine.play(pcm)
             case .state(let state): update(state)
             case .ended(let reason):
+                phase = .ended
+                await engine.drainPlayback()
+                guard session == token else { return } // local End or another call won
                 finish(endMessage(reason), reason: reason)
             }
         }
@@ -184,7 +187,7 @@ final class VoiceCallController {
     }
 
     func toggleMute() {
-        guard active, !held else { return }
+        guard active, phase != .ended, !held else { return }
         muted.toggle()
         applyMute()
     }

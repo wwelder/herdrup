@@ -184,6 +184,19 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(last, "hangup")
     }
 
+    func testFinalAudioAndEndInOneReadStayOrdered() async throws {
+        let pcm = Data([1, 2, 3, 4])
+        let bytes = try VoiceCallFrame(kind: .audio, payload: pcm).encoded() + Self.state("ended")
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+            Link { _, output in await output(.stdout(ByteBuffer(bytes: bytes))) }
+        }, stop: { XCTFail("Host confirmed termination") })
+        await channel.start()
+        var events: [VoiceCallChannel.Event] = []
+        for await event in channel.events { events.append(event) }
+        XCTAssertEqual(events, [.audio(pcm), .ended("hangup")])
+        XCTAssertNil(channel.microphone.captureGeneration)
+    }
+
     func testSlowOpenDoesNotConsumeLiveHeartbeat() async {
         var timings = fast
         timings.silence = .milliseconds(45)

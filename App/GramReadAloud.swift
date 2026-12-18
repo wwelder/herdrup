@@ -172,9 +172,10 @@ final class GramReadAloud: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio)
         try? session.setActive(true)
-        // The mic may have taken the session meanwhile; it is then the mic's to end.
+        // A pending call can still fail permission or the start RPC. Hand off
+        // only once the engine has actually activated its own session.
         defer {
-            if !SpeechDictator.micInUse, !VoiceCallController.shared.active {
+            if !SpeechDictator.micInUse, !VoiceCallController.shared.engine.ownsAudioSession {
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
             }
         }

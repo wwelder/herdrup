@@ -11,6 +11,7 @@ final class LiveVoiceEngine {
     let playback = VoiceLevelMeter()
     private(set) var route = "Speaker"
     private(set) var interrupted = false
+    private(set) var ownsAudioSession = false
     var onHold: ((Bool) -> Void)?
     var onFailure: ((String) -> Void)?
 
@@ -42,6 +43,7 @@ final class LiveVoiceEngine {
         try session.setCategory(.playAndRecord, mode: .voiceChat,
                                 options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
         try session.setActive(true)
+        ownsAudioSession = true
         let engine = AVAudioEngine()
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(true)
@@ -114,7 +116,7 @@ final class LiveVoiceEngine {
             }
         }
         queuedFrames += Int(length)
-        player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self, weak player] _ in
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak player] _ in
             Task { @MainActor in
                 guard let self, let player, self.player === player else { return }
                 self.queuedFrames -= Int(length)
@@ -123,32 +125,58 @@ final class LiveVoiceEngine {
         if !player.isPlaying { player.play() }
     }
 
+    /// The final A and S frames can arrive together. Silence the mic now,
+    /// keeping the output graph alive only for buffers already scheduled.
+    func drainPlayback() async {
+        channel?.microphone.setInputEnabled(false)
+        stopObserving()
+        stopCapture()
+        guard let player else { return }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while self.player === player, queuedFrames > 0, ContinuousClock.now < deadline {
+            do { try await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(20)),
+                                      clock: .continuous) } catch { return }
+        }
+    }
+
     func stop() {
         guard channel != nil else { return }
         channel?.microphone.setInputEnabled(false)
         channel = nil
-        recovery?.cancel()
-        recovery = nil
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
-        observers.removeAll()
+        stopObserving()
         tearDownGraph()
         interrupted = false
         speakerRate = 24_000
         route = "Speaker"
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if ownsAudioSession {
+            ownsAudioSession = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func stopObserving() {
+        recovery?.cancel()
+        recovery = nil
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+    }
+
+    private func stopCapture() {
+        guard let micWriter else { return }
+        micWriter.cancel()
+        self.micWriter = nil
+        engine?.inputNode.removeTap(onBus: 0)
+        mic.end()
     }
 
     private func tearDownGraph() {
-        micWriter?.cancel()
-        micWriter = nil
+        stopCapture()
         engine?.stop()
-        engine?.inputNode.removeTap(onBus: 0)
         player?.removeTap(onBus: 0)
         player?.stop()
         player = nil
         engine = nil
         queuedFrames = 0
-        mic.end()
         playback.end()
     }
 

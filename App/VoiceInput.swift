@@ -631,7 +631,10 @@ struct MicButton: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.75), value: dictator.state)
         }
         .buttonStyle(.plain)
-        .disabled(finishing || VoiceCallController.shared.active)
+        // An outstanding machine transcription has already released the mic.
+        // The spinner must remain tappable to cancel it and unlock the field.
+        .disabled((finishing || VoiceCallController.shared.active) &&
+                  !dictator.isRecording && dictator.state != .finishing)
         .background { if dictator.isRecording { VoiceRipples() } }
         .accessibilityLabel(finishing ? "Finishing dictation"
                             : dictator.state == .finishing ? "Transcribing. Tap to cancel."
