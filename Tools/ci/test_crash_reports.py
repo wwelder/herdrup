@@ -175,15 +175,18 @@ extra += 6
 apsd = report("apsd-9.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone))
 for line, want in ((f"{phone} 1797583520.000", "listed"), (f"{phone.lower()} 1797583520.000", "red"),
                    (f"{phone} 1797583520", "red"), (f"{pad} 1797583520.000", "red"),
-                   (f"{phone} 1797583520.000 x", "red"), (None, "red")):
+                   (f"{phone} 1797583520.000 x", "red"), (None, "red"),
+                   (f"{phone} 1797583520.000\vx", "red"), (f"{phone} 1797583520.000\r", "red"),
+                   (f"\xff{phone} 1797583520.000", "red"), (f"\xff\n{phone} 1797583520.000", "listed")):
     work = tempfile.mkdtemp()
     if line is not None:
         os.mkdir(os.path.join(work, "TestReceipts"))
-        with open(os.path.join(work, "TestReceipts", "simulator-shutdowns.txt"), "w") as f:
-            f.write(f"{pad} 1797583000.000\nnot a line\n{line}\n")
+        with open(os.path.join(work, "TestReceipts", "simulator-shutdowns.txt"), "wb") as f:
+            # \xff stands for a byte that is not UTF-8: written raw, not encoded.
+            f.write(f"{pad} 1797583000.000\nnot a line\n{line}\n".encode("latin-1"))
     env = dict(os.environ, STOP_STARTED="")
     out = subprocess.run([sys.executable, "-I", spec.origin], input=apsd + "\n", env=env, cwd=work,
                          capture_output=True, text=True, check=True).stdout
     assert out.split("\t")[0] == want, f"shutdowns line {line!r}: {out}"
-extra += 6
+extra += 10
 print(f"ok: {len(cases) + extra + 1} cases")

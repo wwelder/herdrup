@@ -8,11 +8,13 @@ Fail-closed: a file is only listed when it is
     (main run 49833715993) whatever the app does; or
   - an .ips of a process inside the iOS simulator (platform 7), in the runner user's
     folder, that the job's own simctl shutdown killed: EXC_CRASH SIGKILL with LIBXPC's
-    XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), timestamped after the
-    stop step started (STOP_STARTED, epoch seconds, that step's output; without it,
-    nothing counts as a shutdown kill), or within MID_JOB_WINDOW seconds after ui-shard.sh
-    began a shutdown of the very device it ran on (its coalition names the UDID; SHUTDOWNS,
-    the lines "UDID epoch-seconds" in TestReceipts/simulator-shutdowns.txt); or
+    XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), and either
+      - timestamped after the stop step started (STOP_STARTED, epoch seconds, that step's
+        output; without it, no report is the stop step's kill), or
+      - within MID_JOB_WINDOW seconds after ui-shard.sh began a shutdown of the very device
+        it ran on, one simctl reported done (its coalition names the UDID; SHUTDOWNS, the
+        lines "UDID epoch-seconds" in TestReceipts/simulator-shutdowns.txt; without the
+        file, no report is a mid-job kill); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
@@ -26,7 +28,7 @@ Fail-closed: a file is only listed when it is
     than macOS (the host's memory-pressure snapshot; a kill that matters shows as a
     failed result).
 Anything else, an unreadable file or one this cannot parse, is red: a process outside
-SIMULATOR_DAEMONS that crashed before the stop step, or died any other way, is red.
+SIMULATOR_DAEMONS that crashed outside those two shutdowns, or died any other way, is red.
 """
 import datetime
 import json
@@ -181,18 +183,19 @@ def main():
     sys.stdout.reconfigure(errors="backslashreplace")
     global STOP_STARTED
     # Only the exact form the stop step writes (epoch seconds, 3 decimals): anything else,
-    # such as a cut-off write, counts as no output, and then no report is a shutdown kill.
+    # such as a cut-off write, counts as no output, and then no report is the stop step's kill.
     started = os.environ.get("STOP_STARTED", "")
     STOP_STARTED = float(started) if re.fullmatch(r"[0-9]{10}\.[0-9]{3}", started) else None
-    # The same exact form for each mid-job shutdown; any other line grants nothing.
+    # The same exact form for each mid-job shutdown, one ASCII record per "\n" as
+    # ui-shard.sh writes them; any other record, or odd bytes, grants nothing and stops nothing.
     global SHUTDOWNS
     try:
-        with open(SHUTDOWNS_FILE) as f:
-            lines = f.read().splitlines()
+        with open(SHUTDOWNS_FILE, "rb") as f:
+            records = f.read().split(b"\n")
     except OSError:
-        lines = []
-    SHUTDOWNS = [(m[1], float(m[2])) for m in
-                 (re.fullmatch(r"([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}) ([0-9]{10}\.[0-9]{3})", l) for l in lines) if m]
+        records = []
+    SHUTDOWNS = [(m[1].decode(), float(m[2])) for m in
+                 (re.fullmatch(rb"([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}) ([0-9]{10}\.[0-9]{3})", r) for r in records) if m]
     for path in sys.stdin.read().splitlines():
         if path:
             try:

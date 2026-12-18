@@ -97,12 +97,14 @@ service_devices=
 # A shutdown in the middle of the job kills the simulator's slow daemons the way the stop
 # step's does (SIGKILL after the SIGTERM timeout). Its start goes to
 # TestReceipts/simulator-shutdowns.txt ("UDID epoch-seconds"), where the crash check
-# (Tools/ci/crash-reports.py) lists such kills of this device in the minutes after it.
+# (Tools/ci/crash-reports.py) lists such kills of this device in the minutes after it:
+# only once simctl says the shutdown succeeded, so a device left running grants nothing.
 shutdown_simulator() {
   local started
-  started=$(python3 -I -c 'import time; print(f"{time.time():.3f}")') \
-    && echo "$1 $started" >>TestReceipts/simulator-shutdowns.txt
-  xcrun simctl shutdown "$1" >/dev/null 2>&1 || true
+  started=$(python3 -I -c 'import time; print(f"{time.time():.3f}")') || started=
+  if xcrun simctl shutdown "$1" >/dev/null 2>&1 && [ -n "$started" ]; then
+    echo "$1 $started" >>TestReceipts/simulator-shutdowns.txt
+  fi
 }
 
 wait_for_simulator_service() {
