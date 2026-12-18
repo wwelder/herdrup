@@ -5868,6 +5868,8 @@ struct TerminalPaneContent: View {
     @State private var keyRowHeight: CGFloat = ChatPaneLayout.lastKeyRowHeight
     /// The machine also serves agy conversations (ping `transcript_agy`, upstream #880).
     @State private var transcriptAgyCapable = false
+    /// The machine hosts live voice calls with agy (ping `voice_call`, wwelder/herdr#40).
+    @State private var voiceCallCapable = false
     /// `transcriptCapable` has its answer (or the capability check failed).
     @State private var capabilitiesResolved = false
     /// The terminal has been mounted once: from then on it stays (`mountsTerminal`).
@@ -6048,7 +6050,7 @@ struct TerminalPaneContent: View {
     }
 
     private var liveCallTarget: VoiceCallTarget? {
-        guard isForeground, let voiceDestination, let agent, agent.name == transcriptSeenAgent,
+        guard isForeground, voiceCallCapable, let voiceDestination, let agent, agent.name == transcriptSeenAgent,
               ChatPreference.isAgy(agent.agent), client.isSSHMachine,
               agent.machineID == nil, PaneInputChannel.canStream(pane: paneID) else { return nil }
         return VoiceCallTarget(destination: voiceDestination, client: client, agent: agent, model: chatModel)
@@ -6483,6 +6485,7 @@ struct TerminalPaneContent: View {
                 let capabilities = try await client.knownCapabilities()
                 transcriptCapable = capabilities?.agentTranscript ?? false
                 transcriptAgyCapable = capabilities?.transcriptAgy ?? false
+                voiceCallCapable = capabilities?.voiceCall ?? false
             } catch {}
             capabilitiesResolved = true
         }

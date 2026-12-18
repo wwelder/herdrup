@@ -154,4 +154,12 @@ final class VoiceCallTests: XCTestCase {
             }
         }
     }
+
+    /// The call button needs `voice_call` (wwelder/herdr#40); older servers decode false.
+    func testVoiceCallCapabilityDecodesAndDefaultsOff() throws {
+        let on = try JSONDecoder().decode(ServerCapabilities.self, from: Data(#"{"voice_call":true}"#.utf8))
+        XCTAssertTrue(on.voiceCall)
+        let old = try JSONDecoder().decode(ServerCapabilities.self, from: Data("{}".utf8))
+        XCTAssertFalse(old.voiceCall)
+    }
 }

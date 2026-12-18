@@ -1212,6 +1212,9 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
     /// Agent kinds that `agent.prompt_into_empty_box` supports on this server
     /// (e.g. `["claude", "codex", "agy"]`).
     public let agentPromptIntoEmptyBoxAgents: [String]
+    /// `voice.call.start` / `stop` / `status` and `herdr voice-attach` exist: live two-way
+    /// voice calls with an agy agent (wwelder/herdr#40). False hides the call button.
+    public let voiceCall: Bool
 
     enum CodingKeys: String, CodingKey {
         case liveHandoff = "live_handoff"
@@ -1231,6 +1234,7 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         case serverUpdate = "server_update"
         case agentPromptIntoEmptyBox = "agent_prompt_into_empty_box"
         case agentPromptIntoEmptyBoxAgents = "agent_prompt_into_empty_box_agents"
+        case voiceCall = "voice_call"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1255,6 +1259,7 @@ public struct ServerCapabilities: Decodable, Equatable, Sendable {
         serverUpdate = try c.decodeIfPresent(Bool.self, forKey: .serverUpdate) ?? false
         agentPromptIntoEmptyBox = try c.decodeIfPresent(Bool.self, forKey: .agentPromptIntoEmptyBox) ?? false
         agentPromptIntoEmptyBoxAgents = try c.decodeIfPresent([String].self, forKey: .agentPromptIntoEmptyBoxAgents) ?? []
+        voiceCall = try c.decodeIfPresent(Bool.self, forKey: .voiceCall) ?? false
     }
 
     /// True when the server advertises `agent.prompt_into_empty_box` and lists `agentKind`
