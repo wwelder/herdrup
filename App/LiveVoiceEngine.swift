@@ -33,16 +33,10 @@ final class LiveVoiceEngine {
     func start(channel: VoiceCallChannel) throws {
         self.channel = channel
         observeSession()
-        try prepare()
+        try prepare(initial: true)
     }
 
-    /// Mute the source synchronously. A tap callback can arrive long after
-    /// the input was captured, even after the user has unmuted again.
-    func setMuted(_ muted: Bool) {
-        engine?.inputNode.isVoiceProcessingInputMuted = muted
-    }
-
-    private func prepare() throws {
+    private func prepare(initial: Bool = false) throws {
         guard let channel, !interrupted else { return }
         tearDownGraph()
         let session = AVAudioSession.sharedInstance()
@@ -79,6 +73,10 @@ final class LiveVoiceEngine {
 
         let (audio, sink) = AsyncStream<VoiceCallMicrophone.Chunk>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let tap = CallInputTap(converter: converter, microphone: channel.microphone, sink: sink)
+        // Only an active, attached call without user mute or hold can capture
+        // audible input. Delayed callbacks from closed intervals carry silence.
+        // Pre-mute speech delivered after a quick unmute is intentional speech
+        // captured with the mic open. Generations still discard queued PCM.
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
                          format: inputFormat) { buffer, _ in
             tap.append(buffer, level: inputLevel)
@@ -90,9 +88,13 @@ final class LiveVoiceEngine {
             }
         }
         engine.prepare()
-        // Every rebuild has a new voice processing unit, including on resume.
-        input.isVoiceProcessingInputMuted = channel.microphone.localMuteIntent
+        // Start the call silent even if the matching S arrived during setup.
+        // Rebuilds apply the current policy to the new unit before it starts.
+        let source = CallInputSource(input)
+        if initial { input.isVoiceProcessingInputMuted = true }
+        else { channel.microphone.bindSource { source.apply($0) } }
         try engine.start()
+        if initial { channel.microphone.bindSource { source.apply($0) } }
         updateRoute()
     }
 
@@ -148,6 +150,7 @@ final class LiveVoiceEngine {
 
     func stop() {
         guard channel != nil else { return }
+        channel?.microphone.endCapture()
         stopObserving()
         tearDownGraph()
         channel = nil
@@ -169,7 +172,6 @@ final class LiveVoiceEngine {
 
     private func stopCapture() {
         guard let micWriter else { return }
-        setMuted(true)
         channel?.microphone.resetInput()
         micWriter.cancel()
         self.micWriter = nil
@@ -250,6 +252,18 @@ final class LiveVoiceEngine {
         } catch {
             onFailure?("Couldn't resume call audio. Check the microphone and audio output.")
         }
+    }
+}
+
+/// The channel serializes these writes with tap retirement. No hop to the
+/// main actor on link loss, and no retained node -> tap -> microphone cycle.
+private final class CallInputSource: @unchecked Sendable {
+    private weak var input: AVAudioInputNode?
+
+    init(_ input: AVAudioInputNode) { self.input = input }
+
+    func apply(_ policy: VoiceCaptureSourcePolicy) {
+        input?.isVoiceProcessingInputMuted = policy.sourceMuted
     }
 }
 

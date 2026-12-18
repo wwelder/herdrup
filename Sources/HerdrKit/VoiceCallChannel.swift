@@ -62,7 +62,7 @@ public actor VoiceCallChannel {
     }
 
     deinit {
-        microphone.setChannelReady(false)
+        microphone.endCapture()
         stdin?.finish()
         runner?.cancel()
         heartbeat?.cancel()
@@ -88,6 +88,11 @@ public actor VoiceCallChannel {
 
     public nonisolated func mute() { setMute(true) }
     public nonisolated func unmute() { setMute(false) }
+
+    public nonisolated func setInterruptionHold(_ held: Bool) {
+        microphone.setHold(held)
+        Task { await reconcileMute() }
+    }
 
     // Close synchronously on the caller's thread. Never replay a captured
     // Boolean in a task that could run after a later toggle.
@@ -115,7 +120,7 @@ public actor VoiceCallChannel {
     public func hangup() {
         guard !ended, !hangingUp else { return }
         hangingUp = true
-        microphone.setChannelReady(false)
+        microphone.endCapture()
         guard attached else { return finish("hangup") }
         control("hangup")
         guard !ended else { return }
@@ -235,6 +240,9 @@ public actor VoiceCallChannel {
                     guard status.callID == callID else { return finish("error:wrong call") }
                     if status.state == .ended { return finish(status.reason, hostEnded: true) }
                     guard !hangingUp else { continue }
+                    guard status.v == 1, status.state != .unknown, status.state != .reconnecting else {
+                        return lost(current)
+                    }
                     lastState = .now
                     if !attached {
                         attached = true
@@ -305,6 +313,7 @@ public actor VoiceCallChannel {
     private func finish(_ reason: String?, hostEnded: Bool = false) {
         guard !ended else { return }
         ended = true
+        microphone.endCapture()
         disconnect()
         deadline?.cancel()
         deadline = nil

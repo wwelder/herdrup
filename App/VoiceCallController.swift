@@ -192,13 +192,11 @@ final class VoiceCallController {
     private func hold(_ value: Bool) {
         guard held != value else { return }
         held = value
-        if !muted { applyMute() }
+        channel?.setInterruptionHold(value)
     }
 
     private func applyMute() {
-        let off = muted || held
-        engine.setMuted(off)
-        if off { channel?.mute() } else { channel?.unmute() }
+        if muted { channel?.mute() } else { channel?.unmute() }
     }
 
     /// Gram uses a FleetClients connection independent of the Agents transport.

@@ -145,6 +145,76 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(last, "hangup")
     }
 
+    func testSourcePolicyOnlyOpensOneOfSixteenCombinations() {
+        for bits in 0..<16 {
+            let policy = VoiceCaptureSourcePolicy(attached: bits & 1 != 0, userMuted: bits & 2 != 0,
+                                                  interruptionHold: bits & 4 != 0, callActive: bits & 8 != 0)
+            XCTAssertEqual(policy.sourceMuted, bits != 9, "policy: \(policy)")
+        }
+    }
+
+    private final class Source: @unchecked Sendable {
+        private let lock = NSLock()
+        private var writes: [Bool] = []
+        var muted: Bool? { lock.withLock { writes.last } }
+        func apply(_ policy: VoiceCaptureSourcePolicy) {
+            lock.withLock { writes.append(policy.sourceMuted) }
+        }
+    }
+
+    func testSourceFollowsHoldRebuildAndPermanentEndSynchronously() throws {
+        let channel = VoiceCallChannel(callID: "id", version: "2",
+            openLink: { _ in throw TransportError.closedBeforeResponse }, stop: {})
+        let mic = channel.microphone
+        let first = Source()
+        mic.bindSource { first.apply($0) }
+        XCTAssertEqual(first.muted, true)
+        mic.setChannelReady(true)
+        XCTAssertEqual(first.muted, false)
+        let before = try XCTUnwrap(mic.captureGeneration)
+        channel.setInterruptionHold(true)
+        XCTAssertEqual(first.muted, true)
+        channel.mute()
+        channel.setInterruptionHold(false)
+        XCTAssertEqual(first.muted, true)
+        channel.unmute()
+        XCTAssertEqual(first.muted, false)
+        XCTAssertNotEqual(mic.captureGeneration, before)
+        mic.resetInput()
+        XCTAssertEqual(first.muted, true)
+        let replacement = Source()
+        mic.bindSource { replacement.apply($0) }
+        XCTAssertEqual(replacement.muted, false)
+        mic.endCapture()
+        mic.setChannelReady(false)
+        mic.setChannelReady(true)
+        channel.unmute()
+        XCTAssertNil(mic.captureGeneration)
+        XCTAssertEqual(replacement.muted, true)
+        XCTAssertEqual(first.muted, true)
+    }
+
+    func testSourceClosesOnLossBeforeAConsumerDrainsEvents() async {
+        let source = Source()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: { path in
+            XCTAssertEqual(source.muted, true)
+            return Link { _, output in
+                await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                XCTAssertEqual(source.muted, false)
+                if path == .dedicated {
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                    XCTAssertEqual(source.muted, true)
+                }
+            }
+        }, stop: { XCTFail("Unexpected stop") })
+        channel.microphone.bindSource { source.apply($0) }
+        await channel.start()
+        var last: VoiceCallChannel.Event?
+        for await event in channel.events { last = event }
+        XCTAssertEqual(last, .ended("hangup"))
+        XCTAssertEqual(source.muted, true)
+    }
+
     func testLocalMuteClosesCaptureBeforeChannelProcessesControl() throws {
         let mic = VoiceCallMicrophone()
         mic.setChannelReady(true)
