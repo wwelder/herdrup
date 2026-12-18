@@ -114,10 +114,53 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(last, "hangup")
     }
 
+    func testSlowOpenDoesNotConsumeLiveHeartbeat() async {
+        var timings = fast
+        timings.silence = .milliseconds(45)
+        timings.setup = .milliseconds(500)
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+            Link { _, output in
+                try await Task.sleep(for: .milliseconds(120))
+                let bytes = try Self.state("listening") + Self.state("ended")
+                await output(.stdout(ByteBuffer(bytes: bytes)))
+            }
+        }, stop: { XCTFail("Host ended the call") })
+        await channel.start()
+        var phases: [VoiceCallPhase] = []
+        for await event in channel.events {
+            if case .state(let state) = event { phases.append(state.state) }
+        }
+        XCTAssertEqual(phases, [.listening])
+    }
+
+    func testFirstByteStartsSilenceTimeoutBeforeCompleteState() async {
+        var timings = fast
+        timings.silence = .milliseconds(45)
+        timings.grace = .milliseconds(600)
+        let count = Recorder()
+        let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
+            let attempt = count.increment()
+            return Link { stdin, output in
+                if attempt == 1 {
+                    await output(.stdout(ByteBuffer(bytes: [0x53])))
+                    for await _ in stdin {}
+                } else {
+                    await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
+                }
+            }
+        }, stop: { XCTFail("Host ended the call") })
+        await channel.start()
+        var last: String?
+        for await event in channel.events {
+            if case .ended(let reason) = event { last = reason }
+        }
+        XCTAssertEqual(last, "hangup")
+    }
+
     func testDeadlineIncludesSilentLinksAndBackoff() async {
         var timings = fast
         timings.grace = .milliseconds(180)
-        timings.silence = .milliseconds(30)
+        timings.setup = .milliseconds(30)
         let channel = VoiceCallChannel(callID: "id", version: "2", timings: timings, openLink: {
             Link { stdin, _ in for await _ in stdin {} }
         }, stop: {})
@@ -217,13 +260,37 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(last, "hangup")
     }
 
-    func testProtocolErrorClosesTheLink() async {
-        let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
-            Link { _, output in await output(.stdout(ByteBuffer(bytes: [0x41, 1, 0, 16, 0]))) }
-        }, stop: {})
-        await channel.start()
-        var events: [VoiceCallChannel.Event] = []
-        for await event in channel.events { events.append(event) }
-        XCTAssertEqual(events, [.ended("error:invalid voice frame")])
+    func testProtocolErrorsStopOriginalCallEvenDuringHangup() async throws {
+        let wrongID = Data(#"{"v":1,"call_id":"other","state":"ended"}"#.utf8)
+        let cases = [
+            (Data([0x41, 1, 0, 16, 0]), "error:invalid voice frame"),
+            (try VoiceCallFrame(kind: .state, payload: wrongID).encoded(), "error:wrong call"),
+            (try VoiceCallFrame(kind: .mic, payload: Data()).encoded(), "error:unexpected voice frame"),
+            (try VoiceCallFrame(kind: .control, payload: Data()).encoded(), "error:unexpected voice frame")
+        ]
+        for (index, pair) in cases.enumerated() {
+            let (bytes, reason) = pair
+            let stopped = expectation(description: "stop RPC \(index)")
+            stopped.assertForOverFulfill = true
+            let channel = VoiceCallChannel(callID: "id", version: "2", timings: fast, openLink: {
+                Link { stdin, output in
+                    if index == 0 {
+                        var input = stdin.makeAsyncIterator()
+                        _ = await input.next() // hello
+                        await output(.stdout(ByteBuffer(bytes: try Self.state("listening"))))
+                        _ = await input.next() // hangup
+                    }
+                    await output(.stdout(ByteBuffer(bytes: bytes)))
+                }
+            }, stop: { stopped.fulfill() })
+            await channel.start()
+            var endings: [String?] = []
+            for await event in channel.events {
+                if case .state = event { await channel.hangup() }
+                if case .ended(let value) = event { endings.append(value) }
+            }
+            XCTAssertEqual(endings, [reason])
+            await fulfillment(of: [stopped], timeout: 1)
+        }
     }
 }

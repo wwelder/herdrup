@@ -20,6 +20,7 @@ public actor VoiceCallChannel {
     private let timings: Timings
 
     struct Timings: Sendable {
+        var setup: Duration = .seconds(15)
         var ping: Duration = .seconds(2)
         var silence: Duration = .seconds(6)
         var initialRetry: Duration = .milliseconds(500)
@@ -34,7 +35,7 @@ public actor VoiceCallChannel {
     private var decoder = VoiceCallFrame.Decoder()
     private var generation = 0
     private var retry: Duration
-    private var lastState = ContinuousClock.now
+    private var lastState: ContinuousClock.Instant?
     private var attached = false
     private var muted = false
     private var pendingMute: Bool?
@@ -93,7 +94,7 @@ public actor VoiceCallChannel {
     public func hangup() {
         guard !ended, !hangingUp else { return }
         hangingUp = true
-        guard attached else { return stopViaAPI() }
+        guard attached else { return finish("hangup") }
         control("hangup")
         guard !ended else { return }
         heartbeat?.cancel()
@@ -101,14 +102,8 @@ public actor VoiceCallChannel {
         // after End. Keep this actor alive until the acknowledgement or timeout.
         heartbeat = Task {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            stopViaAPI()
+            finish("hangup")
         }
-    }
-
-    private func stopViaAPI() {
-        guard !ended else { return }
-        Task { [stop] in await stop() }
-        finish("hangup")
     }
 
     private struct Control: Encodable {
@@ -134,7 +129,7 @@ public actor VoiceCallChannel {
         let (stream, sink) = AsyncStream<ByteBuffer>.makeStream(bufferingPolicy: .bufferingOldest(30))
         stdin = sink
         decoder = VoiceCallFrame.Decoder()
-        lastState = .now
+        lastState = nil
         control("hello")
         let link = openLink()
         runner = Task { [weak self] in
@@ -149,6 +144,21 @@ public actor VoiceCallChannel {
             }
             await self?.lost(current)
         }
+        // Opening a dedicated SSH connection can take the full connect
+        // budget. The overall deadline still spans all attempts and backoff.
+        heartbeat = Task { [weak self, timings] in
+            do { try await Task.sleep(for: timings.setup) } catch { return }
+            await self?.setupExpired(current)
+        }
+    }
+
+    private func setupExpired(_ current: Int) {
+        if lastState == nil { lost(current) }
+    }
+
+    private func beginHeartbeat(_ current: Int) {
+        heartbeat?.cancel()
+        lastState = .now
         heartbeat = Task { [weak self, timings] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: timings.ping) } catch { return }
@@ -158,7 +168,7 @@ public actor VoiceCallChannel {
     }
 
     private func ping(_ current: Int) {
-        guard current == generation, !hangingUp else { return }
+        guard current == generation, !hangingUp, let lastState else { return }
         // S arrives every second even in silence. Half-open TCP may never
         // report EOF, including when moving from Wi-Fi to cellular.
         guard lastState.duration(to: .now) < timings.silence else { return lost(current) }
@@ -166,7 +176,10 @@ public actor VoiceCallChannel {
     }
 
     private func receive(_ data: Data, _ current: Int) {
-        guard current == generation, !ended else { return }
+        guard current == generation, !ended, !data.isEmpty else { return }
+        // Even a partial header proves the exec opened. Don't let a peer
+        // trickling partial data extend the state heartbeat.
+        if lastState == nil { beginHeartbeat(current) }
         do {
             for frame in try decoder.append(data) {
                 switch frame.kind {
@@ -175,7 +188,7 @@ public actor VoiceCallChannel {
                 case .state:
                     let status = try JSONDecoder().decode(VoiceCallState.self, from: frame.payload)
                     guard status.callID == callID else { return finish("error:wrong call") }
-                    if status.state == .ended { return finish(status.reason) }
+                    if status.state == .ended { return finish(status.reason, hostEnded: true) }
                     guard !hangingUp else { continue }
                     lastState = .now
                     if let remote = status.muted {
@@ -215,7 +228,7 @@ public actor VoiceCallChannel {
 
     private func lost(_ current: Int) {
         guard current == generation, !ended else { return }
-        if hangingUp { return stopViaAPI() }
+        if hangingUp { return finish("hangup") }
         disconnect()
         if deadline == nil { startDeadline() }
         output.yield(.state(VoiceCallState(v: 1, callID: callID, paneID: nil, agent: nil,
@@ -243,12 +256,15 @@ public actor VoiceCallChannel {
         if !Task.isCancelled, !attached { finish("connection_lost") }
     }
 
-    private func finish(_ reason: String?) {
+    private func finish(_ reason: String?, hostEnded: Bool = false) {
         guard !ended else { return }
         ended = true
         disconnect()
         deadline?.cancel()
         deadline = nil
+        // Only an ended state for our call ID confirms termination. This
+        // also covers protocol errors while waiting for a hangup ack.
+        if !hostEnded { Task { [stop] in await stop() } }
         output.yield(.ended(reason))
         output.finish()
     }
