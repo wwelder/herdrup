@@ -219,8 +219,8 @@ final class LiveVoiceEngine {
                 resume()
             }
         case AVAudioSession.mediaServicesWereResetNotification:
-            // Discard and rebuild every AV object after a media server restart.
-            interrupted = false
+            // A reset doesn't end an interruption. In that case the graph
+            // was already discarded and the interruption end will rebuild it.
             resume()
         default:
             if note.name == .AVAudioEngineConfigurationChange {
