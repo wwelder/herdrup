@@ -81,6 +81,9 @@ final class VoiceCallController {
     // matching page until cleanup, even if a different call is now active.
     private final class Call {
         var target: VoiceCallTarget?
+        // Returning to the same page cannot revive a pending start after
+        // the page went away. An established call survives tab changes.
+        var lostSelection = false
         init(_ target: VoiceCallTarget) { self.target = target }
     }
 
@@ -110,6 +113,10 @@ final class VoiceCallController {
         Task { await connect(target, token: token) }
     }
 
+    private func canConnect(_ token: Call, to identity: VoiceCallIdentity) -> Bool {
+        session === token && !token.lostSelection && selected == identity
+    }
+
     private func connect(_ target: VoiceCallTarget, token: Call) async {
         guard session === token else { return }
         let allowed = await LiveVoiceEngine.permission()
@@ -119,7 +126,7 @@ final class VoiceCallController {
         let client = target.client
         let identity = target.identity
         let changed = "The orchestrator changed. Choose it again to start a call."
-        guard selected == identity else { return finish(changed) }
+        guard canConnect(token, to: identity) else { return finish(changed) }
         let call: VoiceCallStart
         let previousTimestamp: UInt64?
         do {
@@ -127,7 +134,7 @@ final class VoiceCallController {
             // and pane again on the original session before starting the host.
             let listing = try await client.agentListing()
             guard session === token else { return }
-            guard selected == identity, listing.agents.contains(where: {
+            guard canConnect(token, to: identity), listing.agents.contains(where: {
                 identity.matches(agent: $0.name, paneID: $0.paneID) && $0.archived == nil &&
                     $0.machineID == nil && AgentChatSupport.isAgy($0.agent)
             }) else { return finish(changed) }
@@ -146,7 +153,7 @@ final class VoiceCallController {
         }
         // End can win while permission, start, or the SSH open is outstanding.
         let matches = identity.matches(agent: call.agent, paneID: call.paneID)
-        guard session === token, selected == identity, matches else {
+        guard canConnect(token, to: identity), matches else {
             if session === token { finish(changed) }
             await stopUnattached(call.callID, client: client, refresh: matches ? token.target : nil)
             return
@@ -162,7 +169,9 @@ final class VoiceCallController {
             await stopUnattached(call.callID, client: client, refresh: token.target)
             return
         }
-        guard session === token, selected == identity else {
+        // Last suspension before opening the mic. A disappearing Gram tab
+        // invalidates this start even if its exact pane has since remounted.
+        guard canConnect(token, to: identity) else {
             if session === token { finish(changed) }
             await complete(link, refresh: token.target)
             return
@@ -287,6 +296,11 @@ final class VoiceCallController {
         return target?.identity == page.identity
     }
 
+    var selectedTarget: VoiceCallTarget? {
+        guard let target, selected == target.identity else { return nil }
+        return target
+    }
+
     func canType(on page: VoiceCallTarget?) -> Bool {
         owns(page) && selected == page?.identity
     }
@@ -301,6 +315,7 @@ final class VoiceCallController {
     /// that model, and only for the exact pane the call is attached to.
     func adopt(_ page: VoiceCallTarget?) {
         selected = page?.identity
+        if channel == nil, phase == .starting, !owns(page) { session?.lostSelection = true }
         guard let page, owns(page), page.model !== target?.model else { return }
         session?.target = page
     }

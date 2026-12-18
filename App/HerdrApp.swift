@@ -2582,7 +2582,7 @@ struct TerminalHomeView: View {
                 // No transition: a sliding rail animates the detail column's width, and
                 // every intermediate width reflows the live terminal (see `toggleSidebar`).
                 if columnVisibility == .detailOnly { sidebarRail }
-                detailColumn
+                detailColumn.modifier(voiceCallLayout)
             }
             // A floor under the detail column, so a window just wider than two columns keeps
             // them side by side. Without it the split's automatic minimum for the detail does
@@ -2822,7 +2822,21 @@ struct TerminalHomeView: View {
     private static let sidebarTabBarMaxWidth: CGFloat = DesignTokens.Size.tabBarMaxWidth
 
     private func select(_ tab: HomeTab) {
+        // This also covers notification taps and fronting a terminal before
+        // SwiftUI delivers the outgoing tab's disappearance.
+        if selectedTab == .gram, tab != .gram { VoiceCallController.shared.adopt(nil) }
         selectedTab = tab
+    }
+
+    private var voiceCallLayout: VoiceCallLayout {
+        let gramVisible = selectedTab == .gram && (hSizeClass == .regular || frontID == nil)
+        return VoiceCallLayout(gramVisible: gramVisible) {
+            if let destination = VoiceCallController.shared.destination {
+                OrchestratorTabsStore.shared.selectCallDestination(destination)
+            }
+            if hSizeClass != .regular { frontID = nil }
+            select(.gram)
+        }
     }
 
     /// Whether the sidebar column shows. Every section, Gram included (its column lists the
@@ -3164,6 +3178,7 @@ struct TerminalHomeView: View {
                 // `frontID != nil` only flips on the list<->terminal open/close.
                 .animation(.easeOut(duration: 0.26), value: frontID != nil)
             }
+            .modifier(voiceCallLayout)
             }
         }
         #if DEBUG
@@ -6463,7 +6478,7 @@ struct TerminalPaneContent: View {
             if expanded { replyFocused = false; terminalInputFocused = false }
         }
         .onChange(of: VoiceCallController.shared.focusRequest) { _, _ in
-            guard isForeground, ownsCall else { return }
+            guard isForeground, VoiceCallController.shared.canType(on: liveCallTarget) else { return }
             if findOpen { toggleFind() }
             terminalInputFocused = false
             replyFocused = true

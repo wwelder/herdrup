@@ -72,6 +72,26 @@ final class VoiceCallControllerTests: XCTestCase {
         XCTAssertFalse(call.showingPanel)
     }
 
+    func testLeavingGramClearsTypeTargetButKeepsOwnerControls() {
+        let call = VoiceCallController()
+        let original = page()
+        call.start(original, name: "Demo")
+        XCTAssertEqual(call.selectedTarget, original)
+        call.adopt(nil)
+        XCTAssertNil(call.selectedTarget)
+        XCTAssertTrue(call.active)
+        call.expanded = false
+        call.toggleMute()
+        XCTAssertTrue(call.muted)
+        call.expanded = true
+        call.type(on: original)
+        XCTAssertTrue(call.showingPanel)
+        XCTAssertEqual(call.focusRequest, 0)
+        call.hangup()
+        XCTAssertFalse(call.active)
+        XCTAssertEqual(call.notice, "Call ended")
+    }
+
     func testVoiceIdentityFollowsHarnessChangesOnTheSamePane() throws {
         let client = page().client
         func decode<T: Decodable>(_ json: String) throws -> T {

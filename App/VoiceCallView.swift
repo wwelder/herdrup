@@ -2,16 +2,15 @@ import AVKit
 import HerdrKit
 import SwiftUI
 
-/// Gram keeps its conversation mounted while presenting either form of the call.
+/// Mounted above the owner's tabs and fronted terminals in either layout.
+/// Only the Type action depends on a visible, matching Gram conversation.
 struct VoiceCallLayout: ViewModifier {
-    let isActive: Bool
-    let target: VoiceCallTarget?
+    let gramVisible: Bool
+    let returnToGram: () -> Void
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var focusAfterDismiss = false
     private var call: VoiceCallController { .shared }
-    // A tab edit or a replaced pane can remove the composer mid-call.
-    // The panel and its audio controls belong to the call itself.
-    private var showing: Bool { isActive && call.showingPanel }
+    private var target: VoiceCallTarget? { gramVisible ? call.selectedTarget : nil }
 
     /// A Mac or regular-width device can still have a 320 pt detail column.
     /// Leave 360 pt for chat and 8 pt for the inspector's trailing padding.
@@ -25,10 +24,18 @@ struct VoiceCallLayout: ViewModifier {
         GeometryReader { bounds in
             let regular = ProcessInfo.processInfo.isOnMac || sizeClass == .regular
             let width = Self.inspectorWidth(available: bounds.size.width, regular: regular)
-            let showSheet = showing && width == nil
+            let showSheet = call.showingPanel && width == nil
             HStack(spacing: 0) {
-                content.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                if let width, showing {
+                VStack(spacing: 0) {
+                    if call.active, !call.expanded, target == nil {
+                        returnBanner
+                    }
+                    content.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay(alignment: .top) {
+                            if !showSheet { notice }
+                        }
+                }
+                if let width, call.showingPanel {
                     VoiceCallPanel(inspector: true, target: target) { call.type(on: target) }
                         .frame(width: width)
                         .clipShape(RoundedRectangle(cornerRadius: 22))
@@ -48,25 +55,68 @@ struct VoiceCallLayout: ViewModifier {
                     focusAfterDismiss = true
                     call.expanded = false
                 }
+                .overlay(alignment: .top) { notice }
                 .presentationDetents([.fraction(0.45)])
                 .presentationCornerRadius(40)
                 .presentationDragIndicator(.hidden)
                 .presentationBackground(Palette.surface)
             }
         }
-        .overlay(alignment: .top) {
-            if let message = call.notice {
-                Text(verbatim: message)
-                    .font(Typography.app(14, .medium))
-                    .foregroundStyle(Palette.text)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 18))
-                    .shadow(color: Palette.groundMachine.opacity(0.6), radius: 10, y: 4)
-                    .padding(12)
-                    .allowsHitTesting(false)
-                    .accessibilityIdentifier("gram-call-notice")
+    }
+
+    private var returnBanner: some View {
+        let off = call.muted || call.engine.interrupted
+        return HStack(spacing: 4) {
+            Button {
+                returnToGram()
+                call.expanded = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                    Text(call.phase == .starting ? "Calling \(call.name)…" : "In a call with \(call.name)")
+                        .lineLimit(1)
+                    Text("Return").fixedSize()
+                }
+                .font(Typography.app(13, .semibold))
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel("Return to call with \(call.name)")
+            .accessibilityIdentifier("gram-call-return")
+            Button { call.toggleMute() } label: {
+                Image(systemName: off ? "mic.slash.fill" : "mic.fill")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .disabled(call.engine.interrupted || call.phase == .ended)
+            .accessibilityLabel(off ? "Unmute" : "Mute")
+            .accessibilityIdentifier("gram-call-banner-mute")
+            Button { call.hangup() } label: {
+                Image(systemName: "phone.down.fill").foregroundStyle(Palette.died)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("End call")
+            .accessibilityIdentifier("gram-call-banner-end")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.orchestrator)
+        .padding(.leading, 14).padding(.trailing, 4)
+        .background(Palette.orchestrator.opacity(0.1), in: Capsule())
+        .padding(.horizontal, 12).padding(.vertical, 4)
+        .background(Palette.groundMachine)
+    }
+
+    @ViewBuilder private var notice: some View {
+        if let message = call.notice {
+            Text(verbatim: message)
+                .font(Typography.app(14, .medium))
+                .foregroundStyle(Palette.text)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: Palette.groundMachine.opacity(0.6), radius: 10, y: 4)
+                .padding(12)
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("gram-call-notice")
         }
     }
 }

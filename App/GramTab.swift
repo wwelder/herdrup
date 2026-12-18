@@ -169,6 +169,20 @@ final class OrchestratorTabsStore: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.cacheKey)
     }
 
+    /// Return can be pressed while Gram is unmounted. Restore the listed
+    /// destination when it still exists. The call panel works without it.
+    func selectCallDestination(_ destination: String) {
+        let hosts = SavedHostsStore.shared.hosts
+        let gram = UserDefaults.standard.string(forKey: OrchestratorPreference.machineKey)
+        guard let machine = hosts.first(where: { $0.id.uuidString == gram }) else { return }
+        for tab in tabs(for: machine.connectionKey) {
+            guard let host = Self.machine(for: tab, gramMachine: machine, in: hosts),
+                  host.connectionKey + "/" + tab.agentName == destination else { continue }
+            UserDefaults.standard.set(tab.name, forKey: OrchestratorPreference.selectedTabKey)
+            return
+        }
+    }
+
     /// The saved machine a tab names exactly (`MachineName.pick`), when exactly one does; the
     /// Gram machine when the tab names none.
     static func machine(for tab: OrchestratorTab, gramMachine: SavedHost, in hosts: [SavedHost]) -> SavedHost? {
@@ -199,11 +213,12 @@ struct GramTab: View {
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
     /// The pages opened since Gram's machine was picked, by destination.
     @State private var opened: [String] = []
+    @State private var mounted = false
     @State private var callTarget: VoiceCallTarget?
     private var call: VoiceCallController { .shared }
     private var shownKey: String? { (try? current?.get())?.key }
     private var shownTarget: VoiceCallTarget? {
-        guard callTarget?.identity.destination == shownKey else { return nil }
+        guard mounted, isActive, callTarget?.identity.destination == shownKey else { return nil }
         return callTarget
     }
 
@@ -266,7 +281,6 @@ struct GramTab: View {
                         .padding(.bottom, 6)
                 }
             }
-            if call.active, !call.owns(shownTarget) { returnToCall }
             if let problem = store.problem(for: machine?.connectionKey ?? "") {
                 Text(verbatim: problem)
                     .font(Typography.app(12))
@@ -293,11 +307,15 @@ struct GramTab: View {
             }
         }
         .background(Palette.groundMachine.ignoresSafeArea())
-        .onPreferenceChange(VoiceCallTargetKey.self) { target in
-            callTarget = target
-            call.adopt(target)
+        .onPreferenceChange(VoiceCallTargetKey.self) { callTarget = $0 }
+        .onAppear { mounted = true }
+        .onChange(of: shownTarget) { _, target in
+            if mounted { call.adopt(target) }
         }
-        .modifier(VoiceCallLayout(isActive: isActive, target: shownTarget))
+        .onDisappear {
+            mounted = false
+            call.adopt(nil)
+        }
         .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
         .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
             if let key, !opened.contains(key) { opened.append(key) }
@@ -337,34 +355,6 @@ struct GramTab: View {
         guard let machine, let host = OrchestratorTabsStore.machine(for: tab, gramMachine: machine, in: saved.hosts)
         else { return nil }
         return host.connectionKey + "/" + tab.agentName
-    }
-
-    private var returnToCall: some View {
-        let tab = tabs.first { shownKey != call.destination && key(for: $0) == call.destination }
-        return HStack(spacing: 10) {
-            Button {
-                if let tab { selectedName = tab.name }
-                call.expanded = true
-            } label: {
-                Label("In a call with \(call.name)" + (tab == nil ? "" : " · Return"), systemImage: "waveform")
-                    .font(Typography.app(13, .semibold))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(tab == nil ? "Show call with \(call.name)" : "Return to call with \(call.name)")
-            .accessibilityIdentifier("gram-call-return")
-            Button { call.hangup() } label: {
-                Image(systemName: "phone.down.fill").foregroundStyle(Palette.died)
-                    .frame(width: 40, height: 34).contentShape(Rectangle())
-            }
-            .accessibilityLabel("End call")
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Palette.orchestrator)
-        .padding(.leading, 14).padding(.trailing, 4)
-        .background(Palette.orchestrator.opacity(0.1), in: Capsule())
-        .padding(.horizontal, 12).padding(.bottom, 6)
     }
 
     private var pills: some View {
