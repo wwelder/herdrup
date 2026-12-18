@@ -270,57 +270,77 @@ for node in data.get("testNodes", []):
 # When XCTest lost track of a launch, the simulator's RunningBoard log of the round, for
 # the cause: in main run 50204289206 (iPhoneAgentList) the app ran (spindump) while XCTest
 # saw "does not have a process ID" and later "Failed to get background assertion", and the
-# stuck instance failed every launch for 11 minutes. Evidence only; the failure stands.
+# stuck instance failed every launch for 11 minutes. LOG is the round attempt's test log,
+# RECEIPT the file to write.
 launch_receipt() {
-  local udid="$1" label="$2" since="$3"
-  grep -qE "does not have a process ID|Failed to get background assertion" \
-    "TestReceipts/$label-first.log" 2>/dev/null || return 0
-  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 2m xcrun simctl spawn "$udid" log show --start "$since" --style compact \
-    --predicate 'subsystem == "com.apple.runningboard" OR process == "runningboardd" OR process == "testmanagerd"' \
-    >"TestReceipts/$label-launch.log" 2>&1 || true
-  echo "::warning::$label: XCTest lost track of an app launch; simulator RunningBoard log in TestReceipts/$label-launch.log"
+  local udid="$1" label="$2" since="$3" log="$4" receipt="$5"
+  grep -qE "does not have a process ID|Failed to get background assertion" "$log" 2>/dev/null || return 0
+  if "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 2m xcrun simctl spawn "$udid" log show --start "$since" --style compact \
+      --predicate 'subsystem == "com.apple.runningboard" OR process == "runningboardd" OR process == "testmanagerd"' \
+      >"$receipt" 2>&1; then
+    echo "::warning::$label: XCTest lost track of an app launch; simulator RunningBoard log in $receipt"
+  else
+    echo "::warning::$label: XCTest lost track of an app launch; collecting the simulator RunningBoard log failed or timed out (partial output in $receipt)"
+  fi
 }
 
-# Whether a failed round failed ONLY because XCTest lost track of app launches: at least one
-# failed case says "does not have a process ID" or "Failed to get background assertion",
-# and every failure message of every failed case is one of those, or "Testing was
-# canceled" when the round ran out of its budget (main run 50204289206: the one lost
-# launch cost ~2 min per case until the budget ran out). Any other failure (an assertion,
-# an app crash, a runner error) or an unreadable bundle answers no.
-launch_loss_only() {
-  local bundle="$1" timed_out="$2"
-  xcrun xcresulttool get test-results tests --path "$bundle" 2>/dev/null | python3 -c '
-import json, re, sys
-timed_out = sys.argv[1] == "1"
-try:
-    data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-lost = re.compile(r"Application .* does not have a process ID|Failed to get background assertion for target app")
-seen = False
-def walk(node):
-    global seen
-    if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
-        messages = [c.get("name", "") for c in node.get("children", []) if c.get("nodeType") == "Failure Message"]
-        if not messages:
-            sys.exit(1)
-        for m in messages:
-            if lost.search(m):
-                seen = True
-            elif not (timed_out and m == "Testing was canceled"):
-                sys.exit(1)
-    for child in node.get("children", []):
-        walk(child)
-for node in data.get("testNodes", []):
-    walk(node)
-sys.exit(0 if seen else 1)
-' "$timed_out"
+# One infra retry per shard (orchestrator decision, 2026-12-18): a round whose every failure
+# is XCTest losing the app's launch reruns once on a freshly booted simulator. Eligibility is
+# Tools/ci/launch-loss.py's, fail-closed; never for an assertion failure or an app crash.
+launch_loss_retries_left=1
+# The job's ceiling, to keep a retry inside it: JOB_STARTED (epoch seconds, the workflow's
+# first step) and JOB_TIMEOUT_MINUTES (its timeout-minutes). The steps after this script
+# (screenshots, receipt upload, stop, crash check) keep LAUNCH_LOSS_RESERVE_MINUTES.
+LAUNCH_LOSS_RESERVE_MINUTES=25
+
+# launch_loss_eligible LABEL BUNDLE TIMED_OUT: the classifier's verdict on the attempt's
+# result (its inputs are kept as $LABEL-lostlaunch-{tests,summary}.json).
+launch_loss_eligible() {
+  local label="$1" bundle="$2" timed_out="$3" bundle_id tests summary
+  [ -f "$APP_UNDER_TEST/Info.plist" ] || return 1
+  bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_UNDER_TEST/Info.plist" 2>/dev/null) || return 1
+  [ -n "$bundle_id" ] || return 1
+  tests="TestReceipts/$label-lostlaunch-tests.json"
+  summary="TestReceipts/$label-lostlaunch-summary.json"
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
+    xcrun xcresulttool get test-results tests --path "$bundle" >"$tests" 2>/dev/null || return 1
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 300 \
+    xcrun xcresulttool get test-results summary --path "$bundle" >"$summary" 2>/dev/null || return 1
+  python3 -I Tools/ci/launch-loss.py "$tests" "$summary" "$bundle_id" "$timed_out" | sed "s/^/$label: /"
+  [ "${PIPESTATUS[0]}" -eq 0 ]
+}
+
+# Whether the job has time for one more attempt of a round with BUDGET (e.g. 15m): the round,
+# up to 25 min to reboot, reinstall and rerun failed tests for diagnostics, and the reserve.
+launch_loss_time_left() {
+  local budget="$1" minutes now deadline
+  [[ "$budget" =~ ^[0-9]+m$ ]] || return 1
+  [[ "${JOB_STARTED:-}" =~ ^[0-9]+$ ]] && [[ "${JOB_TIMEOUT_MINUTES:-}" =~ ^[0-9]+$ ]] || return 1
+  minutes=${budget%m}
+  now=$(date +%s)
+  deadline=$((JOB_STARTED + (JOB_TIMEOUT_MINUTES - LAUNCH_LOSS_RESERVE_MINUTES) * 60))
+  [ $((now + (minutes + 25) * 60)) -le "$deadline" ]
+}
+
+# Terminate the app and shut the simulator down; true only when simctl then lists it Shutdown.
+launch_loss_reset() {
+  local udid="$1" bundle_id
+  bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_UNDER_TEST/Info.plist" 2>/dev/null) &&
+    { "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 1m xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true; }
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 2m xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+  "$TIMEOUT_BIN" --signal=TERM --kill-after=5s 30s xcrun simctl list devices 2>/dev/null |
+    grep -F "($udid)" | grep -qF "(Shutdown)"
 }
 
 run_suite() {
   local label="$1" udid="$2" budget="$3"
   shift 3
-  local status=0
+  local status=0 attempt=first
+  [ -n "${LAUNCH_LOSS_RETRIED:-}" ] && attempt=retry
+  # A round its caller set up (desktop references: fresh install, appearance, status bar) or
+  # records on video gets no infra retry: the retry would run without that setup.
+  local retry_ok=1
+  { [ -n "$recorder" ] || [ -n "${NO_LAUNCH_LOSS_RETRY:-}" ] || [ -n "${LAUNCH_LOSS_RETRIED:-}" ]; } && retry_ok=
   # Boot outside the test deadline. Booting during the build was measured to slow both.
   boot_simulator "$udid" "TestReceipts/$label-boot.log" || return 1
   install_app_under_test "$udid" "TestReceipts/$label-install.log" || return 1
@@ -336,38 +356,51 @@ run_suite() {
       -default-test-execution-time-allowance 300 \
       -maximum-test-execution-time-allowance 600 \
       -resultBundlePath "TestReceipts/$label-first.xcresult" \
-      "$@" 2>&1 | tee "TestReceipts/$label-first.log" | xcbeautify || status=$?
+      "$@" 2>&1 | tee "TestReceipts/$label-first.log" | xcbeautify
+  # Each command's status: the infra retry needs to know which one failed.
+  local pipe=("${PIPESTATUS[@]}") one
+  for one in "${pipe[@]}"; do [ "$one" -ne 0 ] && status=$one; done
   # The first case's result and time is the first real XCTest launch after install.
   grep -m1 -E "^Test Case '.*' (passed|failed|skipped) \(" "TestReceipts/$label-first.log" \
     | sed 's/^/first test after install: /' >>"TestReceipts/$label-install.log" || true
   [ "$status" -eq 0 ] && { require_passed_result "TestReceipts/$label-first.xcresult"; return; }
   stop_recording
-  launch_receipt "$udid" "$label" "$started"
+  local receipt="TestReceipts/$label-launch.log"
+  [ "$attempt" = retry ] && receipt="TestReceipts/$label-retry-launch.log"
+  launch_receipt "$udid" "$label" "$started" "TestReceipts/$label-first.log" "$receipt"
   local timed_out=0
   { [ "$status" -eq 124 ] || [ "$status" -eq 130 ]; } && timed_out=1
-  # Orchestrator decision (2026-12-18): one infra retry of the round, ONLY when every failure
-  # is XCTest losing an app launch; never for an assertion failure or an app crash. The
-  # first attempt's log, result and RunningBoard log are kept as $label-lostlaunch*.
-  if [ -z "${LAUNCH_LOSS_RETRIED:-}" ] &&
-      launch_loss_only "TestReceipts/$label-first.xcresult" "$timed_out"; then
-    local bundle_id=
-    [ -f "$APP_UNDER_TEST/Info.plist" ] &&
-      bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_UNDER_TEST/Info.plist" 2>/dev/null)
-    echo "::warning::INFRA RETRY $label: every failure is XCTest losing an app launch; terminating the app, rebooting the simulator and rerunning the round once (first attempt and its RunningBoard log kept as $label-lostlaunch*)"
-    [ -n "${GITHUB_STEP_SUMMARY:-}" ] &&
-      echo "- **Infra retry:** \`$label\` rerun once after XCTest lost an app launch (\`does not have a process ID\` / \`Failed to get background assertion\`); first attempt in \`TestReceipts/$label-lostlaunch.*\`, its RunningBoard log in \`TestReceipts/$label-lostlaunch-runningboard.log\`." >>"$GITHUB_STEP_SUMMARY"
-    mv "TestReceipts/$label-first.log" "TestReceipts/$label-lostlaunch.log"
-    mv "TestReceipts/$label-first.xcresult" "TestReceipts/$label-lostlaunch.xcresult"
-    mv "TestReceipts/$label-launch.log" "TestReceipts/$label-lostlaunch-runningboard.log" 2>/dev/null || true
-    [ -n "$bundle_id" ] &&
-      { "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 1m xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true; }
-    "$TIMEOUT_BIN" --signal=TERM --kill-after=15s 2m xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
-    ready_devices="${ready_devices/ $udid / }"
-    LAUNCH_LOSS_RETRIED=1 run_suite "$label" "$udid" "$budget" "$@"
-    return
+  # The infra retry: only xcodebuild failing its tests (65) or the round's own timeout (124),
+  # with tee and xcbeautify fine; then the classifier, the job's time left, and a simulator
+  # that really shut down. Otherwise the failure stands, below.
+  if [ -n "$retry_ok" ] && [ "$launch_loss_retries_left" -gt 0 ] &&
+      [ "${pipe[1]:-1}" -eq 0 ] && [ "${pipe[2]:-1}" -eq 0 ] &&
+      { [ "${pipe[0]}" -eq 65 ] || [ "${pipe[0]}" -eq 124 ]; } &&
+      launch_loss_eligible "$label" "TestReceipts/$label-first.xcresult" "$([ "${pipe[0]}" -eq 124 ] && echo 1 || echo 0)"; then
+    if ! launch_loss_time_left "$budget"; then
+      echo "::warning::$label: every failure is a lost app launch, but the job has no time left for an infra retry; the failure stands"
+    elif ! launch_loss_reset "$udid"; then
+      echo "::warning::$label: every failure is a lost app launch, but the simulator did not shut down for an infra retry; the failure stands"
+    else
+      launch_loss_retries_left=$((launch_loss_retries_left - 1))
+      ready_devices="${ready_devices/ $udid / }"
+      mv "TestReceipts/$label-first.log" "TestReceipts/$label-lostlaunch.log"
+      mv "TestReceipts/$label-first.xcresult" "TestReceipts/$label-lostlaunch.xcresult"
+      local evidence="the first attempt is in \`TestReceipts/$label-lostlaunch.*\`"
+      [ -s "TestReceipts/$label-launch.log" ] && evidence="$evidence, its RunningBoard log in \`TestReceipts/$label-launch.log\`"
+      echo "::warning::INFRA RETRY $label: every failure is XCTest losing the app's launch; the simulator was shut down and the round reruns once from boot (first attempt kept as $label-lostlaunch.*)"
+      [ -n "${GITHUB_STEP_SUMMARY:-}" ] &&
+        echo "- **Infra retry:** \`$label\` rerun once after XCTest lost the app's launch; $evidence." >>"$GITHUB_STEP_SUMMARY"
+      local retried=0
+      LAUNCH_LOSS_RETRIED=1 run_suite "$label" "$udid" "$budget" "$@" || retried=$?
+      [ -n "${GITHUB_STEP_SUMMARY:-}" ] &&
+        echo "  - its rerun $([ "$retried" -eq 0 ] && echo passed || echo "failed; the round is red")." >>"$GITHUB_STEP_SUMMARY"
+      return "$retried"
+    fi
   fi
   if [ "$timed_out" -eq 1 ]; then
-    # A timeout is a failure on its own evidence; a rerun would spend the budget again.
+    # A timeout is a failure on its own evidence; a rerun would spend the budget again
+    # (the infra retry above is the one exception: a round that only lost app launches).
     echo "::error::$label exceeded its ${budget} budget; see TestReceipts/$label-first.log"
     return 1
   fi
@@ -443,7 +476,7 @@ desktop_reference_round() {
     echo "xcrun simctl status_bar <udid> override ${DESKTOP_REFERENCE_STATUS_BAR[*]}"
     xcrun simctl status_bar "$udid" list
   } | tee "TestReceipts/$label-status-bar.txt"
-  run_suite "$label" "$udid" 15m -only-testing:HerdrUITests/DesktopReferenceShots || status=1
+  NO_LAUNCH_LOSS_RETRY=1 run_suite "$label" "$udid" 15m -only-testing:HerdrUITests/DesktopReferenceShots || status=1
   check_classes_ran "TestReceipts/$label-first.xcresult" DesktopReferenceShots || status=1
   xcrun simctl status_bar "$udid" clear || true
   xcrun simctl ui "$udid" appearance light || true

@@ -265,8 +265,16 @@ searching unrelated labels and values. Focus, input and viewport assertions rema
 
 The four simulator jobs run in parallel. Gram shares the iPhone terminal job; the other
 iPhone job runs font, status-motion and remaining app tests. A failed first run still fails
-its job even if the diagnostic rerun passes; there are no retries, and a build is never
-retried. An exit 0 alone is never a pass: every round, the SwiftTerm one and the optimized
+its job even if the diagnostic rerun passes, and a build is never retried. The one retry is
+for the infrastructure, not the tests: when XCTest loses track of the app's launch (it reports
+`Application '…' does not have a process ID` or `Failed to get background assertion …` while
+the app is running) and that accounts for every failure of a round, the round reruns once on a
+freshly booted simulator. `Tools/ci/launch-loss.py` decides, fail-closed, from the round's
+result bundle (self-check: `Tools/ci/test_launch_loss.py`); any assertion failure, app crash,
+runner error or unreadable result means no retry. It happens at most once per shard, never for
+a round with its own setup or screen recording, and only when the job's remaining time covers
+it; the job summary names it, and the first attempt is kept as `<round>-lostlaunch.*` with the
+simulator's RunningBoard log in `<round>-launch.log`. An exit 0 alone is never a pass: every round, the SwiftTerm one and the optimized
 Settings regression included, also needs a readable result bundle with passed tests and no
 failures (the Settings one: its one test, passed). The job's last step checks for crashes,
 after every test and simulator process has exited and 20 s more: any file newer than the job's
