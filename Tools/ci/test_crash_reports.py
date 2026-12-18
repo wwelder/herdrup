@@ -102,12 +102,15 @@ for path, want in cases.items():
     got, why = cr.classify(path)
     assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
 # Shutdown kills: platform 7, SIGKILL after the SIGTERM timeout, at or after the stop step.
-def killed(app, when, signal="SIGKILL", indicator="XPC_EXIT_REASON_SIGTERM_TIMEOUT", platform=7, device=None):
+def killed(app, when, signal="SIGKILL", indicator="XPC_EXIT_REASON_SIGTERM_TIMEOUT", platform=7, device=None,
+           launched="2026-12-18 07:35:09.2186 +0000"):
     head = {"app_name": app, "platform": platform, "bug_type": "309", "timestamp": when}
     body = {"exception": {"type": "EXC_CRASH", "signal": signal},
             "termination": {"namespace": "LIBXPC", "indicator": indicator, "flags": 6, "code": 4}}
     if device:
         body["coalitionName"] = "com.apple.CoreSimulator.SimDevice." + device
+    if launched:
+        body["procLaunch"] = launched
     return json.dumps(head) + "\n" + json.dumps(body, indent=2) + "\n"
 
 
@@ -148,6 +151,11 @@ mid = {
     report("apsd-7.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone, signal="SIGABRT")): "red",
     host("apsd-8.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone)): "red",
     report("Herdr-4.ips", killed("Herdr", "2026-12-18 08:45:24.00 +0000", device=phone)): "listed",
+    # Launched after the shutdown began (the device booted again): not that shutdown's kill.
+    report("apsd-10.ips", killed("apsd", "2026-12-18 08:46:30.00 +0000", device=phone,
+                                 launched="2026-12-18 08:45:40.0000 +0000")): "red",
+    report("apsd-11.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone, launched=None)): "red",
+    report("apsd-12.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone, launched="soon")): "red",
 }
 cr.SHUTDOWNS = [(phone, began)]
 for path, want in mid.items():

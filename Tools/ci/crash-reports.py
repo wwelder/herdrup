@@ -12,7 +12,8 @@ Fail-closed: a file is only listed when it is
       - timestamped after the stop step started (STOP_STARTED, epoch seconds, that step's
         output; without it, no report is the stop step's kill), or
       - within MID_JOB_WINDOW seconds after ui-shard.sh began a shutdown of the very device
-        it ran on, one simctl reported done (its coalition names the UDID; SHUTDOWNS, the
+        it ran on, one simctl reported done, of a process launched before that shutdown
+        (procLaunch; so not one from a later boot of the device) (its coalition names the UDID; SHUTDOWNS, the
         lines "UDID epoch-seconds" in TestReceipts/simulator-shutdowns.txt; without the
         file, no report is a mid-job kill); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
@@ -122,6 +123,10 @@ def killed_at_shutdown(header, text):
     if not isinstance(body, dict):
         return False
     exception, termination = body.get("exception"), body.get("termination")
+    try:  # a mid-job kill must be of a process already running when the shutdown began
+        launched = datetime.datetime.strptime(body.get("procLaunch"), "%Y-%m-%d %H:%M:%S.%f %z").timestamp()
+    except (TypeError, ValueError):
+        launched = None
     return (isinstance(exception, dict) and isinstance(termination, dict)
             and exception.get("type") == "EXC_CRASH" and exception.get("signal") == "SIGKILL"
             and termination.get("namespace") == "LIBXPC"
@@ -129,6 +134,7 @@ def killed_at_shutdown(header, text):
             and ((STOP_STARTED is not None and when.timestamp() >= STOP_STARTED)
                  or any(body.get("coalitionName") == "com.apple.CoreSimulator.SimDevice." + udid
                         and began <= when.timestamp() <= began + MID_JOB_WINDOW
+                        and launched is not None and launched < began
                         for udid, began in SHUTDOWNS)))
 
 
