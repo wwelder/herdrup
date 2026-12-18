@@ -81,6 +81,22 @@ systemctl --user daemon-reload
 Install it there and remove it from the old one. The app notices on the next dictation: the
 old machine answers "not here" and the search runs again.
 
+## Live calls in Gram
+
+On iPhone, iPad and Mac Catalyst, the green phone beside the speaker starts a two-way
+call with an agy orchestrator when its herdr server supports live calls. Allow microphone
+access when prompted. Tap the call pill or banner to reopen the controls, even if the
+original tab is gone. **Type** needs the original conversation. **End** stops your mic
+immediately. If the app can't confirm hang-up, the call may still be active on the host.
+
+The device uses voice processing for echo cancellation. It sends 16 kHz mono PCM over
+SSH through `herdr voice-attach` to the call host on the orchestrator's machine. That
+host bridges the audio to agy's live mic and speaker. Replies stream back over the same
+link at agy's speaker rate (usually 24 kHz). This path bypasses the dictation and
+read-aloud services. The mic starts muted at the source and opens on attachment.
+Mute, an interruption or loss of the link silences the input. The host supplies silence
+while the app tries to reconnect for up to 30 seconds.
+
 ## Replies read aloud
 
 The speaker over Gram's conversation reads each reply the orchestrator on screen finishes,
@@ -89,7 +105,12 @@ links, up to about two minutes. While it is on, a dictation is sent as soon as t
 so a conversation needs no tap but the mic. (Not with Claude's own voice, above: its words
 go into Claude's prompt, where Return sends them. A stop that is not a tap on the mic, such as
 leaving the page or the time limit, leaves the words in the field.) Replies play through the device's speaker or
-headphones; switching it off stops the one playing.
+headphones. Switching it off stops the one playing.
+
+Starting a [live call](#live-calls-in-gram) drops queued and playing speech, suspends
+the read-aloud listener and disables dictation. The speaker setting stays unchanged. When
+the call ends, Gram starts a new listener if enabled. It skips replies completed during
+the call.
 
 The speech is made on a **speaking host**, found the way the voice host is: the app asks
 every saved machine for `herdrup-speak` and remembers the one that answers
