@@ -112,6 +112,10 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     /// and is never read: a herdr that does not list them shows none.
     public var heldImages: [FeedImage] { images?.images ?? [] }
     fileprivate let images: HeldImages?
+    /// The card's own `history` as its herdr serves it (`FeedCardInfo.history`), each
+    /// well-formed step kept and the rest dropped. Nil from a herdr that predates it.
+    public var steps: [FeedStep]? { history?.items }
+    fileprivate let history: LenientList<FeedStep>?
 
     /// The file as a herdr without receipts lists it.
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
@@ -121,7 +125,8 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
 
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
                 read: Bool? = nil, state: FeedState?, question: FeedQuestion? = nil,
-                receipt: FeedReceipt? = nil, wake: FeedWake? = nil, images: [FeedImage]? = nil) {
+                receipt: FeedReceipt? = nil, wake: FeedWake? = nil, images: [FeedImage]? = nil,
+                steps: [FeedStep]? = nil) {
         self.source = source
         self.id = id
         self.card = card
@@ -133,6 +138,7 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
         self.receipt = receipt
         self.wake = wake
         self.images = images.map(HeldImages.init)
+        self.history = steps.map(LenientList.init)
     }
 }
 
@@ -245,6 +251,20 @@ fileprivate struct HeldImages: Decodable, Sendable, Equatable {
     }
 }
 
+/// A list read item by item: the well-formed ones kept, the rest dropped, never failing the
+/// whole `feed.list`.
+struct LenientList<Item: Decodable & Sendable & Equatable>: Decodable, Sendable, Equatable {
+    let items: [Item]
+    init(_ items: [Item]) { self.items = items }
+    init(from decoder: Decoder) {
+        items = ((try? [Entry](from: decoder)) ?? []).compactMap(\.item)
+    }
+    private struct Entry: Decodable {
+        let item: Item?
+        init(from decoder: Decoder) { item = try? Item(from: decoder) }
+    }
+}
+
 public struct FeedImage: Codable, Sendable, Hashable {
     public let sha256: String
     public let mime: String
@@ -323,6 +343,11 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// The card's images (`FeedImage`); nil for a card without any, and in history saved
     /// before cards had them.
     public var images: [FeedImage]? = nil
+    /// The card's `work` block: the Board's row on the card (`FeedWork`). Nil for a card
+    /// without one, or with one whose state this build does not know.
+    public var work: FeedWork? = nil
+    /// The publisher's account of what happened on the card (`FeedStep`), as listed.
+    public var history: [FeedStep]? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -410,6 +435,8 @@ public enum FeedCards {
             receipt: file.receipt, wake: file.wake, problem: file.error)
         let images = FeedImage.valid(file.heldImages)
         entry.images = images.isEmpty ? nil : images
+        entry.work = card.work?.value?.work
+        entry.history = file.steps.flatMap { $0.isEmpty ? nil : $0 }
         return entry
     }
 
@@ -553,6 +580,7 @@ public enum FeedCards {
         let expires: String?
         let outcome: String?
         let asker: Lenient<FeedAsker>?
+        let work: Lenient<FeedWork.Wire>?
     }
 
     /// A field read when it is well formed and dropped when it is not, so that a card with

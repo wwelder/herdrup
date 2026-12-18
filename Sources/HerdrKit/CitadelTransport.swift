@@ -730,15 +730,6 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
     private static let boardFolder =
         #"PATH=/usr/bin:/bin:$PATH; d="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/board"; "#
 
-    /// Prints the machine's board (`fleet.json`), then, after a line of its own
-    /// (`BoardFiles.separator`), the owner's order (`fleet.order.json`; nothing when there is
-    /// none). Exits 3 on a machine without a board, 4 when a file that is there cannot be
-    /// read. Like every command here it is fixed, and `isShellLiteral`, so the account's
-    /// shell hands it to `/bin/sh` unchanged.
-    static let boardReadCommand = "/bin/sh -c '" + boardFolder
-        + #"[ -f "$d/fleet.json" ] || exit 3; cat "$d/fleet.json" || exit 4; echo; echo \#(BoardFiles.separator); "#
-        + #"if [ -f "$d/fleet.order.json" ]; then cat "$d/fleet.order.json" || exit 4; fi; exit 0'"#
-
     /// Replaces the owner's order with `order`, whole and at once: written beside it under a
     /// hidden name, readable by the owner alone, then renamed over it, so the script that
     /// reads it never sees half of one. base64, so no byte of it needs quoting. Nothing is
@@ -755,30 +746,9 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return command
     }
 
-    /// What `boardReadCommand` prints here (`BoardFiles.parse`), or nil on a machine without
-    /// a board.
-    public func boardFiles() async throws -> Data? {
-        let output = try await backend.execute(Self.boardReadCommand)
-        var stdout = Data()
-        do {
-            for try await chunk in output {
-                if case .stdout(let bytes) = chunk {
-                    stdout.append(contentsOf: bytes.readableBytesView)
-                    guard stdout.count <= 1024 * 1024 else {
-                        throw TransportError.machineCommandFailed(stderr: "The board is too large to read")
-                    }
-                }
-            }
-        } catch let failure as RemoteExitError {
-            if failure.remoteExitCode == 3 { return nil }
-            throw TransportError.machineCommandFailed(stderr: "The board could not be read (exit \(failure.remoteExitCode))")
-        }
-        return stdout
-    }
-
     /// Prints the Gram machine's list of orchestrator tabs (`gram-tabs.json` in herdr's config
     /// folder, `OrchestratorTab.parse`). Exits 3 on a machine without one, 4 when it cannot
-    /// be read. Fixed and `isShellLiteral`, like the board's read.
+    /// be read. Fixed and `isShellLiteral`, like every command here.
     static let gramTabsReadCommand = "/bin/sh -c '"
         + #"PATH=/usr/bin:/bin:$PATH; f="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/gram-tabs.json"; "#
         + #"[ -f "$f" ] || exit 3; cat "$f" || exit 4'"#
