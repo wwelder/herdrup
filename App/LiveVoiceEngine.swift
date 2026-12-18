@@ -326,8 +326,10 @@ final class LiveVoiceEngine {
             // Don't lose a real hardware stop during startup. Check again
             // after our own notifications have settled, without muting.
             guard now < quietUntil else { return }
-            // Our own speaker override is not evidence of a device switch.
-            if reason == .override { check = .routeConfigurationChange }
+            // Discard every reason from our own configuration window.
+            // Otherwise an earlier availability notification can make a
+            // subsequent speaker override look like a user device switch.
+            check = .routeConfigurationChange
         }
         if recovery != nil {
             if check == nil || (pendingRoute != nil && check?.deviceSwitch == true) {
