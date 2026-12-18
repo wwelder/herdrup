@@ -89,7 +89,7 @@ a Mac's signed-in Xcode account (`-allowProvisioningUpdates`) and exports/upload
 that same account (no API key). Use it only when building on a Mac without the CI; it is
 independent of the CI's `Distribution` config. `TESTFLIGHT_UPLOAD=1 scripts/testflight.sh`
 uploads; a plain run is a signing dry-run. After a successful upload the script deletes
-the archive, the export and its isolated `build/dd-release` DerivedData; a failed upload
+the archive, the export and its isolated `build/dd-release-<platform>` DerivedData; a failed upload
 keeps them for a retry.
 
 ## What the owner set up (one-time)
