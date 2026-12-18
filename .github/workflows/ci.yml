@@ -396,7 +396,8 @@ jobs:
         # Tools/ci/crash-reports.py sorts the runner's files, fail-closed, and is the list:
         # only crashes of the iOS simulator system daemons it names, simulator processes the
         # stop step's shutdown killed (SIGKILL after the SIGTERM timeout, after the step's
-        # steps.stop.outputs.started), and three host kinds that are not crashes (.diag resource
+        # steps.stop.outputs.started, or in the 5 minutes after a mid-job shutdown of that
+        # device that ui-shard.sh recorded in TestReceipts/simulator-shutdowns.txt), and three host kinds that are not crashes (.diag resource
         # reports, ExcUserFault reports whose process was not terminated, JetsamEvent
         # memory-pressure reports) are listed by name in the job summary instead of red;
         # anything else is red. Every
@@ -439,7 +440,7 @@ jobs:
           listed=$(printf '%s\n' "$sorted" | awk -F'\t' '$1 == "listed" { print $2 ": " $3 }')
           if [ -n "$listed" ]; then
             printf '%s\n' "$listed" | while read -r line; do echo "::warning::not red, listed: $line"; done
-            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the stop step's shutdown; host resource, fault and memory reports)"
+            { echo "### Reports listed, not red (named simulator daemons, simulator processes killed by the job's simulator shutdowns; host resource, fault and memory reports)"
               printf '%s\n' "$listed" | sed 's/^/- /'; } >>"$GITHUB_STEP_SUMMARY"
           fi
           unread=0

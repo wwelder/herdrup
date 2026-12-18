@@ -277,7 +277,9 @@ missing, unreadable or behind a parent that denies traversal). Some runner files
 name in the job summary instead: crashes of the iOS simulator system daemons named in
 `Tools/ci/crash-reports.py` (they crash on every hosted runner whatever the app does, or are
 killed when the simulator shuts down); any simulator process the job's own shutdown killed
-(SIGKILL after the SIGTERM timeout, timestamped after the stop step started); and three host
+(SIGKILL after the SIGTERM timeout, timestamped after the stop step started, or within 5 minutes
+after `ui-shard.sh` began shutting down that very device, as `TestReceipts/simulator-shutdowns.txt`
+records); and three host
 kinds that are not crashes: `.diag` resource reports (an empty hidden one is still being
 written), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
 `JetsamEvent-*.ips` memory-pressure reports. Anything else is red: a crash before the stop

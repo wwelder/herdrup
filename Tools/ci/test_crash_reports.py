@@ -102,10 +102,12 @@ for path, want in cases.items():
     got, why = cr.classify(path)
     assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
 # Shutdown kills: platform 7, SIGKILL after the SIGTERM timeout, at or after the stop step.
-def killed(app, when, signal="SIGKILL", indicator="XPC_EXIT_REASON_SIGTERM_TIMEOUT", platform=7):
+def killed(app, when, signal="SIGKILL", indicator="XPC_EXIT_REASON_SIGTERM_TIMEOUT", platform=7, device=None):
     head = {"app_name": app, "platform": platform, "bug_type": "309", "timestamp": when}
     body = {"exception": {"type": "EXC_CRASH", "signal": signal},
             "termination": {"namespace": "LIBXPC", "indicator": indicator, "flags": 6, "code": 4}}
+    if device:
+        body["coalitionName"] = "com.apple.CoreSimulator.SimDevice." + device
     return json.dumps(head) + "\n" + json.dumps(body, indent=2) + "\n"
 
 
@@ -132,6 +134,27 @@ cr.STOP_STARTED = None  # no marker: nothing is a shutdown kill
 got, why = cr.classify(report("brandnewd-11.ips", killed("brandnewd", after)))
 assert got == "red", why
 extra = len(shutdown) + 1
+# A mid-job shutdown that ui-shard.sh recorded: only that device, only in the window after it
+# (main run 50233952991: apsd on the iPhone, 4 s after the shard shut it down).
+phone, pad = "8032D466-0CD8-413E-84DF-4E303703E126", "B2B45ECA-B121-42D8-86CA-3F787C0C0D54"
+began = 1797583520.0  # 2026-12-18 08:45:20.00 UTC
+mid = {
+    report("apsd-1.000.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone)): "listed",
+    report("apsd-2.ips", killed("apsd", "2026-12-18 08:50:20.00 +0000", device=phone)): "listed",  # 300 s
+    report("apsd-3.ips", killed("apsd", "2026-12-18 08:50:21.00 +0000", device=phone)): "red",     # after the window
+    report("apsd-4.ips", killed("apsd", "2026-12-18 08:45:19.00 +0000", device=phone)): "red",     # before it began
+    report("apsd-5.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=pad)): "red",       # a device still running
+    report("apsd-6.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000")): "red",                   # no coalition
+    report("apsd-7.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone, signal="SIGABRT")): "red",
+    host("apsd-8.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone)): "red",
+    report("Herdr-4.ips", killed("Herdr", "2026-12-18 08:45:24.00 +0000", device=phone)): "listed",
+}
+cr.SHUTDOWNS = [(phone, began)]
+for path, want in mid.items():
+    got, why = cr.classify(path)
+    assert got == want, f"{os.path.basename(path)}: {got} ({why}), want {want}"
+cr.SHUTDOWNS = []
+extra += len(mid)
 # The script itself: a lone surrogate in a header must not stop the other files' lines.
 import subprocess
 import sys
@@ -147,5 +170,20 @@ for value, want in (("1797471200.500", "listed"), ("179747120", "red"), ("179747
     out = subprocess.run([sys.executable, "-I", spec.origin], input=kill + "\n", env=env,
                          capture_output=True, text=True, check=True).stdout
     assert out.split("\t")[0] == want, f"STOP_STARTED={value!r}: {out}"
+extra += 6
+# The shutdowns file as the script reads it, from the job's working folder: exact lines only.
+apsd = report("apsd-9.ips", killed("apsd", "2026-12-18 08:45:24.00 +0000", device=phone))
+for line, want in ((f"{phone} 1797583520.000", "listed"), (f"{phone.lower()} 1797583520.000", "red"),
+                   (f"{phone} 1797583520", "red"), (f"{pad} 1797583520.000", "red"),
+                   (f"{phone} 1797583520.000 x", "red"), (None, "red")):
+    work = tempfile.mkdtemp()
+    if line is not None:
+        os.mkdir(os.path.join(work, "TestReceipts"))
+        with open(os.path.join(work, "TestReceipts", "simulator-shutdowns.txt"), "w") as f:
+            f.write(f"{pad} 1797583000.000\nnot a line\n{line}\n")
+    env = dict(os.environ, STOP_STARTED="")
+    out = subprocess.run([sys.executable, "-I", spec.origin], input=apsd + "\n", env=env, cwd=work,
+                         capture_output=True, text=True, check=True).stdout
+    assert out.split("\t")[0] == want, f"shutdowns line {line!r}: {out}"
 extra += 6
 print(f"ok: {len(cases) + extra + 1} cases")

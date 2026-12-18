@@ -10,7 +10,9 @@ Fail-closed: a file is only listed when it is
     folder, that the job's own simctl shutdown killed: EXC_CRASH SIGKILL with LIBXPC's
     XPC_EXIT_REASON_SIGTERM_TIMEOUT (it missed the SIGTERM grace), timestamped after the
     stop step started (STOP_STARTED, epoch seconds, that step's output; without it,
-    nothing counts as a shutdown kill); or
+    nothing counts as a shutdown kill), or within MID_JOB_WINDOW seconds after ui-shard.sh
+    began a shutdown of the very device it ran on (its coalition names the UDID; SHUTDOWNS,
+    the lines "UDID epoch-seconds" in TestReceipts/simulator-shutdowns.txt); or
   - a host .diag resource report of a known event (RESOURCE_EVENTS, e.g. "disk writes")
     with "Action taken: none": a process used more of a resource than macOS expects and
     was left running; not a crash; or an empty hidden host .diag (".name_....diag" in
@@ -85,6 +87,11 @@ MACOS = 1
 SYSTEM_REPORTS = "/Library/Logs/DiagnosticReports/"
 RESOURCE_EVENTS = {"disk writes", "cpu usage", "wakeups"}
 STOP_STARTED = None  # set by main() from the STOP_STARTED environment variable
+SHUTDOWNS = []  # (UDID, epoch seconds): set by main() from SHUTDOWNS_FILE
+SHUTDOWNS_FILE = "TestReceipts/simulator-shutdowns.txt"
+# Main run 50233952991's apsd died 4 s after its device's shutdown began; the stop step's
+# kills land within ~20 s.
+MID_JOB_WINDOW = 300
 
 
 def from_macos(header, need_platform):
@@ -101,8 +108,9 @@ def from_macos(header, need_platform):
 
 def killed_at_shutdown(header, text):
     """The report's own fields say the job's simctl shutdown killed it: SIGKILL after the
-    SIGTERM timeout, at or after the stop step started."""
-    if STOP_STARTED is None:
+    SIGTERM timeout, at or after the stop step started, or soon after a recorded mid-job
+    shutdown of the device the process ran on."""
+    if STOP_STARTED is None and not SHUTDOWNS:
         return False
     try:
         when = datetime.datetime.strptime(header.get("timestamp"), "%Y-%m-%d %H:%M:%S.%f %z")
@@ -116,7 +124,10 @@ def killed_at_shutdown(header, text):
             and exception.get("type") == "EXC_CRASH" and exception.get("signal") == "SIGKILL"
             and termination.get("namespace") == "LIBXPC"
             and termination.get("indicator") == "XPC_EXIT_REASON_SIGTERM_TIMEOUT"
-            and when.timestamp() >= STOP_STARTED)
+            and ((STOP_STARTED is not None and when.timestamp() >= STOP_STARTED)
+                 or any(body.get("coalitionName") == "com.apple.CoreSimulator.SimDevice." + udid
+                        and began <= when.timestamp() <= began + MID_JOB_WINDOW
+                        for udid, began in SHUTDOWNS)))
 
 
 def classify(path):
@@ -147,7 +158,7 @@ def classify(path):
             return "listed", f"iOS simulator system daemon {name} (bug_type {header.get('bug_type')})"
         if (not on_host and type(header.get("platform")) is int and header["platform"] == IOS_SIMULATOR
                 and killed_at_shutdown(header, head)):
-            return "listed", f"iOS simulator process {name} killed by the stop step's shutdown (SIGTERM timeout)"
+            return "listed", f"iOS simulator process {name} killed by the job's simulator shutdown (SIGTERM timeout)"
         return "red", f"{name} (platform {header.get('platform')}, bug_type {header.get('bug_type')})"
     if path.endswith(".diag"):
         if path.startswith(SYSTEM_REPORTS) and os.path.basename(path).startswith(".") and not head:
@@ -173,6 +184,15 @@ def main():
     # such as a cut-off write, counts as no output, and then no report is a shutdown kill.
     started = os.environ.get("STOP_STARTED", "")
     STOP_STARTED = float(started) if re.fullmatch(r"[0-9]{10}\.[0-9]{3}", started) else None
+    # The same exact form for each mid-job shutdown; any other line grants nothing.
+    global SHUTDOWNS
+    try:
+        with open(SHUTDOWNS_FILE) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    SHUTDOWNS = [(m[1], float(m[2])) for m in
+                 (re.fullmatch(r"([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}) ([0-9]{10}\.[0-9]{3})", l) for l in lines) if m]
     for path in sys.stdin.read().splitlines():
         if path:
             try:
