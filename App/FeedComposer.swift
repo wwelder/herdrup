@@ -21,14 +21,18 @@ struct FeedAttachment: Identifiable, Equatable {
         let isPNG = data.starts(with: [0x89, 0x50, 0x4E, 0x47])
         let isJPEG = data.starts(with: [0xFF, 0xD8, 0xFF])
         var bytes: Data? = (isPNG || isJPEG) && data.count <= Int(FeedImage.maxBytes) ? data : nil
-        var picture = image
+        // Re-encoding starts from a picture of at most 4096 px, decoded at that size (a 48 MP
+        // photo is never drawn whole), and shrinks at scale 1, not the screen's.
+        var picture = bytes != nil ? image : downsampled(data, to: 4096) ?? image
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
         while bytes == nil {
             if let jpeg = picture.jpegData(compressionQuality: 0.8), jpeg.count <= Int(FeedImage.maxBytes) {
                 bytes = jpeg
             } else {
                 let size = CGSize(width: picture.size.width * 0.7, height: picture.size.height * 0.7)
                 guard size.width >= 64 else { return nil }
-                picture = UIGraphicsImageRenderer(size: size).image { _ in picture.draw(in: CGRect(origin: .zero, size: size)) }
+                picture = UIGraphicsImageRenderer(size: size, format: format).image { _ in picture.draw(in: CGRect(origin: .zero, size: size)) }
             }
         }
         let ext = bytes!.starts(with: [0x89, 0x50]) ? "png" : "jpg"
@@ -36,6 +40,25 @@ struct FeedAttachment: Identifiable, Equatable {
         let thumb = image.preparingThumbnail(of: CGSize(width: 160, height: 160 * image.size.height / image.size.width)) ?? image
         return FeedAttachment(data: bytes!, name: (base.isEmpty ? "image" : base) + "." + ext, thumbnail: thumb)
     }
+
+    private static func downsampled(_ data: Data, to pixels: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: pixels,
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image, scale: 1, orientation: .up)
+    }
+}
+
+/// What the owner is writing to a card's agent, kept per card so that paging, switching
+/// between deciding and discussing, or an image still loading never moves it to another card.
+struct FeedDraft {
+    var text = ""
+    var images: [FeedAttachment] = []
+    /// Images attached to the answer (the decide bar).
+    var answerImages: [FeedAttachment] = []
 }
 
 /// The thumbnails of what is attached, each with a remove button.
@@ -160,22 +183,22 @@ struct FeedAttachButton: View {
 struct FeedDiscussBar: View {
     let entry: FeedEntry
     @ObservedObject private var store = FeedStore.shared
-    @Binding var text: String
-    @State private var images: [FeedAttachment] = []
+    /// This card's draft: a binding to it alone, so whatever finishes after paging lands here.
+    @Binding var draft: FeedDraft
     @State private var sending = false
     @FocusState private var typing: Bool
 
     var body: some View {
-        let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let open = entry.isPending()
         VStack(alignment: .leading, spacing: 6) {
             Label(open ? "讨论 · 不作决定" : "继续补充 · Follow up", systemImage: "bubble.left.and.text.bubble.right")
                 .font(Typography.app(12, .semibold))
                 .foregroundStyle(Palette.brand)
-            FeedAttachmentStrip(images: $images)
+            FeedAttachmentStrip(images: $draft.images)
             HStack(alignment: .bottom, spacing: 6) {
-                FeedAttachButton(images: $images)
-                TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $text, axis: .vertical)
+                FeedAttachButton(images: $draft.images)
+                TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $draft.text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
                     .foregroundStyle(Palette.text)
@@ -187,11 +210,14 @@ struct FeedDiscussBar: View {
                     .accessibilityIdentifier("feed-discuss-field")
                 Button {
                     sending = true
-                    let sent = (note, images)
+                    let (typed, images) = (draft.text, draft.images)
+                    let draft = $draft
                     Task {
-                        if await store.discuss(entry, text: sent.0, images: sent.1) {
-                            text = ""
-                            images = []
+                        if await store.discuss(entry, text: typed.trimmingCharacters(in: .whitespacesAndNewlines), images: images) {
+                            // Only what went: what was written or attached meanwhile stays.
+                            if draft.wrappedValue.text == typed { draft.wrappedValue.text = "" }
+                            let sent = Set(images.map(\.id))
+                            draft.wrappedValue.images.removeAll { sent.contains($0.id) }
                         }
                         sending = false
                     }
@@ -220,6 +246,8 @@ struct FeedCreateSheet: View {
     @State private var title = ""
     @State private var bodyText = ""
     @State private var source = "fleet"
+    /// The machine it goes to (`SavedHost.id.uuidString`): a source is a publisher on one machine.
+    @State private var machine: String? = FeedStore.shared.createHosts.first?.id.uuidString
     @State private var images: [FeedAttachment] = []
     @State private var sending = false
 
@@ -238,8 +266,13 @@ struct FeedCreateSheet: View {
                         .accessibilityIdentifier("feed-create-body")
                 }
                 Section("For") {
+                    if store.createHosts.count > 1 {
+                        Picker("Machine", selection: $machine) {
+                            ForEach(store.createHosts) { Text(verbatim: $0.label).tag(Optional($0.id.uuidString)) }
+                        }
+                    }
                     Picker("Orchestrator", selection: $source) {
-                        ForEach(Self.targets + store.sources.map(\.id).filter { !Self.targets.contains($0) }, id: \.self) {
+                        ForEach(Self.targets + store.sources(on: machine).filter { !Self.targets.contains($0) }.sorted(), id: \.self) {
                             Text(verbatim: $0).tag($0)
                         }
                     }
@@ -257,7 +290,7 @@ struct FeedCreateSheet: View {
                     Button(sending ? "Sending…" : "Create") {
                         sending = true
                         Task {
-                            let made = await store.create(source: source, title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                            let made = await store.create(machine: machine, source: source, title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                                                           body: bodyText, images: images)
                             sending = false
                             if made { dismiss() }

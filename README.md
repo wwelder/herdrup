@@ -82,10 +82,11 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   waits for you, and back to the timeline after the last one; an answer that could not be sent
   stays on its card. On a herdr that keeps receipts, an answered question that was asked with
   receipts (in a source with a `.receipt-mode` file in its folder, or with
-  `herdr feed ask --wait`) does not leave: it stays under "Waiting for the asker" until the
-  agent that asked reports what it did with the answer (highlighted after 15 minutes without a report; in red with the agent's words
-  when it reports that it could not, and still waiting). The agent's "done" then stays with the
-  card in the timeline, for 30 days from that report. Every other card (a `herdr feed ask`
+  `herdr feed ask --wait`) does not leave: it moves to "进行中" (moving) until the agent that
+  asked reports what it did with the answer, and to "卡在别处" (blocked) when no report comes
+  within 15 minutes or the agent reports that it could not (in red, with its words). The agent's
+  "done" then settles the card in "已读与完成", for 30 days from that report; a later round of the
+  same question folds into the same card. Every other card (a `herdr feed ask`
   question without `--wait`, a question posted before its source had that file), and every card
   of an older herdr, is answered as before and kept for 30 days from the answer. An answer only goes to a card as its machine lists it
   now and as it read when you tapped. A page whose card was asked again turns read-only and

@@ -128,6 +128,17 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertEqual(FeedThreads.threads(overdue, at: now).first?.bucket, .blocked)
     }
 
+    func testNamesAreTheirBytesAndPrioritiesStayShowable() throws {
+        // "café" composed and decomposed: two cards to herdr, so two threads here.
+        let list = try entries([file("caf\u{E9}", #"{"title":"one"}"#), file("cafe\u{301}", #"{"title":"two"}"#)])
+        XCTAssertEqual(FeedThreads.threads(list, at: now).count, 2)
+        XCTAssertNotEqual(FeedThreads.exact("caf\u{E9}"), FeedThreads.exact("cafe\u{301}"))
+        // A priority no badge can show (1e20 traps an Int) is no priority.
+        let huge = try entries([file("a", #"{"title":"a","work":{"state":"moving","priority":1e20}}"#)])
+        XCTAssertNil(huge[0].work?.priority)
+        XCTAssertEqual(huge[0].work?.state, .moving)
+    }
+
     func testTheOwnersOrderHoldsUntilThePublisherAppliesIt() throws {
         let list = try entries([
             file("a", #"{"title":"a","work":{"state":"moving","priority":1}}"#),
@@ -135,7 +146,7 @@ final class FeedThreadTests: XCTestCase {
             file("c", #"{"title":"c","work":{"state":"moving","priority":3}}"#),
         ])
         let at = FeedCards.parseDate("2026-12-18T10:00:00Z")!
-        let order = ["m1|fleet": FeedOrder(order: ["c", "a"], at: at)]
+        let order = [FeedThreads.orderKey(list[0]): FeedOrder(order: ["c", "a"], at: at)]
         XCTAssertEqual(FeedThreads.threads(list, orders: order, at: now).map(\.head.cardID), ["c", "a", "b"])
         // Applied: a card says its priorities reflect an order at least as new.
         let applied = try entries([

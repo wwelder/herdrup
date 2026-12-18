@@ -42,6 +42,8 @@ final class FeedStore: ObservableObject {
         let entry: FeedEntry
         let action: FeedAction?
         let text: String?
+        /// Images the owner attached to the answer: they follow it as a message (`feed.discuss`).
+        var images: [FeedAttachment] = []
         var id: String { entry.id }
     }
 
@@ -415,8 +417,14 @@ final class FeedStore: ObservableObject {
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
                                        messages: listing.messages, readAt: asked)
             for card in cards where card.outcome != nil { outputs[card.asking] = nil }
-            let listedTokens = Set((listing.messages ?? []).map(\.message))
-            sentMessages = sentMessages.mapValues { $0.filter { !listedTokens.contains($0.message) } }.filter { !$0.value.isEmpty }
+            // Only this machine's listing settles what was sent to it, card by card.
+            let listedTokens = Set((listing.messages ?? []).map {
+                FeedThreads.key(machine: machine, source: $0.source, id: $0.id) + "#" + FeedThreads.exact($0.message)
+            })
+            for key in sentMessages.keys where key.hasPrefix(FeedThreads.exact(machine) + "|") {
+                sentMessages[key]?.removeAll { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }
+                if sentMessages[key]?.isEmpty == true { sentMessages[key] = nil }
+            }
             settle(machine, reading: reading, cards: cards)
             // Before the machine's marks are settled, so what an old mark carries over is
             // sent up with the rest the first time.
@@ -540,6 +548,7 @@ final class FeedStore: ObservableObject {
     private func merge() {
         let all = machines.values
         entries = FeedCards.newestFirst(all.flatMap(\.entries))
+        retireOrders()
         sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         unreadable = all.flatMap(\.unreadable).sorted()
         // The feed as a whole has a problem only when no machine served one: an old herdr on
@@ -586,8 +595,8 @@ final class FeedStore: ObservableObject {
 
     /// The owner picked `action` (or sent `text`) on `entry`: asks the card's `confirm`
     /// question first, if it has one.
-    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?) {
-        let choice = Choice(entry: entry, action: action, text: text)
+    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?, images: [FeedAttachment] = []) {
+        let choice = Choice(entry: entry, action: action, text: text, images: images)
         if entry.confirm != nil {
             confirming = choice
         } else {
@@ -627,6 +636,25 @@ final class FeedStore: ObservableObject {
             failure = Failure(message: "The machine this card came from is no longer saved on this phone.")
             return
         }
+        // Images go up before the answer, so an answer is never sent without the images the
+        // owner attached: a herdr that can't take them refuses here, with nothing answered.
+        var uploads: [(uploadID: String, name: String)] = []
+        if !choice.images.isEmpty {
+            guard takesDiscussion(entry) else {
+                failure = Failure(title: "Not sent",
+                                  message: "The herdr on this machine can't take images with an answer yet. Update herdr there, or remove the images.")
+                return
+            }
+            sending.insert(asking)
+            do {
+                uploads = try await upload(choice.images, to: client)
+            } catch {
+                sending.remove(asking)
+                failure = Failure(title: "Not sent", message: Self.describe(error))
+                return
+            }
+            sending.remove(asking)
+        }
         guard entry.state != nil, let machine = entry.machine else {
             await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text), to: client)
             return
@@ -640,6 +668,12 @@ final class FeedStore: ObservableObject {
                                                          generation: entry.question?.generation,
                                                          action: choice.action?.id, text: choice.text)
             answered = true
+            // herdr's answer takes no images: they follow it at once as a message on the
+            // same question, which its agent reads with the answer.
+            // ponytail: two requests; one `feed.act` with images once herdr takes them there.
+            if !uploads.isEmpty {
+                _ = await sendMessage(entry, text: "（附图，随我的回答）", uploads: uploads, client: client)
+            }
         } catch let error as APIError {
             switch error.code {
             case "feed_card_changed":
@@ -716,7 +750,7 @@ final class FeedStore: ObservableObject {
     // MARK: - Unified Feed (#106)
 
     /// The owner's drag orders by `FeedThreads.orderKey`, until the publisher applies them.
-    @Published private(set) var orders: [String: FeedOrder] = UserDefaults.standard.data(forKey: "feed.orders")
+    @Published private(set) var orders: [String: FeedOrder] = UserDefaults.standard.data(forKey: FeedStore.ordersKey)
         .flatMap { try? JSONDecoder().decode([String: FeedOrder].self, from: $0) } ?? [:]
     /// Messages sent from here that their machine has yet to list, by `FeedThread.key`.
     @Published private(set) var sentMessages: [String: [FeedMessage]] = [:]
@@ -739,8 +773,9 @@ final class FeedStore: ObservableObject {
 
     /// The thread an entry belongs to, as the timeline has it.
     func thread(_ entry: FeedEntry) -> FeedThread? {
+        // Ranked among all of the feed's threads, as the timeline ranks them.
         let key = FeedThreads.key(entry)
-        return FeedThreads.threads(entries.filter { FeedThreads.key($0) == key }, orders: orders).first
+        return FeedThreads.threads(entries, orders: orders).first { $0.key == key }
     }
 
     /// Whether the card's machine keeps the owner's messages (`feed.discuss`).
@@ -754,8 +789,8 @@ final class FeedStore: ObservableObject {
         let key = thread.key
         let listed = (machines[thread.head.machine ?? ""]?.messages ?? [])
             .filter { FeedThreads.key(machine: thread.head.machine, source: $0.source, id: $0.id) == key }
-        let tokens = Set(listed.map(\.message))
-        return listed + (sentMessages[key] ?? []).filter { !tokens.contains($0.message) }
+        let tokens = Set(listed.map { FeedThreads.exact($0.message) })
+        return listed + (sentMessages[key] ?? []).filter { !tokens.contains(FeedThreads.exact($0.message)) }
     }
 
     /// Says something about a card without answering it (`feed.discuss`): on an open card a
@@ -774,13 +809,25 @@ final class FeedStore: ObservableObject {
             failure = Failure(message: "The machine this card came from is no longer saved on this device.")
             return false
         }
+        let uploads: [(uploadID: String, name: String)]
         do {
-            let uploads = try await upload(images, to: client)
+            uploads = try await upload(images, to: client)
+        } catch {
+            failure = Failure(message: Self.describe(error))
+            return false
+        }
+        guard await sendMessage(entry, text: text, uploads: uploads, client: client) else { return false }
+        await load(fresh: true)
+        return true
+    }
+
+    private func sendMessage(_ entry: FeedEntry, text: String, uploads: [(uploadID: String, name: String)],
+                             client: HerdrClient) async -> Bool {
+        do {
             if let sent = try await client.feedDiscuss(source: entry.source, id: entry.questionID, text: text,
                                                       generation: entry.question?.generation, images: uploads) {
                 sentMessages[FeedThreads.key(entry), default: []].append(sent)
             }
-            await load(fresh: true)
             return true
         } catch {
             failure = Failure(message: Self.describe(error))
@@ -788,25 +835,16 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    /// The owner's answer with images: herdr's answer takes none, so they follow it at once as
-    /// a message on the same question, which its agent reads with the answer.
-    // ponytail: two requests; one `feed.act` with images once herdr takes them there.
-    func answerImages(_ entry: FeedEntry, _ images: [FeedAttachment]) async {
-        guard !images.isEmpty else { return }
-        _ = await discuss(entry, text: "（附图，随我的回答）", images: images)
-    }
-
     /// Opens a new card, like a ticket (`feed.create`), for `source`'s publisher to pick up, on
     /// the feed's machine. Returns whether it went.
-    func create(source: String, title: String, body: String, images: [FeedAttachment]) async -> Bool {
+    func create(machine: String?, source: String, title: String, body: String, images: [FeedAttachment]) async -> Bool {
         #if DEBUG
         if FeedMock.listing != nil { return true }
         #endif
-        let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey) ?? ""
-        let host = scope.first { $0.id.uuidString == picked }
-            ?? scope.first { machines[$0.id.uuidString]?.served == true } ?? scope.first
-        guard let host, let client = FleetClients.shared.feedClient(for: host) else {
-            failure = Failure(message: "No saved machine serves the Feed on this device.")
+        // The machine the owner picked with the source, resolved before anything is uploaded.
+        guard let host = createHosts.first(where: { $0.id.uuidString == machine }),
+              let client = FleetClients.shared.feedClient(for: host) else {
+            failure = Failure(message: "Pick a saved machine that serves the Feed.")
             return false
         }
         do {
@@ -818,6 +856,18 @@ final class FeedStore: ObservableObject {
             failure = Failure(message: Self.describe(error))
             return false
         }
+    }
+
+    /// The machines a new card can go to: each that serves the Feed, the Feed's chosen one first.
+    var createHosts: [SavedHost] {
+        let picked = UserDefaults.standard.string(forKey: FeedPreference.machineKey)
+        let served = scope.filter { machines[$0.id.uuidString]?.served == true }
+        return served.filter { $0.id.uuidString == picked } + served.filter { $0.id.uuidString != picked }
+    }
+
+    /// The sources a machine serves.
+    func sources(on machine: String?) -> [String] {
+        Array(machine.flatMap { machines[$0]?.sources } ?? [])
     }
 
     private func upload(_ images: [FeedAttachment], to client: HerdrClient) async throws -> [(uploadID: String, name: String)] {
@@ -854,34 +904,82 @@ final class FeedStore: ObservableObject {
             order += rows.filter { FeedThreads.orderKey($0.head) == source && $0.priority != nil }.map(\.head.questionID)
         }
         guard !order.isEmpty else { return }
-        orders[source] = FeedOrder(order: order, at: Date())
-        UserDefaults.standard.set(try? JSONEncoder().encode(orders), forKey: "feed.orders")
+        // Whole seconds, as the order file keeps them, and later than the source's last order,
+        // so the publisher's echo of it (`work.order_at`) compares equal.
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let mine = FeedOrder(order: order, at: max(now, (orders[source]?.at ?? .distantPast).addingTimeInterval(1)))
+        orders[source] = mine
+        saveOrders()
         let card = shown[first].head
-        Task { await sendOrder(order, of: card) }
+        // One write per source at a time, in the order made; a move superseded while it waited
+        // is not sent, the newer one is.
+        let before = orderWrites[source]
+        orderWrites[source] = Task {
+            await before?.value
+            guard orders[source] == mine else { return }
+            let sent = await sendOrder(mine, of: card)
+            guard orders[source] == mine else { return }
+            if let sent {
+                orders[source] = sent
+            } else {
+                orders[source] = nil   // not on the machine: the card shows the machine's order again
+            }
+            saveOrders()
+        }
     }
 
-    private func sendOrder(_ order: [String], of card: FeedEntry) async {
-        guard let client = FleetClients.shared.feedClient(forMachine: card.machine) else { return }
+    private var orderWrites: [String: Task<Void, Never>] = [:]
+    /// v2: keys name sources by their bytes (`FeedThreads.orderKey`).
+    static let ordersKey = "feed.orders.v2"
+
+    private func saveOrders() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(orders), forKey: Self.ordersKey)
+    }
+
+    /// The owner's orders the publishers have applied (a card of the source says so in
+    /// `work.order_at`) are theirs now: dropped here.
+    private func retireOrders() {
+        let applied = FeedThreads.applied(entries)
+        let left = orders.filter { key, order in order.at > (applied[key] ?? .distantPast) }
+        if left.count != orders.count {
+            orders = left
+            saveOrders()
+        }
+    }
+
+    /// Writes the owner's order to the card's machine. Returns the order as the machine
+    /// stamped it, or nil when it was not written.
+    private func sendOrder(_ order: FeedOrder, of card: FeedEntry) async -> FeedOrder? {
+        #if DEBUG
+        if FeedMock.listing != nil { return order }
+        #endif
+        guard let client = FleetClients.shared.feedClient(forMachine: card.machine) else {
+            failure = Failure(message: "The machine this card came from is no longer saved on this device.")
+            return nil
+        }
         do {
-            try await client.feedOrder(source: card.source, order: order)
+            let at = try await client.feedOrder(source: card.source, order: order.order)
+            return FeedOrder(order: order.order, at: at ?? order.at)
         } catch HerdrClient.FeedFeatureError.unsupported {
             // A herdr without `feed.order`: fleet still reads the Board's order file.
             guard card.source == "fleet" else {
-                failure = Failure(title: "Order kept on this device",
-                                  message: "The herdr on this machine predates feed.order, so \(card.source) won't see the new order until it is updated.")
-                return
+                failure = Failure(title: "Order not changed",
+                                  message: "The herdr on this machine predates feed.order, so \(card.source) can't take a new order until herdr is updated there.")
+                return nil
             }
             // ponytail: fleet's file names ledger rows and its cards are q-<slug(row)>; slug(row) is
             // the row id for plain ids. feed.order replaces this.
-            let rows = order.map { $0.hasPrefix("q-") ? String($0.dropFirst(2)) : $0 }
-            let at = orders[FeedThreads.orderKey(card)]?.at ?? Date()
+            let rows = order.order.map { $0.hasPrefix("q-") ? String($0.dropFirst(2)) : $0 }
             do {
-                try await client.writeBoardOrder(BoardFiles.encode(BoardOrder(order: rows, orderAt: at)))
+                try await client.writeBoardOrder(BoardFiles.encode(BoardOrder(order: rows, orderAt: order.at)))
+                return order
             } catch {
                 failure = Failure(message: Self.describe(error))
+                return nil
             }
         } catch {
             failure = Failure(message: Self.describe(error))
+            return nil
         }
     }
 
@@ -1457,7 +1555,7 @@ private struct FeedPriorityBadge: View {
 
     var body: some View {
         if let priority {
-            Text(verbatim: "#" + (priority == priority.rounded() ? String(Int(priority)) : String(priority)))
+            Text(verbatim: "#" + (Int(exactly: priority).map(String.init) ?? String(priority)))
                 .font(Typography.app(12, .bold))
                 .foregroundStyle(Palette.text)
                 .padding(.horizontal, 6)
@@ -1847,9 +1945,14 @@ struct FeedReaderView: View {
     @State private var asking: FeedAskTarget?
     /// On an open card: deciding it (the answer bar), or discussing it with its agent.
     @State private var discussing = false
-    @State private var discussText = ""
-    /// Images that go with the answer, as a message on the same question once it is sent.
-    @State private var answerImages: [FeedAttachment] = []
+    /// Each card's draft to its agent and the images for its answer, by asking.
+    @State private var drafts: [FeedAsking: FeedDraft] = [:]
+
+    /// The draft of the card `asking` alone: an image that finishes loading after the owner
+    /// paged on still lands on the card it was picked for.
+    private func draft(_ asking: FeedAsking) -> Binding<FeedDraft> {
+        Binding(get: { drafts[asking] ?? FeedDraft() }, set: { drafts[asking] = $0 })
+    }
 
     init(page: FeedPage) {
         _pinned = State(initialValue: page.asking)
@@ -1929,7 +2032,7 @@ struct FeedReaderView: View {
                         answerBar(entry)
                     } else if pinned != nil, store.takesDiscussion(entry) {
                         // Never hidden on a card that takes no answer: follow up on any of them.
-                        FeedDiscussBar(entry: entry, text: $discussText)
+                        FeedDiscussBar(entry: entry, draft: draft(entry.asking)).id(entry.asking)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .conversationColumn(cap: Self.compactWidth)
@@ -1998,11 +2101,7 @@ struct FeedReaderView: View {
         .onChange(of: store.answered) { _, answered in
             guard let answered, answered.asking == pinned else { return }
             store.answered = nil
-            if !answerImages.isEmpty, let card = store.entry(answered.asking) ?? last {
-                let images = answerImages
-                answerImages = []
-                Task { await store.answerImages(card, images) }
-            }
+            drafts[answered.asking]?.answerImages = []
             if let next = answered.next.flatMap({ store.entry($0) }) {
                 show(next)
             } else {
@@ -2133,7 +2232,7 @@ struct FeedReaderView: View {
                 .accessibilityIdentifier("feed-mode")
             }
             if discussing && discusses {
-                FeedDiscussBar(entry: entry, text: $discussText)
+                FeedDiscussBar(entry: entry, draft: draft(entry.asking)).id(entry.asking)
             } else {
                 decideBar(entry, note: note, sending: sending, placeholder: placeholder, ask: ask)
             }
@@ -2149,9 +2248,9 @@ struct FeedReaderView: View {
     @ViewBuilder
     private func decideBar(_ entry: FeedEntry, note: String, sending: Bool, placeholder: String,
                            ask: (() -> Void)?) -> some View {
-            FeedAttachmentStrip(images: $answerImages)
+            FeedAttachmentStrip(images: draft(entry.asking).answerImages)
             HStack(alignment: .bottom, spacing: 8) {
-                FeedAttachButton(images: $answerImages)
+                if store.takesDiscussion(entry) { FeedAttachButton(images: draft(entry.asking).answerImages) }
                 TextField(placeholder, text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
@@ -2163,7 +2262,7 @@ struct FeedReaderView: View {
                     .accessibilityIdentifier("feed-reply-field")
                 Button {
                     typing = false
-                    store.choose(entry, nil, text: note)
+                    store.choose(entry, nil, text: note, images: drafts[entry.asking]?.answerImages ?? [])
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))
@@ -2180,7 +2279,7 @@ struct FeedReaderView: View {
             if !entry.actions.isEmpty || ask != nil {
                 FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                     typing = false
-                    store.choose(entry, action, text: note.isEmpty ? nil : note)
+                    store.choose(entry, action, text: note.isEmpty ? nil : note, images: drafts[entry.asking]?.answerImages ?? [])
                 }, onAsk: ask)
             } else if sending {
                 ProgressView().controlSize(.small).tint(Palette.textDim)
@@ -2196,9 +2295,7 @@ struct FeedReaderView: View {
         pinned = next.asking
         last = nil
         text = ""
-        discussText = ""
         discussing = false
-        answerImages = []
         store.setRead([next], true)
     }
 }

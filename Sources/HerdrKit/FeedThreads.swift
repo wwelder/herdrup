@@ -70,7 +70,9 @@ public struct FeedWork: Codable, Sendable, Hashable {
                     .nilIfEmpty
             }
             func date(_ key: Key) -> Date? { text(key).flatMap(FeedCards.parseDate) }
-            work = FeedWork(state: state, priority: try? fields.decode(Double.self, forKey: .priority),
+            // A priority is a place in a list: a finite number a badge can show, or none.
+            let priority = (try? fields.decode(Double.self, forKey: .priority)).flatMap { abs($0) <= 1_000_000 ? $0 : nil }
+            work = FeedWork(state: state, priority: priority,
                             blockedOn: text(.blockedOn), blockedSince: date(.blockedSince), until: date(.until),
                             progress: text(.progress), progressAt: date(.progressAt), next: text(.next),
                             eta: text(.eta), agent: text(.agent), endedAt: date(.endedAt),
@@ -187,11 +189,13 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     public var key: String { FeedThreads.key(head) }
     /// How many questions the card has asked (rounds), each under its own generation.
     public var round: Int {
-        max(1, Set(members.compactMap { $0.question?.generation }).count)
+        max(1, Set(members.compactMap { $0.question.map { Array($0.generation.utf8) } }).count)
     }
     /// The answered round before the one shown, for the head's "last time" line.
     public var previous: FeedEntry? {
-        members.filter { $0.reply != nil && $0.asking != head.asking }.max { ($0.reply?.at ?? .distantPast) < ($1.reply?.at ?? .distantPast) }
+        // Rounds asked before the head's (members are in asking order), never a later one.
+        let before = members.prefix { $0.asking != head.asking }
+        return before.filter { $0.reply != nil }.max { ($0.reply?.at ?? .distantPast) < ($1.reply?.at ?? .distantPast) }
     }
     /// The publisher's steps, the newest list (the head's) first in line.
     public var steps: [FeedStep] {
@@ -201,18 +205,36 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
 }
 
 public enum FeedThreads {
-    /// How the owner's messages, orders and threads name a card: its machine, source and own id.
+    /// How the owner's messages, orders and threads name a card: its machine, source and own id,
+    /// each by its exact bytes.
     public static func key(_ entry: FeedEntry) -> String {
         key(machine: entry.machine, source: entry.source, id: entry.questionID)
     }
 
     public static func key(machine: String?, source: String, id: String) -> String {
-        (machine.map { $0 + "|" } ?? "") + source + "/" + id
+        (machine.map { exact($0) + "|" } ?? "") + exact(source) + "/" + exact(id)
     }
 
-    /// The source a drag order is for: `machine|source`.
+    /// The source a drag order is for: `machine|source`, by their bytes.
     public static func orderKey(_ entry: FeedEntry) -> String {
-        (entry.machine.map { $0 + "|" } ?? "") + entry.source
+        (entry.machine.map { exact($0) + "|" } ?? "") + exact(entry.source)
+    }
+
+    /// A name as its UTF-8 bytes in hex. herdr tells names apart by their bytes; Swift's `==`
+    /// takes "café" composed and decomposed for one.
+    public static func exact(_ name: String) -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        return String(decoding: name.utf8.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 15)]] }, as: UTF8.self)
+    }
+
+    /// The newest order each source's cards say their publisher applied (`work.order_at`), by `orderKey`.
+    public static func applied(_ entries: [FeedEntry]) -> [String: Date] {
+        var applied: [String: Date] = [:]
+        for entry in entries {
+            guard let at = entry.work?.orderAt else { continue }
+            applied[orderKey(entry)] = max(applied[orderKey(entry)] ?? at, at)
+        }
+        return applied
     }
 
     /// One entry's bucket on its own (§3.3), the first rule that holds.
@@ -242,16 +264,13 @@ public enum FeedThreads {
             groups[key, default: []].append(entry)
         }
         // The owner's order counts while no card of its source says it applied it.
-        var applied: [String: Date] = [:]
-        for entry in entries {
-            guard let at = entry.work?.orderAt else { continue }
-            applied[orderKey(entry)] = max(applied[orderKey(entry)] ?? at, at)
-        }
+        let applied = applied(entries)
         let threads = firstSeen.map { key -> FeedThread in
-            let members = groups[key]!.sorted { askedAt($0) ?? .distantPast < askedAt($1) ?? .distantPast }
-            // The card it asks now; with none, the newest round.
-            let head = members.last { !$0.cardID.contains("/") }
-                ?? members.max { (activity($0) ?? .distantPast) < (activity($1) ?? .distantPast) }!
+            // Rounds in the order they were asked; one not dated yet is the newest.
+            let members = groups[key]!.sorted { askedAt($0) ?? .distantFuture < askedAt($1) ?? .distantFuture }
+            // The card it asks now; with none, the round asked last (not the one a late
+            // receipt touched last).
+            let head = members.last { !$0.cardID.contains("/") } ?? members.last!
             // The newest round's state counts too: an answer still with its asker keeps the
             // workstream moving, an overdue or failed one blocks it.
             let newest = members.filter { $0.reply != nil }.max { ($0.reply?.at ?? .distantPast) < ($1.reply?.at ?? .distantPast) }
@@ -299,11 +318,10 @@ public enum FeedThreads {
                                        applied: [String: Date]) -> [FeedThread] {
         var result = threads
         for (source, order) in orders where order.at > (applied[source] ?? .distantPast) {
-            let place = Dictionary(order.order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+            let place = Dictionary(order.order.enumerated().map { (exact($1), $0) }, uniquingKeysWith: { a, _ in a })
             let mine = result.indices.filter { orderKey(result[$0].head) == source && result[$0].priority != nil }
-            let ranked = mine.sorted {
-                (place[result[$0].head.questionID] ?? .max, result[$0].priority!) < (place[result[$1].head.questionID] ?? .max, result[$1].priority!)
-            }
+            func at(_ index: Int) -> Int { place[exact(result[index].head.questionID)] ?? .max }
+            let ranked = mine.sorted { (at($0), result[$0].priority!) < (at($1), result[$1].priority!) }
             for (rank, index) in ranked.enumerated() {
                 let t = result[index]
                 result[index] = FeedThread(head: t.head, members: t.members, bucket: t.bucket,
@@ -364,15 +382,17 @@ extension FeedThread {
     /// receipt (herdr's), the publisher's steps, and the owner's messages with their replies.
     /// Ties keep that order: asked < answered < message < receipt < steps.
     public func timeline(messages: [FeedMessage]) -> [FeedEvent] {
-        let generations = members.compactMap { $0.question?.generation }.reduce(into: [String]()) {
+        let generations = members.compactMap { $0.question.map { FeedThreads.exact($0.generation) } }.reduce(into: [String]()) {
             if !$0.contains($1) { $0.append($1) }
         }
-        func round(_ generation: String?) -> Int? { generation.flatMap { generations.firstIndex(of: $0).map { $0 + 1 } } }
+        func round(_ generation: String?) -> Int? {
+            generation.flatMap { generations.firstIndex(of: FeedThreads.exact($0)).map { $0 + 1 } }
+        }
         var events: [(rank: Int, event: FeedEvent)] = []
         var asked = Set<String>()
         for entry in members {
             let r = round(entry.question?.generation)
-            let askKey = entry.question?.generation ?? entry.id
+            let askKey = FeedThreads.exact(entry.question?.generation ?? entry.id)
             if asked.insert(askKey).inserted, entry.asks || entry.question != nil {
                 events.append((0, FeedEvent(id: "asked:" + askKey, at: FeedThreads.askedAt(entry), kind: .asked,
                                             by: entry.asker.map { $0.agent.isEmpty ? $0.paneID : $0.agent },
@@ -388,12 +408,12 @@ extension FeedThread {
                                             by: receipt.by, text: receipt.text, round: r)))
             }
         }
-        let replied = Set(steps.compactMap(\.re))
+        let replied = Set(steps.compactMap(\.re).map(FeedThreads.exact))
         for message in messages {
             var event = FeedEvent(id: "message:" + message.message, at: message.date, kind: .message, by: "owner",
                                   text: message.text, round: round(message.generation))
             event.message = message
-            event.answered = replied.contains(message.message)
+            event.answered = replied.contains(FeedThreads.exact(message.message))
             events.append((2, event))
         }
         for (index, step) in steps.enumerated() {

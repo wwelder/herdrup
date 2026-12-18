@@ -520,10 +520,17 @@ public actor HerdrClient {
         let order: [String]
     }
 
-    /// The owner's order for a source's workstream cards, top first (`feed.order`).
-    public func feedOrder(source: String, order: [String]) async throws {
+    private struct FeedOrdered: Decodable {
+        let orderAt: String?
+        enum CodingKeys: String, CodingKey { case orderAt = "order_at" }
+    }
+
+    /// The owner's order for a source's workstream cards, top first (`feed.order`). Returns
+    /// the `order_at` herdr stamped it with, which its publisher echoes once applied.
+    public func feedOrder(source: String, order: [String]) async throws -> Date? {
         do {
-            _ = try await call("feed.order", FeedOrderParams(source: source, order: order), as: JSONNull.self)
+            return try await call("feed.order", FeedOrderParams(source: source, order: order), as: FeedOrdered.self)
+                .orderAt.flatMap(FeedCards.parseDate)
         } catch let error as APIError where Self.isUnknownMethod(error, "feed.order") {
             throw FeedFeatureError.unsupported("feed.order")
         }
