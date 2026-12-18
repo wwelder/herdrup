@@ -38,10 +38,10 @@ final class FleetClients {
     /// Nil is what `feedList` gives: a herdr without feeds, or no key for the machine here.
     // ponytail: a machine whose default session stays stopped costs one refused request and
     // one `session list` a listing. Remember the pick across listings if that ever matters.
-    func feedList(for host: SavedHost) async throws -> [FeedCardFile]? {
+    func feedList(for host: SavedHost) async throws -> HerdrClient.FeedListing? {
         guard let client = client(for: host) else { return nil }
         do {
-            let cards = try await client.feedList()
+            let cards = try await client.feedListing()
             feedMoved[host.id] = nil
             return cards
         } catch TransportError.daemonUnavailable {
@@ -60,11 +60,11 @@ final class FleetClients {
             }
             // The default one came up meanwhile, or the machine cannot address another.
             guard !running.default, let other = client.forSession(running.name) else {
-                let cards = try await client.feedList()
+                let cards = try await client.feedListing()
                 feedMoved[host.id] = nil
                 return cards
             }
-            let cards = try await other.feedList()
+            let cards = try await other.feedListing()
             // The machine may have been edited while this was out: the pick belongs to the
             // client it was made from.
             if live[host.id]?.client === client { feedMoved[host.id] = (client, other) }

@@ -399,18 +399,79 @@ public actor HerdrClient {
         try await call("fs.list_dir", FsListDirParams(path: path), as: DirListing.self)
     }
 
-    private struct FeedListResult: Decodable {
+    /// What `feed.list` serves: the cards and, from a herdr that keeps them, the owner's
+    /// messages about them (`feed.discuss`).
+    public struct FeedListing: Decodable, Sendable {
         /// Absent from a herdr that served RSS files (`feeds`) instead of cards.
-        let cards: [FeedCardFile]?
+        public let cards: [FeedCardFile]?
+        /// Each listed card's newest messages, oldest first. Nil from a herdr that predates
+        /// `feed.discuss`: the app offers no discussion there.
+        public let messages: [FeedMessage]?
+        /// Why some source's messages could not be read, so that is never "no messages".
+        public let messagesError: String?
+
+        public init(cards: [FeedCardFile]?, messages: [FeedMessage]? = nil, messagesError: String? = nil) {
+            (self.cards, self.messages, self.messagesError) = (cards, messages, messagesError)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case cards, messages
+            case messagesError = "messages_error"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            cards = try fields.decodeIfPresent([FeedCardFile].self, forKey: .cards)
+            // A malformed message never fails the listing.
+            messages = (try? fields.decodeIfPresent(LenientList<FeedMessage>.self, forKey: .messages))?.map(\.items)
+            messagesError = try? fields.decodeIfPresent(String.self, forKey: .messagesError)
+        }
     }
 
-    /// The machine's feed cards (`feed.list`): what scripts wrote to
-    /// `~/.config/herdr/feeds/<source>/`, unparsed. nil when the machine's herdr predates cards.
-    public func feedList() async throws -> [FeedCardFile]? {
+    /// The machine's feed (`feed.list`): the cards scripts wrote to
+    /// `~/.config/herdr/feeds/<source>/`, unparsed, and the owner's messages. nil when the
+    /// machine's herdr predates cards.
+    public func feedListing() async throws -> FeedListing? {
         do {
-            return try await call("feed.list", EmptyParams(), as: FeedListResult.self).cards
+            let listing = try await call("feed.list", EmptyParams(), as: FeedListing.self)
+            return listing.cards == nil ? nil : listing
         } catch let error as APIError where Self.isUnknownMethod(error, "feed.list") {
             return nil
+        }
+    }
+
+    /// The cards alone (`feedListing`).
+    public func feedList() async throws -> [FeedCardFile]? {
+        try await feedListing()?.cards
+    }
+
+    /// Why a Feed request the owner made went nowhere.
+    public enum FeedFeatureError: Error, Equatable {
+        /// The machine's herdr predates the method: update it there.
+        case unsupported(String)
+    }
+
+    private struct FeedDiscussParams: Encodable {
+        let source: String
+        let id: String
+        let text: String
+        let generation: String?
+    }
+
+    private struct FeedDiscussResult: Decodable {
+        let message: FeedMessage?
+    }
+
+    /// Says something about a card without answering it (`feed.discuss`): a question on a
+    /// card still open, or a follow-up on one answered or done. The card, its answer and its
+    /// state stay as they are. Returns the message as herdr kept it, when it says.
+    @discardableResult
+    public func feedDiscuss(source: String, id: String, text: String, generation: String?) async throws -> FeedMessage? {
+        do {
+            return try await call("feed.discuss", FeedDiscussParams(source: source, id: id, text: text, generation: generation),
+                                  as: FeedDiscussResult.self).message
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.discuss") {
+            throw FeedFeatureError.unsupported("feed.discuss")
         }
     }
 
@@ -537,25 +598,11 @@ public actor HerdrClient {
         }
     }
 
-    /// The machine's board and the owner's order, as `BoardFiles.parse` reads them. nil on a
-    /// machine without a board, or one not reached over SSH.
-    public func boardFiles() async throws -> Data? {
-        try await (transport as? CitadelTransport)?.boardFiles()
-    }
-
     /// The orchestrator tabs the machine lists for Gram (`OrchestratorTab.parse`); nil on a
     /// machine without the file, or one not reached over SSH.
     public func gramTabs() async throws -> [OrchestratorTab]? {
         guard let data = try await (transport as? CitadelTransport)?.gramTabsFile() else { return nil }
         return try OrchestratorTab.parse(data)
-    }
-
-    /// Writes the owner's order (`BoardFiles.encode`) beside the machine's board.
-    public func writeBoardOrder(_ order: Data) async throws {
-        guard let machine = transport as? CitadelTransport else {
-            throw TransportError.machineCommandFailed(stderr: "The board needs an SSH machine.")
-        }
-        try await machine.writeBoardOrder(order)
     }
 
     struct AgentKindsResult: Decodable {

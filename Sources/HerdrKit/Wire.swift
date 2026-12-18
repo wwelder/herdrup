@@ -753,6 +753,9 @@ public enum SubscriptionType: String, Codable, Sendable {
     case paneScrollChanged = "pane.scroll_changed"
     case paneOutputMatched = "pane.output_matched"
     case layoutUpdated = "layout.updated"
+    /// A card, an answer, a receipt or a message changed in the machine's Feed. Owner-only;
+    /// a herdr that predates it refuses the subscription.
+    case feedChanged = "feed.changed"
 }
 
 /// A single subscription entry. Pane-scoped kinds require `paneID`; the server
