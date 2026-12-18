@@ -39,6 +39,18 @@ public struct FeedWork: Codable, Sendable, Hashable {
         (self.endedAt, self.deliveredAt) = (endedAt, deliveredAt)
     }
 
+    /// The work as part of what the card asks (`FeedEntry.shown`): every field but those that
+    /// report progress and move on while the owner reads. A field added later counts unless
+    /// it is named here.
+    static let live: Set<String> = ["progress", "progressAt", "eta", "agent", "priority"]
+
+    var shown: [String] {
+        Mirror(reflecting: self).children.compactMap { child in
+            guard let label = child.label, !Self.live.contains(label) else { return nil }
+            return "work." + label + "=" + String(describing: child.value)
+        }
+    }
+
     /// Blocked on the owner: bucket 1 even without a question.
     public var waitsForOwner: Bool {
         guard state == .blocked, let on = blockedOn?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
@@ -243,16 +255,21 @@ public enum FeedThreads {
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
             let head = members.last { !$0.cardID.contains("/") } ?? members.last!
-            // Every answered round's state counts, not only the newest: an answer still with its
-            // asker keeps the workstream moving, an overdue or failed one blocks it, until that
-            // asker reports, whatever later rounds did.
-            let rounds = members.filter { $0.reply != nil }.map { round in
+            // Every round's own state counts, whatever later rounds did and whether or not its
+            // reply could be read: an answer still with its asker keeps the workstream moving,
+            // an overdue or failed one blocks it, until that asker reports.
+            let rounds = members.map { round in
                 round.state == .overdue || round.state == .failed ? FeedBucket.blocked
                     : round.state == .answeredWaiting ? .moving : .settled
             }
-            let bucket = ([bucket(head, at: now)] + rounds).min()!
+            // The work is the live card's. A kept answer's work block is what the card said when
+            // it was asked, not what the work is now.
+            let live = !head.cardID.contains("/")
+            var current = head
+            if !live { current.work = nil }
+            let bucket = ([bucket(current, at: now)] + rounds).min()!
             let updated = (members.compactMap(activity) + members.flatMap { ($0.history ?? []).compactMap(\.date) }).max()
-            return FeedThread(head: head, members: members, bucket: bucket, priority: head.work?.priority, updatedAt: updated)
+            return FeedThread(head: head, members: members, bucket: bucket, priority: current.work?.priority, updatedAt: updated)
         }
         return threads.enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)

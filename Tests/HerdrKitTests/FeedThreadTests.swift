@@ -176,6 +176,24 @@ final class FeedThreadTests: XCTestCase {
         let c = try FeedCards.entry(file("q", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve A","progress":"2"}}"#))
         XCTAssertNotEqual(a.shown, b.shown)
         XCTAssertEqual(a.shown, c.shown)   // progress moves on while the owner reads
+        let next = try FeedCards.entry(file("q", #"{"title":"t","work":{"state":"blocked","blocked_on":"you: approve A","progress":"1","next":"send $400 to B"}}"#))
+        XCTAssertNotEqual(a.shown, next.shown)   // every other work field is part of the card
+    }
+
+    func testOnlyTheLiveCardsWorkIsCurrentAndEveryRoundsStateCounts() throws {
+        // A kept answer whose card once waited on the owner: done now, so not needs-you.
+        let kept = try entries([file("q-a/1", #"{"title":"t","date":"2026-12-17T09:00:00Z","work":{"state":"blocked","blocked_on":"you: approve"}}"#,
+                                     state: .done, reply: #"{"text":"ok","at":"2026-12-17T10:00:00Z"}"#,
+                                     question: FeedQuestion(id: "q-a", generation: "g1"))])
+        XCTAssertEqual(FeedThreads.threads(kept, at: now).first?.bucket, .settled)
+        // An overdue round whose reply can't be read still blocks the thread.
+        let unread = try entries([
+            file("q-a/1", #"{"title":"t","date":"2026-12-17T09:00:00Z"}"#, state: .overdue, reply: "not json",
+                 question: FeedQuestion(id: "q-a", generation: "g1")),
+            file("q-a/2", #"{"title":"t","date":"2026-12-17T09:00:00Z"}"#, state: .done, reply: #"{"text":"two","at":"2026-12-17T11:00:00Z"}"#,
+                 question: FeedQuestion(id: "q-a", generation: "g2")),
+        ])
+        XCTAssertEqual(FeedThreads.threads(unread, at: now).first?.bucket, .blocked)
     }
 
     func testASpanOfTime() {

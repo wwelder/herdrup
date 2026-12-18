@@ -162,8 +162,21 @@ final class FeedStore: ObservableObject {
         /// When the request that served `entries` started, or when an answer given here
         /// last changed them: how old this machine's count of waiting cards is.
         var readAt = Date.distantPast
+        /// The connection it was read over (`SavedHost.connectionKey`); nil for what the cache
+        /// kept. A machine edited in place keeps its id, not its feed.
+        var endpoint: String? = nil
     }
     private var machines: [String: Served] = [:]
+
+    /// Whether what `machine` lists was read over the connection it is saved with now, so an
+    /// answer or a message for one of its cards goes where the card came from.
+    private func current(_ machine: String?) -> Bool {
+        #if DEBUG
+        if FeedMock.listing != nil { return true }
+        #endif
+        guard let machine, let endpoint = machines[machine]?.endpoint else { return false }
+        return SavedHostsStore.shared.hosts.first { $0.id.uuidString == machine }?.connectionKey == endpoint
+    }
     /// Bumped by an answer, so a list fetched before it can't put the card back as unanswered.
     private var generation = 0
 
@@ -399,6 +412,13 @@ final class FeedStore: ObservableObject {
         let machine = host.id.uuidString
         // A machine saved without its secret on this phone has no feed to read here.
         guard FleetClients.shared.client(for: host) != nil else { return }
+        // Edited to another host or user since its feed was read: that feed is not this one's.
+        if let endpoint = machines[machine]?.endpoint, endpoint != host.connectionKey {
+            machines[machine] = nil
+            listedIn[machine] = nil
+            sentMessages = sentMessages.filter { !$0.key.hasPrefix(FeedThreads.exact(machine) + "|") }
+            merge()
+        }
         let started = generation
         let reading = readingsBegun
         let asked = Date()
@@ -422,7 +442,7 @@ final class FeedStore: ObservableObject {
             }
             if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
-                                       messages: listing.messages, readAt: asked)
+                                       messages: listing.messages, readAt: asked, endpoint: host.connectionKey)
             for card in cards where card.outcome != nil { outputs[card.asking] = nil }
             // Only this machine's listing settles what was sent to it, card by card.
             let listedTokens = Set((listing.messages ?? []).map {
@@ -438,6 +458,8 @@ final class FeedStore: ObservableObject {
             adoptLegacyReadMarks(machine, cards)
             settleMarks(machine, cards)
         } catch {
+            // Leaving the Feed cancels a reading: that says nothing about the machine.
+            if error is CancellationError || Task.isCancelled { return }
             var kept = machines[machine] ?? Served()
             let transport = error as? TransportError
             if transport?.machineHasNoHerdr == true, kept.entries.isEmpty {
@@ -629,7 +651,7 @@ final class FeedStore: ObservableObject {
         // waiting (`FeedCards.takesAnswer`). A copy that only a star or the cache keeps, and
         // a card that changed or was settled while a confirmation was open or since the
         // tap, get nothing.
-        guard let entry = self.entry(asking),
+        guard let entry = self.entry(asking), current(entry.machine),
               FeedCards.takesAnswer(shown, listed: entry, machineListed: shown.machine.map { listedIn[$0] != nil } ?? true) else {
             failure = Failure(title: "Not sent",
                               message: "This card is no longer in the feed as it was shown, so nothing was sent.")
@@ -760,7 +782,7 @@ final class FeedStore: ObservableObject {
     /// asked again since. A kept round without a generation names its question by id alone,
     /// which may be a newer asking, so it takes none.
     func takesDiscussion(_ entry: FeedEntry) -> Bool {
-        guard machines[entry.machine ?? ""]?.messages != nil,
+        guard current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
               let listed = self.entry(entry.asking), listed.shown == entry.shown else { return false }
         return entry.question?.generation != nil || !entry.cardID.contains("/")
     }
@@ -833,15 +855,24 @@ final class FeedStore: ObservableObject {
     }
 
     private func listen(_ host: SavedHost) async {
-        guard let client = FleetClients.shared.feedClient(for: host) else { return }
-        do {
-            for try await line in client.subscribe([Subscription(.feedChanged)]) {
-                if case .event(let kind, _, _) = line, kind == SubscriptionType.feedChanged.rawValue {
-                    await load(fresh: true)
+        // Again after a stream ends or fails, with the client for the session that serves the
+        // feed now (a reading may have found another), waiting longer each time it fails at once.
+        var wait: UInt64 = 5
+        while !Task.isCancelled {
+            if let client = FleetClients.shared.feedClient(for: host) {
+                let began = Date()
+                do {
+                    for try await line in client.subscribe([Subscription(.feedChanged)]) {
+                        if case .event(let kind, _, _) = line, kind == SubscriptionType.feedChanged.rawValue {
+                            await load(fresh: true)
+                        }
+                    }
+                } catch {
+                    // A herdr that predates the event refuses it; the poll stands in meanwhile.
                 }
+                wait = Date().timeIntervalSince(began) > 60 ? 5 : min(wait * 2, 300)
             }
-        } catch {
-            // A herdr that predates the event refuses it; the poll stands in.
+            do { try await Task.sleep(nanoseconds: wait * 1_000_000_000) } catch { return }
         }
     }
 
