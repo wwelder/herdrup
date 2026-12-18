@@ -29,7 +29,7 @@ enum WidgetSync {
         }
         return write(reload: reload) {
             if let saved = $0.machine, let expected, saved != expected { return false }
-            guard readAt > $0.updatedAt else { return false }
+            guard $0.isReplaced(by: usage, from: machine, readAt: readAt) else { return false }
             $0.apm = numbers.apm   // nil = no server measured it in the last minute: "–"
             $0.usage = usage
             $0.machine = machine.isEmpty ? $0.machine : machine
@@ -37,6 +37,46 @@ enum WidgetSync {
             return true
         }
     }
+
+    #if !HERDR_WIDGET_EXTENSION
+    private static var lookedElsewhere = Date.distantPast
+
+    /// The machine open in the app (`shown`, `SessionChoice.machineKey`) reports no account
+    /// usage: herdr answers `accounts.list` from its own `[[accounts]]` only, never a
+    /// federated machine's. Take one answer from a saved machine that reports some, the one
+    /// the widget shows already first, so the widget keeps the owner's usage whichever
+    /// machine the app is on. At most every two minutes, like the widget's own refresh.
+    // ponytail: with no saved machine reporting usage, each look asks every one of them
+    // once (over the Feed's connections). Remember which report none if that ever matters.
+    static func updateUsage(notFrom shown: String) async {
+        guard Date().timeIntervalSince(lookedElsewhere) >= 2 * 60 else { return }
+        lookedElsewhere = Date()
+        let current = WidgetSnapshot.load()?.machine?.split(separator: "#").first.map(String.init)
+        let saved: [(host: SavedHost, creds: SSHCredentials)] = SavedHostsStore.shared.hosts.compactMap { host in
+            SavedHostsStore.shared.credentials(for: host).map { (host, $0) }
+        }.filter { SessionChoice.machineKey($0.creds) != shown }
+        let first = saved.filter { SessionChoice.machineKey($0.creds) == current }
+        for (host, var creds) in first + saved.filter({ SessionChoice.machineKey($0.creds) != current }) {
+            guard let base = FleetClients.shared.client(for: host) else { continue }
+            creds.session = SessionChoice.remembered(for: creds)
+            let started = Date()
+            var numbers: MachineNumbers?
+            do {
+                numbers = try await (base.forSession(creds.session) ?? base).machineNumbers()
+            } catch TransportError.daemonUnavailable {
+                // That session is not running (a machine may run named sessions only).
+                guard let running = HerdrSession.anyRunning((try? await base.listSessions()) ?? []) else { continue }
+                creds.session = running.default ? nil : running.name
+                numbers = try? await base.forSession(creds.session)?.machineNumbers()
+            } catch {
+                continue
+            }
+            guard let numbers, !accountUsage(accounts: numbers.accounts).isEmpty else { continue }
+            update(numbers, readAt: started, machine: SessionChoice.widgetKey(creds))
+            return
+        }
+    }
+    #endif
 
     /// The Feed's side (`WidgetSnapshot.setPending(total:byMachine:)`): the cards waiting for
     /// the owner, as the Live Activity counts them, and each machine's part of them (by

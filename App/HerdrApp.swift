@@ -3681,10 +3681,15 @@ struct TerminalHomeView: View {
     }
 
     /// Hand the home-screen widgets the last `accounts.list` answer: usage, APM and cards
-    /// together (WidgetSync skips unchanged snapshots).
+    /// together (WidgetSync skips unchanged snapshots). A machine without accounts of its
+    /// own leaves the usage to a saved machine that has some (`WidgetSync.updateUsage`).
     private func syncWidgets() {
         guard let machineNumbers else { return }
         WidgetSync.update(machineNumbers.numbers, readAt: machineNumbers.readAt, machine: widgetMachine)
+        if accountUsage(accounts: machineNumbers.numbers.accounts).isEmpty, !widgetMachine.isEmpty {
+            let shown = String(widgetMachine.split(separator: "#")[0])
+            Task { await WidgetSync.updateUsage(notFrom: shown) }
+        }
     }
 
     /// The connected session's name as the pills show it.
