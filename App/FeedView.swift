@@ -159,6 +159,10 @@ final class FeedStore: ObservableObject {
         var served = false
         /// The owner's messages about its cards; nil from a herdr without `feed.discuss`.
         var messages: [FeedMessage]? = nil
+        /// The owner's order of each source's cards; nil from a herdr without `feed.order`.
+        var orders: [FeedOrder]? = nil
+        /// The owner's requests; nil from a herdr without `feed.create`.
+        var requests: [FeedRequest]? = nil
         /// When the request that served `entries` started, or when an answer given here
         /// last changed them: how old this machine's count of waiting cards is.
         var readAt = Date.distantPast
@@ -364,7 +368,8 @@ final class FeedStore: ObservableObject {
                 let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
                 machines = [:]
                 machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
-                                                    messages: mock.messages ?? [])
+                                                    messages: mock.messages ?? [], orders: mock.orders,
+                                                    requests: mock.requests)
             }
             merge()
             loaded = true
@@ -441,8 +446,11 @@ final class FeedStore: ObservableObject {
                 }
             }
             if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
+            if let why = listing.ordersError { broken.append("\(host.label): orders: \(why)") }
+            if let why = listing.requestsError { broken.append("\(host.label): requests: \(why)") }
             machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
-                                       messages: listing.messages, readAt: asked, endpoint: host.connectionKey)
+                                       messages: listing.messages, orders: listing.orders, requests: listing.requests,
+                                       readAt: asked, endpoint: host.connectionKey)
             for card in cards where card.outcome != nil { outputs[card.asking] = nil }
             // Only this machine's listing settles what was sent to it, card by card.
             let listedTokens = Set((listing.messages ?? []).map {
@@ -673,15 +681,18 @@ final class FeedStore: ObservableObject {
         do {
             // herdr checks the generation against the card it has now, and refuses the answer
             // when the card has been asked again since.
+            // And to the card's revision as listed, which reads as the card shown
+            // (`takesAnswer`): a rewrite since is refused too.
             outputs[asking] = try await client.feedAnswer(source: entry.source, id: entry.cardID,
                                                          generation: entry.question?.generation,
+                                                         revision: entry.revision,
                                                          action: choice.action?.id, text: choice.text)
             answered = true
         } catch let error as APIError {
             switch error.code {
             case "feed_card_changed":
-                failure = Failure(title: "The question changed",
-                                  message: "This card was asked again after it was shown here, so your answer was not sent. Open it again from the Feed to answer the question it asks now.")
+                failure = Failure(title: "The card changed",
+                                  message: "This card changed after it was shown here, so your answer was not sent. Open it again from the Feed to answer it as it reads now.")
             case "feed_already_answered":
                 failure = Failure(title: "Already answered",
                                   message: "This card has an answer already, from another device or a moment ago. Yours was not sent.")
@@ -755,7 +766,7 @@ final class FeedStore: ObservableObject {
     @Published private(set) var sentMessages: [String: [FeedMessage]] = [:]
 
     /// The filter's cards as threads in the owner's four buckets, each in its order (§3.3).
-    var threads: [FeedThread] { FeedThreads.threads(picked) }
+    var threads: [FeedThread] { FeedThreads.threads(picked, orders: orders) }
 
     /// The timeline's buckets, empty ones left out. Settled threads the owner has read stay
     /// out while read cards are hidden, as the timeline always did.
@@ -774,7 +785,144 @@ final class FeedStore: ObservableObject {
     func thread(_ entry: FeedEntry) -> FeedThread? {
         // Ranked among all of the feed's threads, as the timeline ranks them.
         let key = FeedThreads.key(entry)
-        return FeedThreads.threads(entries).first { $0.key == key }
+        return FeedThreads.threads(entries, orders: orders).first { $0.key == key }
+    }
+
+    // MARK: The owner's order (`feed.order`)
+
+    /// Moves made here not yet written, by `FeedThreads.orderKey`: shown at once.
+    @Published private(set) var pendingOrders: [String: FeedOrder] = [:]
+
+    /// The owner's orders as the machines keep them, with the moves on their way over them.
+    var orders: [String: FeedOrder] {
+        var orders: [String: FeedOrder] = [:]
+        for (machine, served) in machines {
+            for order in served.orders ?? [] { orders[FeedThreads.orderKey(machine: machine, source: order.source)] = order }
+        }
+        return orders.merging(pendingOrders) { _, pending in pending }
+    }
+
+    /// Whether the thread can be moved: a prioritised workstream whose machine keeps orders,
+    /// read over the connection it is saved with.
+    func takesOrder(_ thread: FeedThread) -> Bool {
+        thread.priority != nil && thread.bucket != .settled && current(thread.head.machine)
+            && machines[thread.head.machine ?? ""]?.orders != nil
+    }
+
+    /// The owner dragged a card in its bucket (`List.onMove` over `shown`, that bucket's rows).
+    /// A move is among the rows of the card's own machine and source it can order; others in
+    /// between don't count, and a move that changes nothing sends nothing. It shows at once
+    /// and goes to the machine over the order shown, so another device's order is never lost.
+    func reorder(_ shown: [FeedThread], from: IndexSet, to: Int) {
+        guard from.count == 1, let first = from.first, shown.indices.contains(first), takesOrder(shown[first]) else { return }
+        let picked = shown[first]
+        let source = FeedThreads.orderKey(picked.head)
+        let peer = { (t: FeedThread) in FeedThreads.orderKey(t.head) == source && self.takesOrder(t) }
+        let peers = shown.filter(peer).map(\.id)
+        let moved = FeedThreads.moved(peers, from: [peers.firstIndex(of: picked.id)!],
+                                      to: shown[..<min(max(to, 0), shown.count)].filter(peer).count)
+        guard moved != peers else { return }
+        let byID = Dictionary(shown.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // The source's order across buckets 1–3, this bucket's part as the owner left it.
+        var order: [String] = []
+        for bucket in [FeedBucket.needsYou, .blocked, .moving] {
+            let rows = bucket == picked.bucket ? moved.compactMap { byID[$0] } : threads.filter { $0.bucket == bucket && peer($0) }
+            order += rows.map(\.head.questionID)
+        }
+        let mine = FeedOrder(source: picked.head.source, order: order, orderAt: "")
+        pendingOrders[source] = mine
+        // One write per source at a time, each over the order the one before left; a move
+        // superseded while it waited is not sent, the newer one is.
+        let card = picked.head
+        let before = orderWrites[source]
+        orderWrites[source] = Task {
+            await before?.value
+            guard pendingOrders[source] == mine else { return }
+            await sendOrder(mine, of: card, key: source)
+            if pendingOrders[source] == mine { pendingOrders[source] = nil }
+        }
+    }
+
+    private var orderWrites: [String: Task<Void, Never>] = [:]
+
+    private func sendOrder(_ order: FeedOrder, of card: FeedEntry, key: String) async {
+        #if DEBUG
+        if FeedMock.listing != nil {
+            machines[FeedMock.machine]?.orders = [FeedOrder(source: order.source, order: order.order,
+                                                            orderAt: ISO8601DateFormatter().string(from: Date()))]
+            return
+        }
+        #endif
+        guard let machine = card.machine, let client = FleetClients.shared.feedClient(forMachine: machine) else {
+            failure = Failure(title: "Order not changed", message: "The machine this card came from is no longer saved on this device.")
+            return
+        }
+        let shown = (machines[machine]?.orders ?? []).first { FeedThreads.exact($0.source) == FeedThreads.exact(order.source) }
+        do {
+            let set = try await client.feedOrder(source: order.source, order: order.order, base: shown)
+            // What the machine keeps now, until its next listing says more.
+            var orders = (machines[machine]?.orders ?? []).filter { FeedThreads.exact($0.source) != FeedThreads.exact(set.source) }
+            orders.append(set)
+            machines[machine]?.orders = orders
+        } catch HerdrClient.FeedFeatureError.orderChanged {
+            failure = Failure(title: "Order not changed",
+                              message: "The order changed on another device since it was shown here. The Feed shows it now; move the card again if you still want to.")
+            Task { await load(fresh: true) }
+        } catch HerdrClient.FeedFeatureError.unsupported(let method) {
+            failure = Failure(title: "Order not changed", message: "The herdr on this machine predates \(method). Update herdr there from Settings.")
+        } catch let error as APIError {
+            failure = Failure(title: "Order not changed", message: error.message)
+        } catch {
+            if error is CancellationError { return }
+            failure = Failure(title: "Order not changed", message: error.localizedDescription)
+        }
+    }
+
+    // MARK: New card (`feed.create`)
+
+    /// The machines that take a new card: those whose herdr keeps requests, read over the
+    /// connection they are saved with.
+    struct Machine: Identifiable, Hashable {
+        /// `SavedHost.id.uuidString`.
+        let id: String
+        let label: String
+    }
+
+    var createHosts: [Machine] {
+        #if DEBUG
+        if FeedMock.listing != nil { return [Machine(id: FeedMock.machine, label: "Mock")] }
+        #endif
+        return SavedHostsStore.shared.hosts.map { Machine(id: $0.id.uuidString, label: $0.label) }
+            .filter { machines[$0.id]?.requests != nil && current($0.id) }
+    }
+
+    /// The sources a machine serves: what a new card can go to there.
+    func sources(on machine: String?) -> [String] {
+        (machine.flatMap { machines[$0]?.sources } ?? []).sorted()
+    }
+
+    /// Asks `source` on `machine` to take something on. Returns whether it went.
+    func create(on machine: String, source: String, title: String, body: String) async -> Bool {
+        #if DEBUG
+        if FeedMock.listing != nil { return true }
+        #endif
+        guard current(machine), let client = FleetClients.shared.feedClient(forMachine: machine) else {
+            failure = Failure(title: "Not sent", message: "This machine is no longer saved on this device as it was read.")
+            return false
+        }
+        do {
+            let request = try await client.feedCreate(source: source, title: title, body: body)
+            machines[machine]?.requests?.insert(request, at: 0)
+            Task { await load(fresh: true) }
+            return true
+        } catch HerdrClient.FeedFeatureError.unsupported(let method) {
+            failure = Failure(title: "Not sent", message: "The herdr on this machine predates \(method). Update herdr there from Settings.")
+        } catch let error as APIError {
+            failure = Failure(title: "Not sent", message: error.message)
+        } catch {
+            failure = Failure(title: "Not sent", message: error.localizedDescription)
+        }
+        return false
     }
 
     /// Whether the card's machine keeps the owner's messages (`feed.discuss`).
@@ -916,6 +1064,9 @@ struct FeedView: View {
     @ObservedObject private var store = FeedStore.shared
     @State private var path: [FeedPage] = []
     @Environment(\.scenePhase) private var scenePhase
+    /// Active while the owner drags workstreams into their order.
+    @State private var editMode: EditMode = .inactive
+    @State private var creating = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -950,7 +1101,8 @@ struct FeedView: View {
             }
             Task { await store.load() }
         }
-        .modifier(FeedAnswerPrompts(shown: path.isEmpty))
+        .modifier(FeedAnswerPrompts(shown: path.isEmpty && !creating))
+        .sheet(isPresented: $creating) { FeedCreateSheet() }
         .task { await store.load() }
         // Live while on screen: `feed.changed`, with a light poll on a herdr without it.
         .task(id: scenePhase == .active) {
@@ -988,6 +1140,25 @@ struct FeedView: View {
             }
             .accessibilityIdentifier("feed-timeline")
             Spacer(minLength: 8)
+            if editMode.isEditing {
+                Button("Done") { editMode = .inactive }
+                    .font(Typography.app(15, .semibold))
+                    .accessibilityIdentifier("feed-reorder-done")
+            }
+            if !store.createHosts.isEmpty {
+                Button { creating = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Palette.text)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .gramGlass(Capsule())
+                .keyboardShortcut("n", modifiers: .command)
+                .accessibilityLabel("New card")
+                .accessibilityIdentifier("feed-new-card")
+            }
             let unread = store.visible.filter { !store.isRead($0) }
             Button {
                 store.setRead(unread, true)
@@ -1050,7 +1221,10 @@ struct FeedView: View {
                         }
                     } else {
                         Section {
-                            ForEach(group.threads) { thread in activeRow(thread, in: group.threads) }
+                            ForEach(group.threads) { thread in
+                                activeRow(thread, in: group.threads).moveDisabled(!store.takesOrder(thread))
+                            }
+                            .onMove { store.reorder(group.threads, from: $0, to: $1) }
                         } header: {
                             sectionHeader("\(group.bucket.title) (\(group.threads.count))", tint: tint(group.bucket))
                                 .accessibilityIdentifier("feed-bucket-\(group.bucket)")
@@ -1104,6 +1278,7 @@ struct FeedView: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.editMode, $editMode)
         .scrollContentBackground(.hidden)
         .modifier(NoTopScrollEdgeEffect())
         .refreshable { store.settle(); await store.load() }
@@ -1140,6 +1315,19 @@ struct FeedView: View {
         }
         .listRowBackground(Palette.ground)
         .contextMenu {
+            if store.takesOrder(thread), let index = shown.firstIndex(of: thread) {
+                // Up and down among the rows the source's order names: same machine and source.
+                let peers = shown.indices.filter {
+                    FeedThreads.orderKey(shown[$0].head) == FeedThreads.orderKey(entry) && store.takesOrder(shown[$0])
+                }
+                Button { editMode = .active } label: { Label("调整优先级", systemImage: "arrow.up.arrow.down") }
+                if let above = peers.last(where: { $0 < index }) {
+                    Button { store.reorder(shown, from: [index], to: above) } label: { Label("Move up", systemImage: "arrow.up") }
+                }
+                if let below = peers.first(where: { $0 > index }) {
+                    Button { store.reorder(shown, from: [index], to: below + 1) } label: { Label("Move down", systemImage: "arrow.down") }
+                }
+            }
             Button { store.toggleStar(entry) } label: {
                 Label(store.isStarred(entry) ? "Unstar" : "Star", systemImage: store.isStarred(entry) ? "star.slash" : "star")
             }

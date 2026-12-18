@@ -224,4 +224,111 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertEqual(FeedTime.span(3 * 3600 + 12 * 60), "3 h 12 min")
         XCTAssertEqual(FeedTime.span(53 * 3600 + 40 * 60), "2 d 5 h")
     }
+    // MARK: - (B) the owner's order, new cards, answers held to the card shown
+
+    func testTheOwnersNewerOrderTakesPlacesOneToN() throws {
+        func work(_ p: Double, orderAt: String? = nil) -> String {
+            #"{"title":"t","work":{"state":"moving","priority":\#(p)\#(orderAt.map { #","order_at":"\#($0)""# } ?? "")}}"#
+        }
+        let cards = try entries([file("a", work(1)), file("b", work(2)), file("c", work(3)),
+                                 file("z", work(1), source: "other")])
+        let key = FeedThreads.orderKey(machine: "m1", source: "fleet")
+        let order = FeedOrder(source: "fleet", order: ["c", "a"], orderAt: "2026-12-18T10:00:00Z")
+        let ordered = FeedThreads.threads(cards, orders: [key: order], at: now)
+        XCTAssertEqual(ordered.filter { $0.head.source == "fleet" }.map(\.head.cardID), ["c", "a", "b"])
+        XCTAssertEqual(ordered.first { $0.head.cardID == "c" }?.priority, 1)
+        XCTAssertEqual(ordered.first { $0.head.cardID == "z" }?.priority, 1, "another source keeps its own")
+        // Once the publisher says it applied that order, its priorities are the order.
+        let applied = try entries([file("a", work(1, orderAt: "2026-12-18T10:00:00Z")), file("b", work(2)), file("c", work(3))])
+        XCTAssertEqual(FeedThreads.threads(applied, orders: [key: order], at: now).map(\.head.cardID), ["a", "b", "c"])
+        // A move not written yet counts at once.
+        let pending = FeedOrder(source: "fleet", order: ["b"], orderAt: "")
+        XCTAssertEqual(FeedThreads.threads(applied, orders: [key: pending], at: now).map(\.head.cardID), ["b", "a", "c"])
+        XCTAssertEqual(FeedThreads.moved(["a", "b", "c"], from: [2], to: 0), ["c", "a", "b"])
+        XCTAssertEqual(FeedThreads.moved(["a", "b", "c"], from: [0], to: 3), ["b", "c", "a"])
+    }
+
+    func testTheListingCarriesOrdersRequestsAndRevisions() throws {
+        let json = #"""
+        {"type":"feed_list","cards":[{"source":"fleet","id":"q-a","card":"{\"title\":\"t\"}","revision":"ab12"}],
+         "orders":[{"source":"fleet","order":["q-a"],"order_at":"2026-12-18T10:00:00Z"},{"source":1}],
+         "requests":[{"request":"r1","source":"fleet","title":"Do it","at":"2026-12-18T09:00:00Z"}]}
+        """#
+        let listing = try JSONDecoder().decode(HerdrClient.FeedListing.self, from: Data(json.utf8))
+        XCTAssertEqual(listing.orders, [FeedOrder(source: "fleet", order: ["q-a"], orderAt: "2026-12-18T10:00:00Z")])
+        XCTAssertEqual(listing.requests?.first?.body, "")
+        XCTAssertEqual(try FeedCards.entry(XCTUnwrap(listing.cards?.first)).revision, "ab12")
+        let old = try JSONDecoder().decode(HerdrClient.FeedListing.self, from: Data(#"{"cards":[]}"#.utf8))
+        XCTAssertNil(old.orders, "no reordering offered")
+        XCTAssertNil(old.requests, "no new card offered")
+    }
+
+    /// Answers each method with a canned line and records what was sent.
+    private final class Scripted: HerdrTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent: [(String, [String: Any])] = []
+        let replies: [String: String]
+        init(_ replies: [String: String]) { self.replies = replies }
+        var calls: [(String, [String: Any])] { lock.withLock { sent } }
+
+        func roundTrip(_ requestLine: String) async throws -> String {
+            let request = try JSONSerialization.jsonObject(with: Data(requestLine.utf8)) as? [String: Any]
+            let method = request?["method"] as? String ?? ""
+            lock.withLock { sent.append((method, request?["params"] as? [String: Any] ?? [:])) }
+            return replies[method] ?? #"{"id":"1","result":{"type":"feed_act","output":null}}"#
+        }
+
+        func stream(_ requestLine: String) -> AsyncThrowingStream<String, Error> {
+            AsyncThrowingStream { $0.finish() }
+        }
+    }
+
+    private static func failure(_ code: String) -> String {
+        #"{"id":"1","error":{"code":"\#(code)","message":"no"}}"#
+    }
+
+    func testAnAnswerIsHeldToTheCardShownWhereItsHerdrCan() async throws {
+        let held = Scripted([:])
+        _ = try await HerdrClient(transport: held).feedAnswer(source: "s", id: "q", generation: "g", revision: "r",
+                                                              action: "ok", text: nil)
+        XCTAssertEqual(held.calls.map(\.0), ["feed.act_shown"])
+        XCTAssertEqual(held.calls[0].1 as NSDictionary, ["source": "s", "id": "q", "generation": "g", "revision": "r", "action": "ok"])
+        // A card herdr can't hold, or an older herdr: feed.act, as before.
+        for reply in [Self.failure("feed_card_unguarded"), Self.failure("unknown_method")] {
+            let open = Scripted(["feed.act_shown": reply])
+            _ = try await HerdrClient(transport: open).feedAnswer(source: "s", id: "q", generation: "g", revision: "r",
+                                                                  action: "ok", text: nil)
+            XCTAssertEqual(open.calls.map(\.0), ["feed.act_shown", "feed.act"])
+        }
+        // A card changed since it was shown is refused, never answered anyway.
+        let changed = Scripted(["feed.act_shown": Self.failure("feed_card_changed")])
+        do {
+            _ = try await HerdrClient(transport: changed).feedAnswer(source: "s", id: "q", generation: "g", revision: "r",
+                                                                     action: "ok", text: nil)
+            XCTFail("answered a changed card")
+        } catch let error as APIError { XCTAssertEqual(error.code, "feed_card_changed") }
+        XCTAssertEqual(changed.calls.map(\.0), ["feed.act_shown"])
+        // Without a revision: feed.act alone.
+        let none = Scripted([:])
+        _ = try await HerdrClient(transport: none).feedAnswer(source: "s", id: "q", generation: "g", action: "ok", text: nil)
+        XCTAssertEqual(none.calls.map(\.0), ["feed.act"])
+    }
+
+    func testAnOrderGoesOverTheOneShown() async throws {
+        let ok = #"{"id":"1","result":{"type":"feed_ordered","source":"fleet","order":["b","a"],"order_at":"2026-12-18T11:00:00Z"}}"#
+        let first = Scripted(["feed.order": ok])
+        let set = try await HerdrClient(transport: first).feedOrder(source: "fleet", order: ["b", "a"], base: nil)
+        XCTAssertEqual(set.orderAt, "2026-12-18T11:00:00Z")
+        XCTAssertEqual(first.calls[0].1 as NSDictionary, ["source": "fleet", "order": ["b", "a"], "shown_none": true])
+        let next = Scripted(["feed.order": Self.failure("feed_order_changed")])
+        do {
+            _ = try await HerdrClient(transport: next).feedOrder(source: "fleet", order: ["a", "b"], base: set)
+            XCTFail("set over another device's order")
+        } catch HerdrClient.FeedFeatureError.orderChanged {}
+        XCTAssertEqual(next.calls[0].1 as NSDictionary, ["source": "fleet", "order": ["a", "b"], "base_order_at": "2026-12-18T11:00:00Z"])
+        let created = Scripted(["feed.create": #"{"id":"1","result":{"type":"feed_created","request":{"request":"r1","source":"fleet","title":"T","body":"B","at":"2026-12-18T11:00:00Z"}}}"#])
+        let request = try await HerdrClient(transport: created).feedCreate(source: "fleet", title: "T", body: "B")
+        XCTAssertEqual(request.request, "r1")
+        XCTAssertEqual(created.calls[0].1 as NSDictionary, ["source": "fleet", "title": "T", "body": "B"])
+    }
 }

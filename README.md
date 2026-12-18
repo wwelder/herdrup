@@ -93,7 +93,13 @@ herdr's JSON API exposes both, so panes and agents become real UI objects instea
   now and as it read when you tapped. A page whose card was asked again turns read-only and
   points to the Feed. A tapped notification opens its card to read and points to the Feed as
   well: a notification names no machine, so its page takes no answer, on any herdr. The Live
-  Activity's tap opens the Feed.
+  Activity's tap opens the Feed. On a herdr with card revisions, an answer goes only to the
+  card as it was shown: one its publisher rewrote since is refused, and the page says so. On a
+  herdr that keeps the owner's orders (`feed.order`), a workstream's place can be changed: drag
+  it (调整优先级 in its menu) or use Move up / Move down, among the cards of its own machine and
+  source. The order is set over the one shown, so a change made on another device is never
+  lost; it holds until the publisher renumbers its cards. On a herdr that keeps requests
+  (`feed.create`), + New card asks one of the machine's sources to take something on.
 - **omp Chat view** — an omp agent's page opens as a conversation read from its session file:
   your prompts as bubbles, its replies in rendered markdown, its thinking and tool steps folded
   into one expandable line, notes, the current checklist and questions you answer with a tap

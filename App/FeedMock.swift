@@ -54,7 +54,8 @@ enum FeedMock {
             ["source": "fleet", "id": "q-release", "message": "msg-1", "at": at(50), "text": "Why did round 1 wait a day?",
              "generation": "g2"],
         ]
-        return card(["cards": cards, "messages": messages])
+        // A herdr that keeps the owner's orders and requests: reordering and + New card are offered.
+        return card(["cards": cards, "messages": messages, "orders": [], "requests": []])
     }
 }
 #endif

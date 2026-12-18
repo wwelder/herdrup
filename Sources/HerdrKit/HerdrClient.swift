@@ -409,14 +409,24 @@ public actor HerdrClient {
         public let messages: [FeedMessage]?
         /// Why some source's messages could not be read, so that is never "no messages".
         public let messagesError: String?
+        /// The owner's order of each source's cards. Nil from a herdr without `feed.order`:
+        /// the app offers no reordering there.
+        public let orders: [FeedOrder]?
+        public let ordersError: String?
+        /// The owner's newest requests (`feed.create`). Nil from a herdr without them: the
+        /// app offers no new card there.
+        public let requests: [FeedRequest]?
+        public let requestsError: String?
 
-        public init(cards: [FeedCardFile]?, messages: [FeedMessage]? = nil, messagesError: String? = nil) {
+        public init(cards: [FeedCardFile]?, messages: [FeedMessage]? = nil, messagesError: String? = nil,
+                    orders: [FeedOrder]? = nil, requests: [FeedRequest]? = nil) {
             (self.cards, self.messages, self.messagesError) = (cards, messages, messagesError)
+            (self.orders, self.ordersError, self.requests, self.requestsError) = (orders, nil, requests, nil)
         }
 
         enum CodingKeys: String, CodingKey {
-            case cards, messages
-            case messagesError = "messages_error"
+            case cards, messages, orders, requests
+            case messagesError = "messages_error", ordersError = "orders_error", requestsError = "requests_error"
         }
 
         public init(from decoder: Decoder) throws {
@@ -425,6 +435,10 @@ public actor HerdrClient {
             // A malformed message never fails the listing.
             messages = (try? fields.decodeIfPresent(LenientList<FeedMessage>.self, forKey: .messages))?.map(\.items)
             messagesError = try? fields.decodeIfPresent(String.self, forKey: .messagesError)
+            orders = (try? fields.decodeIfPresent(LenientList<FeedOrder>.self, forKey: .orders))?.map(\.items)
+            ordersError = try? fields.decodeIfPresent(String.self, forKey: .ordersError)
+            requests = (try? fields.decodeIfPresent(LenientList<FeedRequest>.self, forKey: .requests))?.map(\.items)
+            requestsError = try? fields.decodeIfPresent(String.self, forKey: .requestsError)
         }
     }
 
@@ -449,6 +463,56 @@ public actor HerdrClient {
     public enum FeedFeatureError: Error, Equatable {
         /// The machine's herdr predates the method: update it there.
         case unsupported(String)
+        /// Another device changed the source's order since the one shown (`feed_order_changed`).
+        case orderChanged
+    }
+
+    private struct FeedOrderParams: Encodable {
+        let source: String
+        let order: [String]
+        let baseOrderAt: String?
+        let shownNone: Bool?
+        enum CodingKeys: String, CodingKey {
+            case source, order
+            case baseOrderAt = "base_order_at", shownNone = "shown_none"
+        }
+    }
+
+    /// Sets the owner's order of `source`'s cards (`feed.order`), over the order the owner was
+    /// shown: `base` as served, or none. THROWS `orderChanged` when another device set one
+    /// since. Returns the order as the machine keeps it, stamped by its clock.
+    public func feedOrder(source: String, order: [String], base: FeedOrder?) async throws -> FeedOrder {
+        let params = FeedOrderParams(source: source, order: order, baseOrderAt: base?.orderAt,
+                                     shownNone: base == nil ? true : nil)
+        do {
+            return try await call("feed.order", params, as: FeedOrder.self)
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.order") {
+            throw FeedFeatureError.unsupported("feed.order")
+        } catch let error as APIError where error.code == "feed_order_changed" {
+            throw FeedFeatureError.orderChanged
+        }
+    }
+
+    private struct FeedCreateParams: Encodable {
+        let source: String
+        let title: String
+        let body: String
+    }
+
+    private struct FeedCreated: Decodable {
+        let request: FeedRequest
+    }
+
+    /// Asks `source` to take something on (`feed.create`, "+ New card"). herdr keeps the
+    /// request; the source answers it with a card of its own.
+    @discardableResult
+    public func feedCreate(source: String, title: String, body: String) async throws -> FeedRequest {
+        do {
+            return try await call("feed.create", FeedCreateParams(source: source, title: title, body: body),
+                                  as: FeedCreated.self).request
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.create") {
+            throw FeedFeatureError.unsupported("feed.create")
+        }
     }
 
     private struct FeedDiscussParams: Encodable {
@@ -553,11 +617,31 @@ public actor HerdrClient {
     /// that question's, of the card as the owner saw it: herdr refuses the answer
     /// (`feed_card_changed`) when the card has been asked again since. Nil sends what
     /// `feedAct` sends. A name of its own, so `feedAct` stays the one function it was.
-    public func feedAnswer(source: String, id: String, generation: String?, action: String?,
-                           text: String?) async throws -> String? {
-        try await call("feed.act",
-                       FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
-                       as: FeedActResult.self).output
+    public func feedAnswer(source: String, id: String, generation: String?, revision: String? = nil,
+                           action: String?, text: String?) async throws -> String? {
+        // Held to the card shown where its herdr can hold it (`feed.act_shown`); a card it
+        // can't hold (`feed_card_unguarded`), or an older herdr, takes `feed.act` as before.
+        if let revision, let generation {
+            do {
+                return try await call("feed.act_shown",
+                                      FeedActShownParams(source: source, id: id, revision: revision,
+                                                         generation: generation, action: action, text: text),
+                                      as: FeedActResult.self).output
+            } catch let error as APIError where error.code == "feed_card_unguarded"
+                || Self.isUnknownMethod(error, "feed.act_shown") {}
+        }
+        return try await call("feed.act",
+                              FeedActParams(source: source, id: id, generation: generation, action: action, text: text),
+                              as: FeedActResult.self).output
+    }
+
+    private struct FeedActShownParams: Encodable {
+        let source: String
+        let id: String
+        let revision: String
+        let generation: String
+        let action: String?
+        let text: String?
     }
 
     private struct FeedMarkParams: Encodable {

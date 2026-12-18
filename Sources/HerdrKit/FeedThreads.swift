@@ -30,19 +30,23 @@ public struct FeedWork: Codable, Sendable, Hashable {
     public var agent: String?
     public var endedAt: Date?
     public var deliveredAt: Date?
+    /// The owner's order (`FeedOrder.orderAt`) this priority already reflects: an order no
+    /// newer than this is the publisher's now.
+    public var orderAt: Date?
 
     public init(state: State, priority: Double? = nil, blockedOn: String? = nil, blockedSince: Date? = nil,
                 until: Date? = nil, progress: String? = nil, progressAt: Date? = nil, next: String? = nil,
-                eta: String? = nil, agent: String? = nil, endedAt: Date? = nil, deliveredAt: Date? = nil) {
+                eta: String? = nil, agent: String? = nil, endedAt: Date? = nil, deliveredAt: Date? = nil,
+                orderAt: Date? = nil) {
         (self.state, self.priority, self.blockedOn, self.blockedSince, self.until) = (state, priority, blockedOn, blockedSince, until)
         (self.progress, self.progressAt, self.next, self.eta, self.agent) = (progress, progressAt, next, eta, agent)
-        (self.endedAt, self.deliveredAt) = (endedAt, deliveredAt)
+        (self.endedAt, self.deliveredAt, self.orderAt) = (endedAt, deliveredAt, orderAt)
     }
 
     /// The work as part of what the card asks (`FeedEntry.shown`): every field but those that
     /// report progress and move on while the owner reads. A field added later counts unless
     /// it is named here.
-    static let live: Set<String> = ["progress", "progressAt", "eta", "agent", "priority"]
+    static let live: Set<String> = ["progress", "progressAt", "eta", "agent", "priority", "orderAt"]
 
     var shown: [String] {
         Mirror(reflecting: self).children.compactMap { child in
@@ -65,7 +69,7 @@ public struct FeedWork: Codable, Sendable, Hashable {
         private enum Key: String, CodingKey {
             case state, priority, until, progress, next, eta, agent
             case blockedOn = "blocked_on", blockedSince = "blocked_since", progressAt = "progress_at"
-            case endedAt = "ended_at", deliveredAt = "delivered_at"
+            case endedAt = "ended_at", deliveredAt = "delivered_at", orderAt = "order_at"
         }
 
         init(from decoder: Decoder) throws {
@@ -85,7 +89,7 @@ public struct FeedWork: Codable, Sendable, Hashable {
                             blockedOn: text(.blockedOn), blockedSince: date(.blockedSince), until: date(.until),
                             progress: text(.progress), progressAt: date(.progressAt), next: text(.next),
                             eta: text(.eta), agent: text(.agent), endedAt: date(.endedAt),
-                            deliveredAt: date(.deliveredAt))
+                            deliveredAt: date(.deliveredAt), orderAt: date(.orderAt))
         }
     }
 }
@@ -175,6 +179,53 @@ public enum FeedBucket: Int, Comparable, Sendable, CaseIterable {
     }
 }
 
+/// The owner's order of one source's cards (`feed.order`), as its machine keeps it: card ids,
+/// top first, until the source's publisher applies it (`FeedWork.orderAt` at least as new).
+public struct FeedOrder: Decodable, Sendable, Equatable {
+    public let source: String
+    public let order: [String]
+    /// When the machine set it, exactly as served: what `feed.order` takes back as
+    /// `base_order_at`. Empty for a move not written yet.
+    public let orderAt: String
+
+    public init(source: String, order: [String], orderAt: String) {
+        (self.source, self.order, self.orderAt) = (source, order, orderAt)
+    }
+
+    /// A move not written yet, or a time this build can't read, counts as newest.
+    public var at: Date { FeedCards.parseDate(orderAt) ?? .distantFuture }
+
+    enum CodingKeys: String, CodingKey {
+        case source, order
+        case orderAt = "order_at"
+    }
+}
+
+/// Something the owner asked a source to take on (`feed.create`), as its machine keeps it. A
+/// source takes it on by publishing a card whose `from` is `owner/<request>`.
+public struct FeedRequest: Decodable, Sendable, Equatable, Hashable {
+    public let request: String
+    public let source: String
+    public let title: String
+    public let body: String
+    public let at: String
+
+    public init(request: String, source: String, title: String, body: String, at: String) {
+        (self.request, self.source, self.title, self.body, self.at) = (request, source, title, body, at)
+    }
+
+    enum CodingKeys: String, CodingKey { case request, source, title, body, at }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        (request, source, title) = try (fields.decode(String.self, forKey: .request),
+                                        fields.decode(String.self, forKey: .source),
+                                        fields.decode(String.self, forKey: .title))
+        body = (try? fields.decodeIfPresent(String.self, forKey: .body)) ?? ""
+        at = try fields.decode(String.self, forKey: .at)
+    }
+}
+
 /// One card's thread: the card that stands for it now and every round kept under its id.
 public struct FeedThread: Identifiable, Sendable, Hashable {
     /// The live card, or with none the newest round.
@@ -185,8 +236,9 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     /// The work as it stands: the live card's work block; nil when only kept answers are
     /// left, whose blocks are history. What buckets, orders and shows the workstream.
     public let work: FeedWork?
-    /// The order inside buckets 1–3: the work's priority.
-    public var priority: Double? { work?.priority }
+    /// The order inside buckets 1–3: the work's priority, or its place in the owner's newer
+    /// order (`FeedOrder`).
+    public let priority: Double?
     /// The newest activity: what orders bucket 4.
     public let updatedAt: Date?
 
@@ -244,7 +296,9 @@ public enum FeedThreads {
     /// - blocked: priority, then the longest real block first, then scheduled waits by their end;
     /// - moving: priority, then the newest progress first;
     /// - settled: the newest activity first.
-    public static func threads(_ entries: [FeedEntry],
+    /// `orders` holds the owner's orders by `orderKey`, used where newer than what the source
+    /// applied.
+    public static func threads(_ entries: [FeedEntry], orders: [String: FeedOrder] = [:],
                                at now: Date = Date()) -> [FeedThread] {
         var groups: [String: [FeedEntry]] = [:]
         var firstSeen: [String] = []
@@ -272,9 +326,10 @@ public enum FeedThreads {
             current.work = work
             let bucket = ([bucket(current, at: now)] + rounds).min()!
             let updated = (members.compactMap(activity) + members.flatMap { ($0.history ?? []).compactMap(\.date) }).max()
-            return FeedThread(head: head, members: members, bucket: bucket, work: work, updatedAt: updated)
+            return FeedThread(head: head, members: members, bucket: bucket, work: work,
+                              priority: work?.priority, updatedAt: updated)
         }
-        return threads.enumerated().sorted { a, b in
+        return withOwnerOrder(threads, orders: orders, applied: applied(entries)).enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
             if x.bucket != y.bucket { return x.bucket < y.bucket }
             if x.bucket != .settled, x.priority != y.priority {
@@ -302,6 +357,55 @@ public enum FeedThreads {
             default: return a.offset < b.offset
             }
         }.map(\.element)
+    }
+
+    /// The source an order is for: `machine|source`, by their bytes.
+    public static func orderKey(_ entry: FeedEntry) -> String {
+        orderKey(machine: entry.machine, source: entry.source)
+    }
+
+    public static func orderKey(machine: String?, source: String) -> String {
+        (machine.map { exact($0) + "|" } ?? "") + exact(source)
+    }
+
+    /// The newest order each source's live cards say their publisher applied, by `orderKey`.
+    static func applied(_ entries: [FeedEntry]) -> [String: Date] {
+        var applied: [String: Date] = [:]
+        for entry in entries where !entry.isKept {
+            guard let at = entry.work?.orderAt else { continue }
+            applied[orderKey(entry)] = max(applied[orderKey(entry)] ?? at, at)
+        }
+        return applied
+    }
+
+    /// The owner's order, where newer than what the source applied: the cards it lists take
+    /// places 1…n, the source's other prioritised cards follow in their old order.
+    private static func withOwnerOrder(_ threads: [FeedThread], orders: [String: FeedOrder],
+                                       applied: [String: Date]) -> [FeedThread] {
+        var result = threads
+        for (source, order) in orders where order.at > (applied[source] ?? .distantPast) {
+            let place = Dictionary(order.order.enumerated().map { (exact($1), $0) }, uniquingKeysWith: { a, _ in a })
+            let mine = result.indices.filter { orderKey(result[$0].head) == source && result[$0].priority != nil }
+            func at(_ index: Int) -> Int { place[exact(result[index].head.questionID)] ?? .max }
+            let ranked = mine.sorted { (at($0), result[$0].priority!) < (at($1), result[$1].priority!) }
+            for (rank, index) in ranked.enumerated() {
+                let t = result[index]
+                result[index] = FeedThread(head: t.head, members: t.members, bucket: t.bucket, work: t.work,
+                                           priority: Double(rank + 1), updatedAt: t.updatedAt)
+            }
+        }
+        return result
+    }
+
+    /// The order a drag leaves: `ids` with the ones at `from` moved to before `to`, as
+    /// `List.onMove` reports it.
+    public static func moved(_ ids: [String], from: IndexSet, to: Int) -> [String] {
+        var ids = ids
+        let picked = from.sorted().map { ids[$0] }
+        for index in from.sorted(by: >) { ids.remove(at: index) }
+        let target = to - from.filter { $0 < to }.count
+        ids.insert(contentsOf: picked, at: max(0, min(target, ids.count)))
+        return ids
     }
 
     /// Rounds in the order they were asked: by the card's date (one not dated yet is newest),

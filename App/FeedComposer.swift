@@ -67,3 +67,78 @@ struct FeedDiscussBar: View {
         }
     }
 }
+
+/// "+ New card": the owner asks a source to take something on, like opening a ticket
+/// (`feed.create`). The source answers with a card of its own, whose whole life stays on it.
+struct FeedCreateSheet: View {
+    @ObservedObject private var store = FeedStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var bodyText = ""
+    @State private var source = ""
+    /// The machine it goes to (`SavedHost.id.uuidString`): a source is a publisher on one machine.
+    @State private var machine: String? = FeedStore.shared.createHosts.first?.id
+    @State private var sending = false
+
+    var body: some View {
+        let options = store.sources(on: machine)
+        let ready = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending && options.contains(source)
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Title", text: $title)
+                        .accessibilityIdentifier("feed-create-title")
+                    TextField("What should happen?", text: $bodyText, axis: .vertical)
+                        .lineLimit(4...12)
+                        .accessibilityIdentifier("feed-create-body")
+                }
+                Section("For") {
+                    if store.createHosts.count > 1 {
+                        Picker("Machine", selection: $machine) {
+                            ForEach(store.createHosts) { Text(verbatim: $0.label).tag(Optional($0.id)) }
+                        }
+                    }
+                    Picker("Source", selection: $source) {
+                        ForEach(options, id: \.self) { Text(verbatim: $0).tag($0) }
+                    }
+                    .accessibilityIdentifier("feed-create-source")
+                }
+            }
+            .navigationTitle("New card")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                // Once sent it goes on to the machine: no Cancel that would only look like one.
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(sending) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(sending ? "Sending…" : "Create") {
+                        guard let machine else { return }
+                        sending = true
+                        Task {
+                            let made = await store.create(on: machine, source: source,
+                                                          title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                          body: bodyText.trimmingCharacters(in: .whitespacesAndNewlines))
+                            sending = false
+                            if made { dismiss() }
+                        }
+                    }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!ready)
+                    .accessibilityIdentifier("feed-create-send")
+                }
+            }
+            .interactiveDismissDisabled(sending)
+            // The machine picked is one that still takes requests, the source one it serves:
+            // `fleet` where there is one, as the orchestrator that takes most.
+            .onChange(of: store.createHosts.map(\.id), initial: true) { _, hosts in
+                if machine.map(hosts.contains) != true { machine = hosts.first }
+            }
+            .onChange(of: options, initial: true) { _, options in
+                if !options.contains(source) { source = options.contains("fleet") ? "fleet" : options.first ?? "" }
+            }
+            .alert(Text(verbatim: store.failure?.title ?? ""),
+                   isPresented: Binding(get: { store.failure != nil }, set: { if !$0 { store.failure = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(verbatim: store.failure?.message ?? "") }
+        }
+    }
+}
