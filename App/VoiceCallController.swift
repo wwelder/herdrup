@@ -65,6 +65,7 @@ final class VoiceCallController {
     @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var channel: VoiceCallChannel?
     @ObservationIgnored private var poll: Task<Void, Never>?
+    @ObservationIgnored private var hostStart: UInt64?
     @ObservationIgnored private var toast: Task<Void, Never>?
     @ObservationIgnored private var pendingMute: Bool?
     @ObservationIgnored private var held = false
@@ -98,6 +99,7 @@ final class VoiceCallController {
         let changed = "The orchestrator changed. Choose it again to start a call."
         guard selected == identity else { return finish(changed) }
         let call: VoiceCallStart
+        let previousTimestamp: UInt64?
         do {
             // Permission can sit open indefinitely. Resolve the original name
             // and pane again on the original session before starting the host.
@@ -108,6 +110,7 @@ final class VoiceCallController {
                     $0.machineID == nil && AgentChatSupport.isAgy($0.agent)
             }) else { return finish(changed) }
             if listing.originCapabilities?.voiceCall == false { throw VoiceCallError.unsupported }
+            previousTimestamp = target.model.store.entries.lazy.map(\.tsMs).max()
             call = try await client.voiceCallStart(target: identity.paneID)
         } catch {
             guard session == token else { return }
@@ -150,7 +153,7 @@ final class VoiceCallController {
             await link.hangup()
             return
         }
-        followTranscript(since: began)
+        followTranscript(client: client, callID: call.callID, previousTimestamp: previousTimestamp)
         // Keep draining through local hangup so the host can acknowledge it.
         for await event in link.events {
             guard session == token else { continue }
@@ -273,21 +276,45 @@ final class VoiceCallController {
 
     func polls(_ model: ChatModel) -> Bool { channel != nil && target?.model === model }
 
-    private func followTranscript(since start: Date) {
-        let threshold = UInt64(start.timeIntervalSince1970 * 1000)
+    private func followTranscript(client: HerdrClient, callID: String, previousTimestamp: UInt64?) {
+        let token = session
+        hostStart = nil
         poll = Task {
+            // Keep the one-second transcript loop independent of status RPC
+            // latency. Both the status and transcript timestamps are host time.
+            let clock = Task {
+                while !Task.isCancelled, session == token {
+                    let status = try? await client.voiceCallStatus(callID: callID)
+                    guard session == token, !Task.isCancelled else { return }
+                    if let start = status?.calls.first(where: { $0.callID == callID })?.startedUnixMs, start > 0 {
+                        hostStart = start
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
+            defer { clock.cancel() }
             while !Task.isCancelled, let target {
                 await target.model.refresh(client: target.client)
                 guard !Task.isCancelled else { return }
-                let latest = target.model.store.entries.reversed().lazy.filter { entry in
-                    guard case .step(let step) = entry.kind else { return false }
-                    return entry.tsMs >= threshold || step.status == .running
-                }.prefix(8)
-                let steps = Array(latest)
+                let steps = Self.recentSteps(in: target.model.store.entries, started: hostStart,
+                                             previousTimestamp: previousTimestamp)
                 if activity != steps { activity = steps }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+    }
+
+    /// Until status arrives, use the last entry seen before the start RPC.
+    /// With neither timestamp only steps still running are known to be live.
+    static func recentSteps(in entries: [TranscriptEntry], started: UInt64?,
+                            previousTimestamp: UInt64?) -> [TranscriptEntry] {
+        Array(entries.reversed().lazy.filter { entry in
+            guard case .step(let step) = entry.kind else { return false }
+            if step.status == .running { return true }
+            if let started { return entry.tsMs >= started }
+            return previousTimestamp.map { entry.tsMs > $0 } ?? false
+        }.prefix(8))
     }
 
     private func show(_ message: String) {

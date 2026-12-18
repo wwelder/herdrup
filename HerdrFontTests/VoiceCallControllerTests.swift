@@ -46,4 +46,18 @@ final class VoiceCallControllerTests: XCTestCase {
         call.type(on: remounted)
         XCTAssertEqual(call.focusRequest, 1)
     }
+
+    func testActivityUsesHostStartOrPriorTranscriptTimestamp() {
+        func steps(start: UInt64?, prior: UInt64?) -> [String] {
+            VoiceCallController.recentSteps(in: [
+                .init(id: "old", tsMs: 9, kind: .step(.init(tool: "read", intent: "", status: .ok))),
+                .init(id: "running", tsMs: 9, kind: .step(.init(tool: "read", intent: "", status: .running))),
+                .init(id: "first", tsMs: 10, kind: .step(.init(tool: "read", intent: "", status: .ok))),
+                .init(id: "next", tsMs: 11, kind: .step(.init(tool: "read", intent: "", status: .error)))
+            ], started: start, previousTimestamp: prior).map(\.id)
+        }
+        XCTAssertEqual(steps(start: 10, prior: 7), ["next", "first", "running"])
+        XCTAssertEqual(steps(start: nil, prior: 10), ["next", "running"])
+        XCTAssertEqual(steps(start: nil, prior: nil), ["running"])
+    }
 }
