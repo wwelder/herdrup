@@ -42,6 +42,40 @@ final class LiveVoiceEngine {
         try prepare()
     }
 
+    private static var routingOptions: AVAudioSession.CategoryOptions {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
+        guard !ProcessInfo.processInfo.isiOSAppOnMac else { return [] }
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP]
+        if #available(iOS 26.0, *) {
+            options.insert(.allowBluetoothHFP)
+        } else {
+            options.insert(.allowBluetooth)
+        }
+        return options
+        #endif
+    }
+
+    private static func configure(_ session: AVAudioSession) throws {
+        // Macs use the system's input and output. On mobile, a route can
+        // reject the optional speaker or Bluetooth profiles.
+        let options = routingOptions
+        if !options.isEmpty {
+            do {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                return
+            } catch { /* Retry with system routing. */ }
+        }
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [])
+        } catch {
+            // Keep full duplex and enable voice processing on the input
+            // node even when the device rejects the session's chat mode.
+            try session.setCategory(.playAndRecord, mode: .default, options: [])
+        }
+    }
+
     private func prepare() throws {
         guard let channel, !interrupted else { return }
         configuring = true
@@ -51,8 +85,7 @@ final class LiveVoiceEngine {
         }
         tearDownGraph()
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat,
-                                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        try Self.configure(session)
         try session.setActive(true)
         ownsAudioSession = true
         let engine = AVAudioEngine()
