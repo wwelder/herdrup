@@ -73,6 +73,12 @@ SIMULATOR_DAEMONS = {
     # mach_vm_allocate_kernel failed) mid-job (main run 50166003293, iphone-terminal).
     "RhizomePoster",
     "MobileCal",
+    # WidgetKit's timeline daemon, which hosts the app's HerdrWidgets: SIGABRT on its own
+    # scheduled-refresh queue (com.apple.chronod.nextScheduledTimelineRefresh), an
+    # unrecognized selector while it released an XPC activity's criteria block; Apple
+    # frames only, no app image loaded (main run 50218364470, iPad 11-inch desktop
+    # reference round). The widget extension crashes under its own name: still red.
+    "chronod",
 }
 IOS_SIMULATOR = 7
 MACOS = 1
