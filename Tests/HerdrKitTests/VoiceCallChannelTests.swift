@@ -281,6 +281,15 @@ final class VoiceCallChannelTests: XCTestCase {
             })
         let client = HerdrClient(transport: CitadelTransport(credentials: credentials, connection: connection,
                                                               backend: backend))
+        guard #available(macOS 15.0, *) else {
+            XCTAssertFalse(client.canMakeVoiceCalls)
+            do {
+                _ = try await client.voiceCallStart(target: "demo")
+                XCTFail("Started a call on macOS 14")
+            } catch VoiceCallError.unsupported {}
+            return
+        }
+        XCTAssertTrue(client.canMakeVoiceCalls)
         let channel = try await client.voiceCallChannel(callID: "id", version: "2")
         var events: [VoiceCallChannel.Event] = []
         for await event in channel.events { events.append(event) }

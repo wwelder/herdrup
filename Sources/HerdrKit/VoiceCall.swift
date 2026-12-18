@@ -84,6 +84,7 @@ public struct VoiceCallStatus: Decodable, Sendable {
 }
 
 public enum VoiceCallError: Error, Equatable, Sendable {
+    case unsupported
     case notAgy
     case needsRestart
     case busy(activeCallID: String?, activePaneID: String?)
@@ -110,6 +111,14 @@ public enum VoiceCallError: Error, Equatable, Sendable {
         default: return nil
         }
     }
+}
+
+/// Both the start RPC and the attachment require an exec link with writable
+/// stdin. A transport that can only issue JSON requests cannot make a call.
+protocol VoiceCallTransport: HerdrTransport {
+    var supportsVoiceCalls: Bool { get }
+    func voiceCallChannel(callID: String, version: String,
+                          stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel
 }
 
 /// Binary frames on voice-attach, in either direction. Length excludes the five-byte header.

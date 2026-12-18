@@ -6051,7 +6051,7 @@ struct TerminalPaneContent: View {
 
     private var liveCallTarget: VoiceCallTarget? {
         guard isForeground, voiceCallCapable, let voiceDestination, let agent, agent.name == transcriptSeenAgent,
-              ChatPreference.isAgy(agent.agent), client.isSSHMachine,
+              ChatPreference.isAgy(agent.agent), client.canMakeVoiceCalls,
               agent.machineID == nil, PaneInputChannel.canStream(pane: paneID) else { return nil }
         return VoiceCallTarget(destination: voiceDestination, client: client, agent: agent, model: chatModel)
     }

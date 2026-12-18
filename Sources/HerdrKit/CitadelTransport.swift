@@ -70,7 +70,7 @@ final class LateContinuation<T>: @unchecked Sendable {
     }
 }
 
-public actor CitadelTransport: HerdrTransport, MachineFederationTransport, SessionListingTransport {
+public actor CitadelTransport: HerdrTransport, MachineFederationTransport, SessionListingTransport, VoiceCallTransport {
     private let credentials: SSHCredentials
     /// The SSH connection one-off requests share. Siblings made with
     /// `forSession(_:)` hold the SAME core, so switching herdr sessions reuses the
@@ -480,11 +480,18 @@ public actor CitadelTransport: HerdrTransport, MachineFederationTransport, Sessi
         return channel
     }
 
+    /// The macOS 14 dedicated fallback (ExecStreamLink) only reads stdout.
+    nonisolated var supportsVoiceCalls: Bool {
+        if #available(macOS 15.0, *) { return true }
+        return false
+    }
+
     /// Always build the command here. The start reply's attach array is
     /// descriptive, never shell input. Each attempt leases one shared stream
     /// slot (or a dedicated connection at the six-channel limit).
     func voiceCallChannel(callID: String, version: String,
                           stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+        guard supportsVoiceCalls else { throw VoiceCallError.unsupported }
         guard !callID.isEmpty, Self.isShellLiteral(callID), !callID.utf8.contains(0) else {
             throw TransportError.machineCommandFailed(stderr: "Invalid voice call ID.")
         }

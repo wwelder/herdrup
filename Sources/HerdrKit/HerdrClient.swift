@@ -767,9 +767,14 @@ public actor HerdrClient {
         return await citadel.openPaneInput(openLine: openLine)
     }
 
+    public nonisolated var canMakeVoiceCalls: Bool {
+        (transport as? VoiceCallTransport)?.supportsVoiceCalls == true
+    }
+
     /// Start a live call on this session. A caller attaches separately with the returned ID.
     public func voiceCallStart(target: String) async throws -> VoiceCallStart {
-        try await call("voice.call.start", ["target": target], as: VoiceCallStart.self)
+        guard canMakeVoiceCalls else { throw VoiceCallError.unsupported }
+        return try await call("voice.call.start", ["target": target], as: VoiceCallStart.self)
     }
 
     @discardableResult
@@ -784,10 +789,9 @@ public actor HerdrClient {
 
     /// Attach to a call on the same SSH machine and session that started it.
     public func voiceCallChannel(callID: String, version: String) async throws -> VoiceCallChannel {
-        guard let citadel = transport as? CitadelTransport else {
-            throw TransportError.machineCommandFailed(stderr: "Voice calls need an SSH machine.")
-        }
-        return try await citadel.voiceCallChannel(callID: callID, version: version) { [self] in
+        guard let voice = transport as? VoiceCallTransport, voice.supportsVoiceCalls
+        else { throw VoiceCallError.unsupported }
+        return try await voice.voiceCallChannel(callID: callID, version: version) { [self] in
             _ = try? await voiceCallStop(callID: callID)
         }
     }

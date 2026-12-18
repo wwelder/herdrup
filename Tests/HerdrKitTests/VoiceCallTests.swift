@@ -93,10 +93,17 @@ final class VoiceCallTests: XCTestCase {
 
     private struct TestFailure: Error {}
 
-    private struct Reply: HerdrTransport {
+    private struct Reply: VoiceCallTransport {
         let method: String
         let params: [String: String]
         let response: String
+        var supportsVoiceCalls = true
+
+        func voiceCallChannel(callID: String, version: String,
+                              stop: @escaping @Sendable () async -> Void) async throws -> VoiceCallChannel {
+            XCTFail("Unexpected voice attachment")
+            throw TestFailure()
+        }
 
         func roundTrip(_ requestLine: String) async throws -> String {
             let request = try JSONSerialization.jsonObject(with: Data(requestLine.utf8)) as? [String: Any]
@@ -109,6 +116,20 @@ final class VoiceCallTests: XCTestCase {
             XCTFail("Unexpected stream")
             return AsyncThrowingStream { $0.finish() }
         }
+    }
+
+    func testReadOnlyTransportRefusesBeforeStartOrAttach() async throws {
+        let client = HerdrClient(transport: Reply(method: "no RPC", params: [:], response: "",
+                                                  supportsVoiceCalls: false))
+        XCTAssertFalse(client.canMakeVoiceCalls)
+        do {
+            _ = try await client.voiceCallStart(target: "demo")
+            XCTFail("Started without duplex stdin")
+        } catch VoiceCallError.unsupported {}
+        do {
+            _ = try await client.voiceCallChannel(callID: "c", version: "2")
+            XCTFail("Attached without duplex stdin")
+        } catch VoiceCallError.unsupported {}
     }
 
     func testCallMethods() async throws {
