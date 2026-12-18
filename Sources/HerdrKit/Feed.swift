@@ -116,6 +116,9 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     /// well-formed step kept and the rest dropped. Nil from a herdr that predates it.
     public var steps: [FeedStep]? { history?.items }
     fileprivate let history: LenientList<FeedStep>?
+    /// The SHA-256 of `card` (`FeedCardInfo.revision`): which version of the card this is,
+    /// so an answer goes only to the card shown (`feed.act_shown`). Nil from an older herdr.
+    public let revision: String?
 
     /// The file as a herdr without receipts lists it.
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
@@ -126,7 +129,7 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
     public init(source: String, id: String, card: String?, reply: String? = nil, error: String? = nil,
                 read: Bool? = nil, state: FeedState?, question: FeedQuestion? = nil,
                 receipt: FeedReceipt? = nil, wake: FeedWake? = nil, images: [FeedImage]? = nil,
-                steps: [FeedStep]? = nil) {
+                steps: [FeedStep]? = nil, revision: String? = nil) {
         self.source = source
         self.id = id
         self.card = card
@@ -139,6 +142,7 @@ public struct FeedCardFile: Decodable, Sendable, Equatable {
         self.wake = wake
         self.images = images.map(HeldImages.init)
         self.history = steps.map(LenientList.init)
+        self.revision = revision
     }
 }
 
@@ -348,6 +352,8 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public var work: FeedWork? = nil
     /// The publisher's account of what happened on the card (`FeedStep`), as listed.
     public var history: [FeedStep]? = nil
+    /// The card's revision as listed (`FeedCardFile.revision`).
+    public var revision: String? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -450,6 +456,7 @@ public enum FeedCards {
         entry.images = images.isEmpty ? nil : images
         entry.work = card.work?.value?.work
         entry.history = file.steps.flatMap { $0.isEmpty ? nil : $0 }
+        entry.revision = file.revision
         return entry
     }
 
