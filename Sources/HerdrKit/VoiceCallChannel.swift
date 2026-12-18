@@ -29,7 +29,12 @@ public actor VoiceCallChannel {
         var grace: Duration = .seconds(20)
     }
 
-    private var stdin: AsyncStream<ByteBuffer>.Continuation?
+    private enum Outbound: Sendable {
+        case control(ByteBuffer)
+        case mic(VoiceCallMicrophone.Chunk)
+    }
+
+    private var stdin: AsyncStream<Outbound>.Continuation?
     private var runner: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
@@ -75,9 +80,8 @@ public actor VoiceCallChannel {
     /// The host supplies silence while detached or muted. Drop live samples
     /// under backpressure instead of queuing seconds of stale audio.
     public func send(mic: VoiceCallMicrophone.Chunk) {
-        guard attached, !hangingUp, !muted, mic.generation == microphone.captureGeneration,
-              let frame = try? VoiceCallFrame(kind: .mic, payload: mic.bytes) else { return }
-        stdin?.yield(ByteBuffer(bytes: frame.encoded()))
+        guard attached, !hangingUp, !muted, mic.generation == microphone.captureGeneration else { return }
+        stdin?.yield(.mic(mic))
     }
 
     public func mute() { setMute(true) }
@@ -121,7 +125,7 @@ public actor VoiceCallChannel {
               let frame = try? VoiceCallFrame(kind: .control, payload: data) else { return }
         // Unlike PCM a control must not be dropped. Re-apply mute on the
         // next attach, or use the stop RPC for a hangup.
-        if case .enqueued = stdin.yield(ByteBuffer(bytes: frame.encoded())) { return }
+        if case .enqueued = stdin.yield(.control(ByteBuffer(bytes: frame.encoded()))) { return }
         lost(generation)
     }
 
@@ -129,8 +133,23 @@ public actor VoiceCallChannel {
         guard !ended else { return }
         generation += 1
         let current = generation
-        let (stream, sink) = AsyncStream<ByteBuffer>.makeStream(bufferingPolicy: .bufferingOldest(30))
+        let (queue, sink) = AsyncStream<Outbound>.makeStream(bufferingPolicy: .bufferingOldest(30))
         stdin = sink
+        // SSH can stall after send(). Keep the generation until the writer
+        // actually requests its next buffer. Never buffer untagged PCM.
+        let stream = AsyncStream<ByteBuffer>(unfolding: { [microphone] in
+            for await item in queue {
+                guard !Task.isCancelled else { return nil }
+                switch item {
+                case .control(let bytes): return bytes
+                case .mic(let chunk):
+                    guard chunk.generation == microphone.captureGeneration,
+                          let frame = try? VoiceCallFrame(kind: .mic, payload: chunk.bytes) else { continue }
+                    return ByteBuffer(bytes: frame.encoded())
+                }
+            }
+            return nil
+        })
         decoder = VoiceCallFrame.Decoder()
         lastState = nil
         control("hello")

@@ -74,8 +74,8 @@ final class LiveVoiceEngine {
         let (audio, sink) = AsyncStream<VoiceCallMicrophone.Chunk>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let tap = CallInputTap(converter: converter, microphone: channel.microphone, sink: sink)
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
-                         format: inputFormat) { buffer, _ in
-            tap.append(buffer, level: inputLevel)
+                         format: inputFormat) { buffer, when in
+            tap.append(buffer, at: when, level: inputLevel)
         }
         micWriter = Task.detached {
             for await chunk in audio {
@@ -163,10 +163,10 @@ final class LiveVoiceEngine {
 
     private func stopCapture() {
         guard let micWriter else { return }
+        channel?.microphone.resetInput()
         micWriter.cancel()
         self.micWriter = nil
         engine?.inputNode.removeTap(onBus: 0)
-        channel?.microphone.resetInput()
         mic.end()
     }
 
@@ -225,7 +225,8 @@ final class LiveVoiceEngine {
                    AVAudioSession.RouteChangeReason(rawValue: raw) == .categoryChange { return }
             }
             guard !interrupted else { return }
-            // Route and hardware format notifications often arrive together.
+            // Revoke the old tap immediately, before coalescing route changes.
+            channel?.microphone.resetInput()
             recovery?.cancel()
             recovery = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
@@ -251,6 +252,7 @@ private final class CallInputTap: @unchecked Sendable {
     private let converter: PCM16k
     private let microphone: VoiceCallMicrophone
     private let sink: AsyncStream<VoiceCallMicrophone.Chunk>.Continuation
+    private let inputID: UUID
     private var generation: UUID?
 
     init(converter: PCM16k, microphone: VoiceCallMicrophone,
@@ -258,16 +260,38 @@ private final class CallInputTap: @unchecked Sendable {
         self.converter = converter
         self.microphone = microphone
         self.sink = sink
+        inputID = microphone.resetInput()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer, level: VoiceLevelRelay) {
-        guard let current = microphone.captureGeneration else { return }
-        if current != generation {
+    func append(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime, level: VoiceLevelRelay) {
+        let start = when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : nil
+        guard let capture = microphone.capture(inputID: inputID, start: start, count: Int(buffer.frameLength),
+                                               sampleRate: buffer.format.sampleRate),
+              let audio = allowedAudio(buffer, frames: capture.frames) else { return }
+        if capture.generation != generation {
             converter.reset()
-            generation = current
+            generation = capture.generation
         }
-        level.publish(VoiceLevelRelay.rms(of: buffer))
-        guard let bytes = converter.convert(buffer) else { return }
-        for chunk in microphone.append(bytes, generation: current) { sink.yield(chunk) }
+        level.publish(VoiceLevelRelay.rms(of: audio))
+        guard let bytes = converter.convert(audio) else { return }
+        for chunk in microphone.append(bytes, generation: capture.generation) { sink.yield(chunk) }
+    }
+
+    /// Copy only on a boundary. Never feed the discarded prefix to the
+    /// resampler, whose filter history can affect subsequent output.
+    private func allowedAudio(_ buffer: AVAudioPCMBuffer, frames: Range<Int>) -> AVAudioPCMBuffer? {
+        if frames.lowerBound == 0 { return buffer }
+        let count = AVAudioFrameCount(frames.count)
+        guard let source = buffer.floatChannelData,
+              let suffix = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: count),
+              let target = suffix.floatChannelData else { return nil }
+        suffix.frameLength = count
+        let stride = buffer.stride
+        let planes = stride == 1 ? Int(buffer.format.channelCount) : 1
+        for plane in 0..<planes {
+            target[plane].update(from: source[plane].advanced(by: frames.lowerBound * stride),
+                                 count: frames.count * stride)
+        }
+        return suffix
     }
 }

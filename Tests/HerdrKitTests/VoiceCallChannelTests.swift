@@ -29,6 +29,7 @@ final class VoiceCallChannelTests: XCTestCase {
                                                 grace: .seconds(2))
 
     func testDuplexPingControlsAndEnd() async {
+        let (resume, writer) = AsyncStream<Void>.makeStream()
         let link = Link { stdin, output in
             var decoder = VoiceCallFrame.Decoder()
             var controls: [String] = []
@@ -46,13 +47,15 @@ final class VoiceCallChannelTests: XCTestCase {
                         let state = try Self.state("listening")
                         await output(.stdout(ByteBuffer(bytes: state.prefix(3))))
                         await output(.stdout(ByteBuffer(bytes: state.dropFirst(3))))
+                        // Stall even the SSH stdin reader across mute and unmute.
+                        for await _ in resume {}
                     case "ping":
                         XCTAssertNotNil(object?["t"] as? NSNumber)
                         let audio = try VoiceCallFrame(kind: .audio, payload: Data([3, 4]))
                         await output(.stdout(ByteBuffer(bytes: audio.encoded())))
                     case "hangup":
                         XCTAssertEqual(controls, ["hello", "mute", "unmute", "hangup"])
-                        XCTAssertEqual(mics, [Data(repeating: 1, count: 640), Data(repeating: 5, count: 640)])
+                        XCTAssertEqual(mics, [Data(repeating: 5, count: 640)])
                         await output(.stdout(ByteBuffer(bytes: try Self.state("ended"))))
                         return
                     default: break
@@ -83,6 +86,7 @@ final class VoiceCallChannelTests: XCTestCase {
                 XCTAssertTrue(mic.append(Data(count: 640), generation: first).isEmpty)
                 XCTAssertTrue(mic.append(Data(repeating: 5, count: 638), generation: second).isEmpty)
                 for chunk in mic.append(Data([5, 5]), generation: second) { await channel.send(mic: chunk) }
+                writer.finish()
             case .audio(let data):
                 XCTAssertEqual(data, Data([3, 4]))
                 gotAudio = true

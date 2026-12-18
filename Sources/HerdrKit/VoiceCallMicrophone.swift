@@ -10,51 +10,55 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var channelReady = false
-    private var inputEnabled = true
-    private var generation: UUID?
+    private var gate = MicCaptureGate()
     private var pending = Data()
 
-    /// Read before converting an input buffer. Nil means drop it at the tap.
-    public var captureGeneration: UUID? { lock.withLock { generation } }
+    // DispatchTime and AVAudioTime.hostTime both use Mach absolute time on Apple platforms.
+    private var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
 
-    /// Close capture synchronously on the UI thread, even if the channel
-    /// actor has not processed the mute request yet.
+    var captureGeneration: UUID? { lock.withLock { gate.generation } }
+
     public func setInputEnabled(_ enabled: Bool) {
         lock.withLock {
-            inputEnabled = enabled
-            updateCapture()
+            guard enabled == gate.localMuteIntent else { return }
+            gate.setMuted(!enabled, at: now)
+            pending.removeAll(keepingCapacity: true)
         }
     }
 
     func setChannelReady(_ ready: Bool) {
         lock.withLock {
-            channelReady = ready
-            updateCapture()
-        }
-    }
-
-    /// A route change replaces the converter and tap without necessarily
-    /// changing mute or attachment. The old input's tail ends with that tap.
-    public func resetInput() {
-        lock.withLock {
+            guard ready != gate.attached else { return }
+            gate.setAttached(ready, at: now)
             pending.removeAll(keepingCapacity: true)
-            if generation != nil { generation = UUID() }
         }
     }
 
-    private func updateCapture() {
-        let enabled = channelReady && inputEnabled
-        guard enabled != (generation != nil) else { return }
-        pending.removeAll(keepingCapacity: true)
-        generation = enabled ? UUID() : nil
+    /// Retire the previous tap, including callbacks that have yet to run.
+    @discardableResult
+    public func resetInput() -> UUID {
+        lock.withLock {
+            gate.replaceInput(at: now)
+            pending.removeAll(keepingCapacity: true)
+            return gate.inputID
+        }
+    }
+
+    public func capture(inputID: UUID, start: TimeInterval?, count: Int, sampleRate: Double)
+        -> (frames: Range<Int>, generation: UUID)? {
+        lock.withLock {
+            guard gate.inputID == inputID, let generation = gate.generation,
+                  let frames = gate.allowedFrames(start: start, count: count, sampleRate: sampleRate)
+            else { return nil }
+            return (frames, generation)
+        }
     }
 
     /// A transition during conversion discards the whole buffer. Tap sizes
     /// vary, so keep the tail only within this generation (320 samples / 20 ms).
     public func append(_ bytes: Data, generation captured: UUID) -> [Chunk] {
         lock.withLock {
-            guard captured == generation else { return [] }
+            guard captured == gate.generation else { return [] }
             pending.append(bytes)
             var frames: [Chunk] = []
             while pending.count >= 640 {
