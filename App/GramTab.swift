@@ -213,12 +213,12 @@ struct GramTab: View {
     @AppStorage(OrchestratorPreference.selectedTabKey) private var selectedName = ""
     /// The pages opened since Gram's machine was picked, by destination.
     @State private var opened: [String] = []
-    @State private var mounted = false
+    @State private var isMountedForCall = false
     @State private var callTarget: VoiceCallTarget?
     private var call: VoiceCallController { .shared }
     private var shownKey: String? { (try? current?.get())?.key }
     private var shownTarget: VoiceCallTarget? {
-        guard mounted, isActive, callTarget?.identity.destination == shownKey else { return nil }
+        guard isMountedForCall, isActive, callTarget?.identity.destination == shownKey else { return nil }
         return callTarget
     }
 
@@ -308,12 +308,12 @@ struct GramTab: View {
         }
         .background(Palette.groundMachine.ignoresSafeArea())
         .onPreferenceChange(VoiceCallTargetKey.self) { callTarget = $0 }
-        .onAppear { mounted = true }
+        .onAppear { isMountedForCall = true }
         .onChange(of: shownTarget) { _, target in
-            if mounted { call.adopt(target) }
+            if isMountedForCall { call.adopt(target) }
         }
         .onDisappear {
-            mounted = false
+            isMountedForCall = false
             call.adopt(nil)
         }
         .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
