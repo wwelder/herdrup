@@ -2,17 +2,29 @@ import HerdrKit
 import Observation
 import SwiftUI
 
-/// Published by the visible Gram pane. Keep the session-specific client and
-/// model together: pane IDs repeat across machines and herdr sessions.
-struct VoiceCallTarget: Equatable {
+/// Pane IDs repeat across machines and sessions. The tab's display label
+/// can also differ from the actual agent name on the wire.
+struct VoiceCallIdentity: Equatable {
     let destination: String
+    let session: String?
+    let agent: String
+    let paneID: String
+
+    func matches(agent: String?, paneID: String) -> Bool {
+        self.agent == agent && self.paneID == paneID
+    }
+}
+
+/// Published by the visible Gram pane, with its session-specific client.
+struct VoiceCallTarget: Equatable {
+    let identity: VoiceCallIdentity
     let client: HerdrClient
-    let agent: AgentInfo
     let model: ChatModel
+    let canStart: Bool
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.destination == rhs.destination && lhs.client === rhs.client && lhs.model === rhs.model
-            && lhs.agent.paneID == rhs.agent.paneID && lhs.agent.session == rhs.agent.session
+        lhs.identity == rhs.identity && lhs.client === rhs.client && lhs.model === rhs.model
+            && lhs.canStart == rhs.canStart
     }
 }
 
@@ -23,8 +35,8 @@ struct VoiceCallTargetKey: PreferenceKey {
     }
 }
 
-/// Shared across the compact and split layouts, including when Gram's
-/// conversation is unmounted. Only an explicit End or a terminal event stops it.
+/// Shared across the compact and split layouts and tab changes within the
+/// owner home. Leaving that home permanently removes all call controls.
 @MainActor @Observable
 final class VoiceCallController {
     static let shared = VoiceCallController()
@@ -49,6 +61,7 @@ final class VoiceCallController {
     }
 
     @ObservationIgnored private var target: VoiceCallTarget?
+    @ObservationIgnored private var selected: VoiceCallIdentity?
     @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var channel: VoiceCallChannel?
     @ObservationIgnored private var poll: Task<Void, Never>?
@@ -57,13 +70,14 @@ final class VoiceCallController {
     @ObservationIgnored private var held = false
 
     func start(_ target: VoiceCallTarget, name: String) {
-        guard !active else { return }
+        guard !active, target.canStart else { return }
         guard !SpeechDictator.micInUse else { return show("Finish dictation before starting a call.") }
         self.target = target
         self.name = name
         session = UUID()
         let token = session
-        destination = target.destination
+        selected = target.identity
+        destination = target.identity.destination
         phase = .starting
         endedReason = nil
         notice = nil
@@ -74,14 +88,26 @@ final class VoiceCallController {
     }
 
     private func connect(_ target: VoiceCallTarget, token: UUID) async {
+        guard session == token else { return }
         let allowed = await LiveVoiceEngine.permission()
         guard session == token else { return }
         guard allowed else { return finish("Enable Microphone for herdrup in Settings to make voice calls.") }
 
         let client = target.client
+        let identity = target.identity
+        let changed = "The orchestrator changed. Choose it again to start a call."
+        guard selected == identity else { return finish(changed) }
         let call: VoiceCallStart
         do {
-            call = try await client.voiceCallStart(target: target.agent.paneID)
+            // Permission can sit open indefinitely. Resolve the original name
+            // and pane again on the original session before starting the host.
+            let agents = try await client.agentList()
+            guard session == token else { return }
+            guard selected == identity, agents.contains(where: {
+                identity.matches(agent: $0.name, paneID: $0.paneID) && $0.archived == nil &&
+                    $0.machineID == nil && AgentChatSupport.isAgy($0.agent)
+            }) else { return finish(changed) }
+            call = try await client.voiceCallStart(target: identity.paneID)
         } catch {
             guard session == token else { return }
             let message = await startError(error, client: client)
@@ -89,7 +115,9 @@ final class VoiceCallController {
             return
         }
         // End can win while permission, start, or the SSH open is outstanding.
-        guard session == token else {
+        guard session == token, selected == identity,
+              identity.matches(agent: call.agent, paneID: call.paneID) else {
+            if session == token { finish(changed) }
             _ = try? await client.voiceCallStop(callID: call.callID)
             return
         }
@@ -103,7 +131,8 @@ final class VoiceCallController {
             _ = try? await client.voiceCallStop(callID: call.callID)
             return
         }
-        guard session == token else {
+        guard session == token, selected == identity else {
+            if session == token { finish(changed) }
             await link.hangup()
             return
         }
@@ -113,6 +142,7 @@ final class VoiceCallController {
         do {
             if muted { await link.mute() }
             guard session == token else { return }
+            guard selected == identity else { return hangup(message: changed) }
             try engine.start(channel: link)
         } catch {
             finish("Couldn't start call audio. Check the microphone and audio output.")
@@ -175,14 +205,20 @@ final class VoiceCallController {
         }
     }
 
-    func hangup(message: String = "Call ended") {
+    /// Gram uses a FleetClients connection independent of the Agents transport.
+    /// Invalidate in-flight starts and stop capture before removing the home.
+    func ownerHomeDismissed() {
+        hangup(refreshTranscript: false)
+    }
+
+    func hangup(message: String = "Call ended", refreshTranscript: Bool = true) {
         guard active else { return }
         let link = channel
-        finish(message, reason: "hangup")
+        finish(message, reason: "hangup", refreshTranscript: refreshTranscript)
         Task { await link?.hangup() }
     }
 
-    private func finish(_ message: String, reason: String? = nil) {
+    private func finish(_ message: String, reason: String? = nil, refreshTranscript: Bool = true) {
         let old = target
         let wasConnected = channel != nil
         session = UUID()
@@ -193,6 +229,7 @@ final class VoiceCallController {
         engine.stop()
         channel = nil
         target = nil
+        selected = nil
         destination = nil
         expanded = false
         activity = []
@@ -203,7 +240,7 @@ final class VoiceCallController {
         agentCaption = nil
         show(message)
         // agy writes the final voice_call_context as the host closes its legs.
-        if wasConnected, let old {
+        if refreshTranscript, wasConnected, let old {
             Task {
                 try? await Task.sleep(for: .seconds(1))
                 await old.model.refresh(client: old.client)
@@ -211,8 +248,13 @@ final class VoiceCallController {
         }
     }
 
-    func type() {
-        guard active else { return }
+    func owns(_ page: VoiceCallTarget?) -> Bool {
+        guard active, let page else { return false }
+        return target?.identity == page.identity
+    }
+
+    func type(on page: VoiceCallTarget?) {
+        guard owns(page), selected == page?.identity else { return }
         expanded = false
         focusRequest += 1
     }
@@ -220,9 +262,8 @@ final class VoiceCallController {
     /// A layout change may replace the visible ChatModel mid-call. Adopt just
     /// that model, and only for the exact pane the call is attached to.
     func adopt(_ page: VoiceCallTarget?) {
-        guard let page, let current = target, page.destination == current.destination,
-              page.agent.paneID == current.agent.paneID, page.agent.session == current.agent.session,
-              page.model !== current.model else { return }
+        selected = page?.identity
+        guard let page, owns(page), page.model !== target?.model else { return }
         target = page
     }
 

@@ -202,6 +202,10 @@ struct GramTab: View {
     @State private var callTarget: VoiceCallTarget?
     private var call: VoiceCallController { .shared }
     private var shownKey: String? { (try? current?.get())?.key }
+    private var shownTarget: VoiceCallTarget? {
+        guard callTarget?.identity.destination == shownKey else { return nil }
+        return callTarget
+    }
 
     private var machine: SavedHost? { saved.hosts.first { $0.id.uuidString == machineID } }
     private var tabs: [OrchestratorTab] { store.tabs(for: machine?.connectionKey ?? "") }
@@ -262,7 +266,7 @@ struct GramTab: View {
                         .padding(.bottom, 6)
                 }
             }
-            if call.active, call.destination != shownKey { returnToCall }
+            if call.active, !call.owns(shownTarget) { returnToCall }
             if let problem = store.problem(for: machine?.connectionKey ?? "") {
                 Text(verbatim: problem)
                     .font(Typography.app(12))
@@ -293,7 +297,7 @@ struct GramTab: View {
             callTarget = target
             call.adopt(target)
         }
-        .modifier(VoiceCallLayout(isActive: isActive, destination: shownKey))
+        .modifier(VoiceCallLayout(isActive: isActive, target: shownTarget))
         .onChange(of: machine?.connectionKey, initial: true) { _, _ in opened = [] }
         .onChange(of: (try? current?.get())?.key, initial: true) { _, key in
             if let key, !opened.contains(key) { opened.append(key) }
@@ -305,7 +309,7 @@ struct GramTab: View {
     }
 
     @ViewBuilder private var callButton: some View {
-        if call.active, call.destination == shownKey {
+        if call.owns(shownTarget) {
             Button { call.expanded = true } label: {
                 Image(systemName: "waveform")
                     .font(.system(size: 16, weight: .semibold))
@@ -314,7 +318,7 @@ struct GramTab: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Show call with \(call.name)")
-        } else if !call.active, let target = callTarget, target.destination == shownKey {
+        } else if !call.active, let target = shownTarget, target.canStart {
             let label = selected?.name ?? agentName
             Button { call.start(target, name: label) } label: {
                 Image(systemName: "phone.fill")
@@ -336,7 +340,7 @@ struct GramTab: View {
     }
 
     private var returnToCall: some View {
-        let tab = tabs.first { key(for: $0) == call.destination }
+        let tab = tabs.first { shownKey != call.destination && key(for: $0) == call.destination }
         return HStack(spacing: 10) {
             Button {
                 if let tab { selectedName = tab.name }

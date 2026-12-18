@@ -1,0 +1,49 @@
+import XCTest
+@testable import Herdr
+
+@MainActor
+final class VoiceCallControllerTests: XCTestCase {
+    private func page(destination: String = "box/demo", session: String = "default",
+                      agent: String = "demo", pane: String = "w1:p1") -> VoiceCallTarget {
+        VoiceCallTarget(identity: VoiceCallIdentity(destination: destination, session: session,
+                                                    agent: agent, paneID: pane),
+                        client: .init(transport: MockTransport()), model: ChatModel(target: pane), canStart: true)
+    }
+
+    // No suspension before teardown. The queued start must check its session
+    // before it requests permission, including if the next home has opened.
+    func testLeavingOwnerHomeCancelsCollapsedStart() {
+        let call = VoiceCallController()
+        call.start(page(), name: "Demo")
+        call.expanded = false
+        XCTAssertTrue(call.active)
+        call.ownerHomeDismissed()
+        call.ownerHomeDismissed()
+        XCTAssertFalse(call.active)
+        XCTAssertFalse(call.expanded)
+        XCTAssertEqual(call.endedReason, "hangup")
+    }
+
+    func testOnlyTheSelectedIdentityCanAdoptOrFocus() {
+        let call = VoiceCallController()
+        let initial = page()
+        call.start(initial, name: "Display label")
+        defer { call.ownerHomeDismissed() }
+        XCTAssertTrue(initial.identity.matches(agent: "demo", paneID: "w1:p1"))
+        XCTAssertFalse(initial.identity.matches(agent: "other", paneID: "w1:p1"))
+        XCTAssertFalse(initial.identity.matches(agent: "demo", paneID: "w1:p2"))
+        for other in [page(destination: "other/demo"), page(session: "work"),
+                      page(agent: "other"), page(pane: "w1:p2")] {
+            call.adopt(other)
+            XCTAssertFalse(call.owns(other))
+            call.type(on: other)
+            call.type(on: initial)
+            XCTAssertEqual(call.focusRequest, 0)
+        }
+        let remounted = page()
+        call.adopt(remounted)
+        XCTAssertTrue(call.owns(remounted))
+        call.type(on: remounted)
+        XCTAssertEqual(call.focusRequest, 1)
+    }
+}

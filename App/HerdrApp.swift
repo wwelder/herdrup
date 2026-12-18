@@ -158,7 +158,7 @@ struct RootView: View {
                 push.pendingGuest = nil
                 return
             }
-            if openGuest?.id != share.id { openGuest = share }
+            if openGuest?.id != share.id { openGuestHome(share) }
         }
         // Shares with push on hold this phone's token too: a new one is registered with each.
         .onChange(of: push.deviceToken) { _, _ in
@@ -217,7 +217,7 @@ struct RootView: View {
             .onChange(of: mute.mutedPanes) { _, _ in registerPush() }
             .transition(reduceMotion ? .opacity : .push(from: .trailing))
         } else {
-            ConnectView(onConnect: { connect($0) }, onOpenShared: { openGuest = $0 },
+            ConnectView(onConnect: { connect($0) }, onOpenShared: { openGuestHome($0) },
                         connecting: client == nil ? nil : credentials)
             .transition(reduceMotion ? .opacity : .push(from: .trailing))
         }
@@ -228,6 +228,11 @@ struct RootView: View {
         client != nil || !SavedHostsStore.shared.hosts.isEmpty || sharedMachines.groups.count > 1
     }
 
+    private func openGuestHome(_ access: GuestAccess) {
+        VoiceCallController.shared.ownerHomeDismissed()
+        openGuest = access
+    }
+
     private func autoOpenSharedMachine() {
         #if DEBUG
         guard ScreenshotMock.mode == nil else { return }
@@ -235,7 +240,7 @@ struct RootView: View {
         guard !didAutoOpenGuest else { return }
         didAutoOpenGuest = true
         if SavedHostsStore.shared.hosts.isEmpty, sharedMachines.groups.count == 1 {
-            openGuest = sharedMachines.groups.first?.accesses.first
+            if let access = sharedMachines.groups.first?.accesses.first { openGuestHome(access) }
         }
     }
 
@@ -251,7 +256,7 @@ struct RootView: View {
             onAccepted: { access in
                 sharedMachines.add(access)
                 invites.pending = nil
-                openGuest = access
+                openGuestHome(access)
             },
             onCancel: { invites.pending = nil })
     }
@@ -505,7 +510,7 @@ struct RootView: View {
                     accept: { GuestMockTransport.access },
                     onAccepted: { access in
                         sharedMachines.add(access)
-                        openGuest = access
+                        openGuestHome(access)
                     },
                     onCancel: {})
             }
@@ -644,6 +649,7 @@ struct RootView: View {
     }
 
     private func disconnect() {
+        VoiceCallController.shared.ownerHomeDismissed()
         // Unregister the Live Activity token, THEN close the transport — in ONE task so the
         // unregister reaches the server over the still-open connection before close tears it down.
         // Independent tasks would race, and close winning would strand the registration
@@ -6050,15 +6056,16 @@ struct TerminalPaneContent: View {
     }
 
     private var liveCallTarget: VoiceCallTarget? {
-        guard isForeground, voiceCallCapable, let voiceDestination, let agent, agent.name == transcriptSeenAgent,
+        guard isForeground, let voiceDestination, let agent, let name = agent.name, name == transcriptSeenAgent,
+              agent.paneID == paneID, agent.archived == nil,
               ChatPreference.isAgy(agent.agent), client.canMakeVoiceCalls,
               agent.machineID == nil, PaneInputChannel.canStream(pane: paneID) else { return nil }
-        return VoiceCallTarget(destination: voiceDestination, client: client, agent: agent, model: chatModel)
+        let identity = VoiceCallIdentity(destination: voiceDestination, session: agent.session, agent: name, paneID: paneID)
+        return VoiceCallTarget(identity: identity, client: client, model: chatModel, canStart: voiceCallCapable)
     }
 
     private var ownsCall: Bool {
-        guard let voiceDestination else { return false }
-        return VoiceCallController.shared.destination == voiceDestination
+        VoiceCallController.shared.owns(liveCallTarget)
     }
 
     @ViewBuilder private var callPill: some View {

@@ -5,12 +5,12 @@ import SwiftUI
 /// Gram keeps its conversation mounted while presenting either form of the call.
 struct VoiceCallLayout: ViewModifier {
     let isActive: Bool
-    let destination: String?
+    let target: VoiceCallTarget?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var focusAfterDismiss = false
     private var call: VoiceCallController { .shared }
     private var inspector: Bool { ProcessInfo.processInfo.isOnMac || sizeClass == .regular }
-    private var showing: Bool { isActive && call.active && call.destination == destination && call.expanded }
+    private var showing: Bool { isActive && call.owns(target) && call.expanded }
 
     func body(content: Content) -> some View {
         let showSheet = showing && !inspector
@@ -18,7 +18,7 @@ struct VoiceCallLayout: ViewModifier {
             HStack(spacing: 0) {
                 content.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if inspector && showing {
-                    VoiceCallPanel(inspector: true) { call.type() }
+                    VoiceCallPanel(inspector: true) { call.type(on: target) }
                         .frame(width: min(340, max(260, bounds.size.width * 0.44)))
                         .clipShape(RoundedRectangle(cornerRadius: 22))
                         .overlay(RoundedRectangle(cornerRadius: 22).stroke(Palette.hairline))
@@ -31,7 +31,7 @@ struct VoiceCallLayout: ViewModifier {
             if !presented { call.expanded = false }
         }), onDismiss: {
             // UIKit can only give the field focus after the sheet lets go of it.
-            if focusAfterDismiss { call.type() }
+            if focusAfterDismiss { call.type(on: target) }
             focusAfterDismiss = false
         }) {
             VoiceCallPanel(inspector: false) {
