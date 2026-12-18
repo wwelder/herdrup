@@ -25,6 +25,7 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
     /// A running input. Only the main actor touches these closures. Each
     /// installed tap captures its own immutable ID and converter.
     private struct Source {
+        let bindingID = UUID()
         let mute: @MainActor (Bool) -> Void
         let removeTap: @MainActor () -> Void
         let installTap: @MainActor (UUID) -> Bool
@@ -32,6 +33,9 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
 
     @MainActor private var source: Source?
     @MainActor private var hasTap = false
+    // A node write can synchronously deliver a session notification. A
+    // nested policy change or teardown supersedes the outer installation.
+    @MainActor private var openingID: UUID?
     private let lock = NSLock()
     private var policy = VoiceCaptureSourcePolicy()
     private var needsSourceUpdate = false
@@ -88,19 +92,23 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
         // can only reach the old tap, whose callbacks are discarded. The new
         // tap is installed while the source is silent and cannot carry earlier
         // audio, including pre-mute buffers after a quick mute/unmute.
-        source.mute(true)
-        guard open else { return }
-        if hasTap {
-            source.removeTap()
-            hasTap = false
-        }
         let id = UUID()
-        guard source.installTap(id) else { return }
+        openingID = open ? id : nil
+        source.mute(true)
+        guard openingID == id else { return }
+        if hasTap {
+            hasTap = false
+            source.removeTap()
+        }
+        guard openingID == id, source.installTap(id), self.source?.bindingID == source.bindingID else { return }
         hasTap = true
+        guard openingID == id else { return }
         // A loss (even followed by reattachment) during installation or
         // unmute requires another fresh tap. Its queued update will retry.
         guard lock.withLock({ !needsSourceUpdate }) else { return }
         source.mute(false)
+        guard openingID == id else { return }
+        openingID = nil
         let opened = lock.withLock {
             guard !needsSourceUpdate, !policy.sourceMuted else { return false }
             generation = id
@@ -139,10 +147,13 @@ public final class VoiceCallMicrophone: @unchecked Sendable {
             closeGate()
             needsSourceUpdate = false
         }
-        source?.mute(true)
-        if hasTap { source?.removeTap() }
-        hasTap = false
+        openingID = nil
+        let retired = source
         source = nil
+        let remove = hasTap
+        hasTap = false
+        retired?.mute(true)
+        if remove { retired?.removeTap() }
     }
 
     public func isCapturing(tapID: UUID) -> Bool {

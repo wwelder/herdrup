@@ -394,6 +394,24 @@ final class VoiceCallChannelTests: XCTestCase {
         XCTAssertEqual(source.installed.count, 6)
     }
 
+    @MainActor func testSynchronousHoldDuringInstallationCannotUnmute() async throws {
+        let mic = VoiceCallMicrophone()
+        mic.setChannelReady(true)
+        let source = Source()
+        source.onInstall = { [weak source] in
+            source?.onInstall = nil
+            mic.setHold(true)
+        }
+        source.bind(to: mic)
+        XCTAssertTrue(mic.interruptionHold)
+        XCTAssertEqual(source.writes, [true, true])
+        XCTAssertNil(mic.captureGeneration)
+        let obsolete = try XCTUnwrap(source.tap)
+        mic.setHold(false)
+        XCTAssertTrue(obsolete(Data(count: 640)).isEmpty)
+        XCTAssertEqual(source.tap?(Data(count: 640)).count, 1)
+    }
+
     @MainActor func testLossDuringInstallCannotCommitAnObsoleteOpen() async throws {
         let mic = VoiceCallMicrophone()
         mic.setChannelReady(true)

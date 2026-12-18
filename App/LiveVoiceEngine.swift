@@ -31,6 +31,7 @@ final class LiveVoiceEngine {
     private typealias Route = VoiceAudioRoute<AVAudioFormat>
     @ObservationIgnored private var runningRoute: Route?
     @ObservationIgnored private var configuring = false
+    @ObservationIgnored private var interruptionNumber = 0
     @ObservationIgnored private var quietUntil = ContinuousClock.now
     @ObservationIgnored private var routeCheck: Task<Void, Never>?
     @ObservationIgnored private var pendingRoute: Route.Reason?
@@ -88,10 +89,12 @@ final class LiveVoiceEngine {
 
     private func prepare() throws {
         guard let channel else { return }
+        let previousInterruption = interruptionNumber
         configuring = true
         defer {
             configuring = false
             quietUntil = .now + .milliseconds(400)
+            if previousInterruption != interruptionNumber { tearDownGraph() }
         }
         tearDownGraph()
         let session = AVAudioSession.sharedInstance()
@@ -144,7 +147,9 @@ final class LiveVoiceEngine {
         }, installTap: { [weak self, weak microphone] id in
             // Fresh converter per tap. A delayed callback may still be using
             // the previous converter when this one starts.
-            guard let converter = PCM16k(from: inputFormat) else {
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0,
+                  let converter = PCM16k(from: format) else {
                 // Avoid tearing down the graph reentrantly during bind.
                 Task { @MainActor [weak self, weak input] in
                     guard let self, let input, self.engine?.inputNode === input else { return }
@@ -152,8 +157,8 @@ final class LiveVoiceEngine {
                 }
                 return false
             }
-            input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate / 50),
-                             format: inputFormat) { [weak microphone] buffer, _ in
+            input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate / 50),
+                             format: format) { [weak microphone] buffer, _ in
                 guard let microphone, microphone.isCapturing(tapID: id) else { return }
                 inputLevel.publish(VoiceLevelRelay.rms(of: buffer))
                 guard let bytes = converter.convert(buffer) else { return }
@@ -297,26 +302,32 @@ final class LiveVoiceEngine {
 
     private func handle(_ note: Notification) {
         guard let channel, !observers.isEmpty else { return }
+        if note.name == AVAudioSession.interruptionNotification {
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if kind == .began {
+                // A new interruption can arrive inside engine.start(), even
+                // when resuming a previous one. Hold immediately. Only graph
+                // teardown must wait for the in-progress startup to return.
+                interruptionNumber &+= 1
+                interrupted = true
+                cancelRouteCheck()
+                if !configuring { tearDownGraph() }
+                return
+            }
+            guard kind == .ended, interrupted else { return }
+        }
         if configuring {
-            // A synchronous session notification must not tear down a
-            // half-built graph. Recheck it as soon as startup returns.
+            let current = interruptionNumber
             Task { @MainActor [weak self] in
-                guard let self, self.channel === channel else { return }
+                guard let self, self.channel === channel, self.interruptionNumber == current else { return }
                 self.handle(note)
             }
             return
         }
         switch note.name {
         case AVAudioSession.interruptionNotification:
-            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            if kind == .began {
-                interrupted = true
-                cancelRouteCheck()
-                tearDownGraph()
-            } else if kind == .ended, interrupted {
-                recover(resuming: true)
-            }
+            recover(resuming: true)
         case AVAudioSession.mediaServicesWereResetNotification:
             // A reset during an interruption leaves recovery to its end.
             recover()
@@ -404,6 +415,7 @@ final class LiveVoiceEngine {
         rebuilds.append(now)
         do {
             try prepare()
+            guard engine != nil else { return } // Interrupted again during startup.
             if resuming { interrupted = false }
             if !pendingPlayback.isEmpty, let player {
                 schedule(pendingPlayback, on: player)
