@@ -398,7 +398,7 @@ jobs:
         # shutdown of the job's killed (SIGKILL after the SIGTERM timeout: after the stop
         # step's steps.stop.outputs.started, or in the 5 minutes after a mid-job shutdown of
         # that device, which ui-shard.sh records in TestReceipts/simulator-shutdowns.txt when
-        # simctl reports it done), and three host kinds that are not crashes (.diag resource
+        # simctl reports it done, of a process whose procLaunch is before it), and three host kinds that are not crashes (.diag resource
         # reports, ExcUserFault reports whose process was not terminated, JetsamEvent
         # memory-pressure reports) are listed by name in the job summary instead of red;
         # anything else is red. Every

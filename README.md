@@ -279,7 +279,8 @@ name in the job summary instead: crashes of the iOS simulator system daemons nam
 killed when the simulator shuts down); any simulator process the job's own shutdown killed
 (SIGKILL after the SIGTERM timeout, timestamped after the stop step started, or within 5 minutes
 after `ui-shard.sh` began shutting down that very device, as `TestReceipts/simulator-shutdowns.txt`
-records once `simctl` reports the shutdown done); and three host
+records once `simctl` reports the shutdown done, of a process whose report says it launched before
+that shutdown began); and three host
 kinds that are not crashes: `.diag` resource reports (an empty hidden one is still being
 written), `ExcUserFault_*.ips` fault reports whose process was not terminated, and
 `JetsamEvent-*.ips` memory-pressure reports. Anything else is red: a crash outside those
