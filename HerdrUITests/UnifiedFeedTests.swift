@@ -58,6 +58,13 @@ final class UnifiedFeedTests: XCTestCase {
         // Decide and Discuss are separate modes; a discussion sends no answer.
         let mode = element(app, "feed-mode")
         XCTAssertTrue(mode.waitForExistence(timeout: 5))
+        // The reply is the card's draft, not the bar's: it outlives a turn in Discuss.
+        let reply = element(app, "feed-reply-field")
+        reply.tap()
+        reply.typeText("Ship it after lunch")
+        mode.buttons["讨论 · Discuss"].tap()
+        mode.buttons["决定 · Decide"].tap()
+        XCTAssertEqual(element(app, "feed-reply-field").value as? String, "Ship it after lunch", "the reply was lost")
         mode.buttons["讨论 · Discuss"].tap()
         let field = element(app, "feed-discuss-field")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
