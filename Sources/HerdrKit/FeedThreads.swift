@@ -533,3 +533,25 @@ public enum FeedTime {
 extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
+
+/// The owner's messages sent from this device that wait for their reply (a step whose `re`
+/// names them): while any does, the open Feed reads every `interval`, each for `window` at most.
+public struct FeedAwaiting: Sendable, Equatable {
+    public static let interval: UInt64 = 2
+    public static let window: TimeInterval = 180
+    /// When each went, by its token's exact bytes.
+    private var sent: [String: Date] = [:]
+
+    public init() {}
+
+    public mutating func add(_ token: String, at date: Date) { sent[FeedThreads.exact(token)] = date }
+
+    /// Drops the messages `steps` reply to, and those older than `window`. True while any is left.
+    public mutating func settle(steps: [FeedStep], now: Date) -> Bool {
+        let replied = Set(steps.compactMap(\.re).map(FeedThreads.exact))
+        sent = sent.filter { !replied.contains($0.key) && now.timeIntervalSince($0.value) < Self.window }
+        return !sent.isEmpty
+    }
+
+    public func waits(_ token: String) -> Bool { sent[FeedThreads.exact(token)] != nil }
+}
