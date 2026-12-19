@@ -70,12 +70,20 @@ struct FeedAttached {
 /// never moves it to another question.
 struct FeedDraft {
     var text = ""
+    /// The reply to the card (the decide bar).
+    var answer = ""
     /// Images attached to a discussion message.
     var images = FeedAttached()
     /// Images attached to the answer (the decide bar).
     var answerImages = FeedAttached()
     /// A message is on its way: not sent again meanwhile.
     var sending = false
+}
+
+/// One card's draft, observed only by the bar that edits it: a keystroke redraws that bar,
+/// not the card above it.
+final class FeedDraftBox: ObservableObject {
+    @Published var draft = FeedDraft()
 }
 
 /// The thumbnails of what is attached, each with a remove button.
@@ -213,9 +221,10 @@ struct FeedAttachButton: View {
 struct FeedDiscussBar: View {
     let entry: FeedEntry
     @ObservedObject private var store = FeedStore.shared
-    /// This card's draft: a binding to it alone, so whatever finishes after paging lands here.
-    @Binding var draft: FeedDraft
+    /// This card's draft alone, so whatever finishes after paging lands here.
+    @ObservedObject var box: FeedDraftBox
     @FocusState private var typing: Bool
+    private var draft: FeedDraft { box.draft }
 
     var body: some View {
         let note = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -224,10 +233,10 @@ struct FeedDiscussBar: View {
             Label(open ? "讨论 · 不作决定" : "继续补充 · Follow up", systemImage: "bubble.left.and.text.bubble.right")
                 .font(Typography.app(12, .semibold))
                 .foregroundStyle(Palette.brand)
-            FeedAttachmentStrip(images: $draft.images.images)
+            FeedAttachmentStrip(images: $box.draft.images.images)
             HStack(alignment: .bottom, spacing: 6) {
-                FeedAttachButton(attached: $draft.images)
-                TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $draft.text, axis: .vertical)
+                FeedAttachButton(attached: $box.draft.images)
+                TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $box.draft.text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(Typography.app(16))
                     .foregroundStyle(Palette.text)
@@ -241,16 +250,16 @@ struct FeedDiscussBar: View {
                     let (typed, images) = (draft.text, draft.images.images)
                     // The draft's own state, not the bar's: paging away and back, or switching
                     // to Decide and back, can't send it twice.
-                    let draft = $draft
-                    draft.wrappedValue.sending = true
+                    let box = box
+                    box.draft.sending = true
                     Task {
                         if await store.discuss(entry, text: typed.trimmingCharacters(in: .whitespacesAndNewlines), images: images) {
                             // Only what went: what was written or attached meanwhile stays.
-                            if draft.wrappedValue.text == typed { draft.wrappedValue.text = "" }
+                            if box.draft.text == typed { box.draft.text = "" }
                             let sent = Set(images.map(\.id))
-                            draft.wrappedValue.images.images.removeAll { sent.contains($0.id) }
+                            box.draft.images.images.removeAll { sent.contains($0.id) }
                         }
-                        draft.wrappedValue.sending = false
+                        box.draft.sending = false
                     }
                 } label: {
                     Image(systemName: draft.sending ? "ellipsis" : "paperplane.fill")
