@@ -203,7 +203,7 @@ public struct FeedOrder: Decodable, Sendable, Equatable {
 
 /// Something the owner asked a source to take on (`feed.create`), as its machine keeps it. A
 /// source takes it on by publishing a card whose `from` is `owner/<request>`.
-public struct FeedRequest: Decodable, Sendable, Equatable, Hashable {
+public struct FeedRequest: Codable, Sendable, Equatable, Hashable {
     public let request: String
     public let source: String
     public let title: String
@@ -228,6 +228,23 @@ public struct FeedRequest: Decodable, Sendable, Equatable, Hashable {
         images = (try? fields.decodeIfPresent(LenientList<FeedImage>.self, forKey: .images)).flatMap { $0 }
             .map { FeedImage.valid($0.items) }.flatMap { $0.isEmpty ? nil : $0 }
     }
+
+    /// What the card a source publishes for it carries as its `from`.
+    public var reference: String { "owner/" + request }
+
+    /// The request as a card of its own in 进行中, until a source takes it on: its title and
+    /// body, its images (served under its token), sent at `at`.
+    public func card(machine: String?) -> FeedEntry {
+        let date = FeedCards.parseDate(at)
+        let name = source + "/" + request
+        var entry = FeedEntry(id: machine.map { $0 + "|" + name } ?? name, source: source, cardID: request, title: title,
+                              body: body, summary: nil, date: date, link: nil, actions: [], input: nil, confirm: nil,
+                              expires: nil, outcome: nil, reply: nil, machine: machine)
+        entry.images = images
+        entry.work = FeedWork(state: .moving, progress: "已发送 · 等待接入", progressAt: date)
+        entry.request = self
+        return entry
+    }
 }
 
 /// One card's thread: the card that stands for it now and every round kept under its id.
@@ -240,10 +257,10 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     /// The work as it stands: the live card's work block; nil when only kept answers are
     /// left, whose blocks are history. What buckets, orders and shows the workstream.
     public let work: FeedWork?
-    /// The order inside buckets 1–3: the work's priority, or its place in the owner's newer
-    /// order (`FeedOrder`).
+    /// The work's priority, or its place in the owner's newer order (`FeedOrder`): its badge,
+    /// and the order of threads whose newest events are at the same time.
     public let priority: Double?
-    /// The newest activity: what orders bucket 4.
+    /// The newest event on the thread (`FeedThreads.latest`): what orders every bucket.
     public let updatedAt: Date?
 
     /// The thread by the bytes of its machine, source and id (`key`), for lists and moves.
@@ -295,15 +312,13 @@ public enum FeedThreads {
         return .settled
     }
 
-    /// The feed's cards as threads, sorted into the four buckets and ordered inside each:
-    /// - needs you: priority (none last), then the newest question first;
-    /// - blocked: priority, then the longest real block first, then scheduled waits by their end;
-    /// - moving: priority, then the newest progress first;
-    /// - settled: the newest activity first.
-    /// `orders` holds the owner's orders by `orderKey`, used where newer than what the source
-    /// applied.
-    public static func threads(_ entries: [FeedEntry], orders: [String: FeedOrder] = [:],
-                               at now: Date = Date()) -> [FeedThread] {
+    /// The feed's cards as threads, sorted into the four buckets and, inside each, the newest
+    /// event first (`latest`): a card just answered, discussed or reported on is on top of its
+    /// bucket, whatever its priority. Equal times go by priority (none last), then as listed.
+    /// `messages` holds the owner's messages by thread `key`; `orders` the owner's orders by
+    /// `orderKey`, used where newer than what the source applied.
+    public static func threads(_ entries: [FeedEntry], messages: [String: [FeedMessage]] = [:],
+                               orders: [String: FeedOrder] = [:], at now: Date = Date()) -> [FeedThread] {
         var groups: [String: [FeedEntry]] = [:]
         var firstSeen: [String] = []
         for entry in entries {
@@ -329,38 +344,41 @@ public enum FeedThreads {
             var current = head
             current.work = work
             let bucket = ([bucket(current, at: now)] + rounds).min()!
-            let updated = (members.compactMap(activity) + members.flatMap { ($0.history ?? []).compactMap(\.date) }).max()
             return FeedThread(head: head, members: members, bucket: bucket, work: work,
-                              priority: work?.priority, updatedAt: updated)
+                              priority: work?.priority, updatedAt: latest(members, messages: messages[key] ?? []))
         }
         return withOwnerOrder(threads, orders: orders, applied: applied(entries)).enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
             if x.bucket != y.bucket { return x.bucket < y.bucket }
-            if x.bucket != .settled, x.priority != y.priority {
-                switch (x.priority, y.priority) {
-                case let (p?, q?): return p < q
-                case (.some, nil): return true
-                default: return false
-                }
+            switch (x.updatedAt, y.updatedAt) {
+            case let (p?, q?) where p != q: return p > q
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: break
             }
-            let keys: (Date?, Date?, Bool)
-            switch x.bucket {
-            case .needsYou: keys = (askedAt(x.head), askedAt(y.head), false)
-            case .blocked:
-                // Real blocks before scheduled waits; the longest block first; waits by their end.
-                let (wx, wy) = (x.work?.until, y.work?.until)
-                if (wx == nil) != (wy == nil) { return wx == nil }
-                keys = wx != nil ? (wx, wy, true) : (x.work?.blockedSince, y.work?.blockedSince, true)
-            case .moving: keys = (x.work?.progressAt ?? x.updatedAt, y.work?.progressAt ?? y.updatedAt, false)
-            case .settled: keys = (x.updatedAt, y.updatedAt, false)
-            }
-            switch (keys.0, keys.1) {
-            case let (p?, q?) where p != q: return keys.2 ? p < q : p > q
+            switch (x.priority, y.priority) {
+            case let (p?, q?) where p != q: return p < q
             case (.some, nil): return true
             case (nil, .some): return false
             default: return a.offset < b.offset
             }
         }.map(\.element)
+    }
+
+    /// A thread's newest event: an answer, a receipt, a publisher's step, an owner's message,
+    /// the work's progress, block, delivery or end, and the card's date where it is when the
+    /// card asked (a question, or a card without work). A work card's date alone, when it
+    /// has nothing else.
+    static func latest(_ members: [FeedEntry], messages: [FeedMessage]) -> Date? {
+        var dates: [Date?] = messages.map(\.date)
+        for entry in members {
+            let work = entry.work
+            dates += [entry.reply?.at, entry.receipt?.date, work?.progressAt, work?.deliveredAt, work?.endedAt,
+                      work?.blockedSince]
+            dates += (entry.history ?? []).map(\.date)
+            if work == nil || entry.asks { dates.append(askedAt(entry)) }
+        }
+        return dates.compactMap { $0 }.max() ?? members.compactMap(askedAt).max()
     }
 
     /// The source an order is for: `machine|source`, by their bytes.
@@ -425,14 +443,22 @@ public enum FeedThreads {
     /// When an entry's question was asked: the card's date.
     static func askedAt(_ entry: FeedEntry) -> Date? { entry.date ?? entry.reply?.at }
 
-    /// An entry's own newest activity (§3.3 `updated_at`): its answer, its receipt, the work's
-    /// end, and only for a card without work its date, which a publisher moves on every touch.
-    static func activity(_ entry: FeedEntry) -> Date? {
-        var dates = [entry.reply?.at, entry.receipt?.date, entry.work?.endedAt, entry.work?.deliveredAt]
-        if entry.work == nil { dates.append(entry.date) }
-        return dates.compactMap { $0 }.max()
-    }
+    /// How long a request no card has taken on still shows as a card of its own.
+    // ponytail: herdr keeps a request 90 days and never marks it taken, so one whose card has
+    // since left the feed would come back; a week bounds that. Remember taken requests on the
+    // device if a week proves too short or too long.
+    public static let requestWindow: TimeInterval = 7 * 24 * 3600
 
+    /// One machine's requests that none of its `cards` was published for (`from` is the
+    /// request's `reference`, byte for byte), sent within `requestWindow`, as cards of their own.
+    public static func waitingRequests(_ requests: [FeedRequest], cards: [FeedEntry], machine: String?,
+                                       at now: Date = Date()) -> [FeedEntry] {
+        let taken = Set(cards.compactMap { $0.from.map(exact) })
+        return requests.filter { request in
+            !taken.contains(exact(request.reference))
+                && FeedCards.parseDate(request.at).map { now.timeIntervalSince($0) < requestWindow } ?? true
+        }.map { $0.card(machine: machine) }
+    }
 }
 
 /// One line of a card's "历史与进展": asked, answered, a receipt, a publisher's step, or

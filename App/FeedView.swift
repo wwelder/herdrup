@@ -589,7 +589,11 @@ final class FeedStore: ObservableObject {
     /// One timeline out of what the machines served.
     private func merge() {
         let all = machines.values
-        entries = FeedCards.newestFirst(all.flatMap(\.entries))
+        // The owner's requests no card was published for yet show as cards of their own.
+        let requests = machines.flatMap { machine, served in
+            FeedThreads.waitingRequests(served.requests ?? [], cards: served.entries, machine: machine)
+        }
+        entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
         sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         unreadable = all.flatMap(\.unreadable).sorted()
         // The feed as a whole has a problem only when no machine served one: an old herdr on
@@ -794,15 +798,30 @@ final class FeedStore: ObservableObject {
     /// Messages sent from here that wait for their reply: the Feed reads every 2 s meanwhile.
     @Published private(set) var awaiting = FeedAwaiting()
 
-    /// The filter's cards as threads in the owner's four buckets, each in its order (§3.3).
-    var threads: [FeedThread] { FeedThreads.threads(picked, orders: orders) }
+    /// The filter's cards as threads in the owner's four buckets, each newest event first.
+    var threads: [FeedThread] { FeedThreads.threads(picked, messages: allMessages, orders: orders) }
+
+    /// What the owner searches for: while it holds a word, the timeline shows every card that
+    /// matches, in any bucket and source, read or not (`FeedSearch`).
+    @Published var query = ""
+    var searching: Bool { !FeedSearch.words(query).isEmpty }
+    /// The timeline shows buckets: for All, one source, or a search.
+    var showsBuckets: Bool { searching || filter.isTimeline }
 
     /// The timeline's buckets, empty ones left out. Settled threads the owner has read stay
-    /// out while read cards are hidden, as the timeline always did.
+    /// out while read cards are hidden, as the timeline always did, except in a search.
     var buckets: [(bucket: FeedBucket, threads: [FeedThread])] {
-        guard filter.isTimeline else { return [] }
-        let shown = threads.filter {
-            $0.bucket != .settled || showRead || !isRead($0.head) || readSinceSettled.contains($0.head.id)
+        guard showsBuckets else { return [] }
+        let shown: [FeedThread]
+        if searching {
+            let messages = allMessages
+            shown = FeedThreads.threads(entries, messages: messages, orders: orders).filter {
+                FeedSearch.matches($0, messages: messages[$0.key] ?? [], query: query)
+            }
+        } else {
+            shown = threads.filter {
+                $0.bucket != .settled || showRead || !isRead($0.head) || readSinceSettled.contains($0.head.id)
+            }
         }
         return FeedBucket.allCases.compactMap { bucket in
             let threads = shown.filter { $0.bucket == bucket }
@@ -814,97 +833,18 @@ final class FeedStore: ObservableObject {
     func thread(_ entry: FeedEntry) -> FeedThread? {
         // Ranked among all of the feed's threads, as the timeline ranks them.
         let key = FeedThreads.key(entry)
-        return FeedThreads.threads(entries, orders: orders).first { $0.key == key }
+        return FeedThreads.threads(entries, messages: allMessages, orders: orders).first { $0.key == key }
     }
 
     // MARK: The owner's order (`feed.order`)
 
-    /// Moves made here not yet written, by `FeedThreads.orderKey`: shown at once.
-    @Published private(set) var pendingOrders: [String: FeedOrder] = [:]
-
-    /// The owner's orders as the machines keep them, with the moves on their way over them.
+    /// The owner's orders as the machines keep them: the priorities the badges show.
     var orders: [String: FeedOrder] {
         var orders: [String: FeedOrder] = [:]
         for (machine, served) in machines {
             for order in served.orders ?? [] { orders[FeedThreads.orderKey(machine: machine, source: order.source)] = order }
         }
-        return orders.merging(pendingOrders) { _, pending in pending }
-    }
-
-    /// Whether the thread can be moved: a prioritised workstream whose machine keeps orders,
-    /// read over the connection it is saved with.
-    func takesOrder(_ thread: FeedThread) -> Bool {
-        thread.priority != nil && thread.bucket != .settled && current(thread.head.machine)
-            && machines[thread.head.machine ?? ""]?.orders != nil
-    }
-
-    /// The owner dragged a card in its bucket (`List.onMove` over `shown`, that bucket's rows).
-    /// A move is among the rows of the card's own machine and source it can order; others in
-    /// between don't count, and a move that changes nothing sends nothing. It shows at once
-    /// and goes to the machine over the order shown, so another device's order is never lost.
-    func reorder(_ shown: [FeedThread], from: IndexSet, to: Int) {
-        guard from.count == 1, let first = from.first, shown.indices.contains(first), takesOrder(shown[first]) else { return }
-        let picked = shown[first]
-        let source = FeedThreads.orderKey(picked.head)
-        let peer = { (t: FeedThread) in FeedThreads.orderKey(t.head) == source && self.takesOrder(t) }
-        let peers = shown.filter(peer).map(\.id)
-        let moved = FeedThreads.moved(peers, from: [peers.firstIndex(of: picked.id)!],
-                                      to: shown[..<min(max(to, 0), shown.count)].filter(peer).count)
-        guard moved != peers else { return }
-        let byID = Dictionary(shown.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        // The source's order across buckets 1–3, this bucket's part as the owner left it.
-        var order: [String] = []
-        for bucket in [FeedBucket.needsYou, .blocked, .moving] {
-            let rows = bucket == picked.bucket ? moved.compactMap { byID[$0] } : threads.filter { $0.bucket == bucket && peer($0) }
-            order += rows.map(\.head.questionID)
-        }
-        let mine = FeedOrder(source: picked.head.source, order: order, orderAt: "")
-        pendingOrders[source] = mine
-        // One write per source at a time, each over the order the one before left; a move
-        // superseded while it waited is not sent, the newer one is.
-        let card = picked.head
-        let before = orderWrites[source]
-        orderWrites[source] = Task {
-            await before?.value
-            guard pendingOrders[source] == mine else { return }
-            await sendOrder(mine, of: card, key: source)
-            if pendingOrders[source] == mine { pendingOrders[source] = nil }
-        }
-    }
-
-    private var orderWrites: [String: Task<Void, Never>] = [:]
-
-    private func sendOrder(_ order: FeedOrder, of card: FeedEntry, key: String) async {
-        #if DEBUG
-        if FeedMock.listing != nil {
-            machines[FeedMock.machine]?.orders = [FeedOrder(source: order.source, order: order.order,
-                                                            orderAt: ISO8601DateFormatter().string(from: Date()))]
-            return
-        }
-        #endif
-        guard let machine = card.machine, let client = FleetClients.shared.feedClient(forMachine: machine) else {
-            failure = Failure(title: "Order not changed", message: "The machine this card came from is no longer saved on this device.")
-            return
-        }
-        let shown = (machines[machine]?.orders ?? []).first { FeedThreads.exact($0.source) == FeedThreads.exact(order.source) }
-        do {
-            let set = try await client.feedOrder(source: order.source, order: order.order, base: shown)
-            // What the machine keeps now, until its next listing says more.
-            var orders = (machines[machine]?.orders ?? []).filter { FeedThreads.exact($0.source) != FeedThreads.exact(set.source) }
-            orders.append(set)
-            machines[machine]?.orders = orders
-        } catch HerdrClient.FeedFeatureError.orderChanged {
-            failure = Failure(title: "Order not changed",
-                              message: "The order changed on another device since it was shown here. The Feed shows it now; move the card again if you still want to.")
-            Task { await load(fresh: true) }
-        } catch HerdrClient.FeedFeatureError.unsupported(let method) {
-            failure = Failure(title: "Order not changed", message: "The herdr on this machine predates \(method). Update herdr there from Settings.")
-        } catch let error as APIError {
-            failure = Failure(title: "Order not changed", message: error.message)
-        } catch {
-            if error is CancellationError { return }
-            failure = Failure(title: "Order not changed", message: error.localizedDescription)
-        }
+        return orders
     }
 
     // MARK: New card (`feed.create`)
@@ -933,7 +873,12 @@ final class FeedStore: ObservableObject {
     /// Asks `source` on `machine` to take something on. Returns whether it went.
     func create(on machine: String, source: String, title: String, body: String, images: [FeedAttachment] = []) async -> Bool {
         #if DEBUG
-        if FeedMock.listing != nil { return true }
+        if FeedMock.listing != nil {
+            machines[machine]?.requests?.insert(FeedRequest(request: UUID().uuidString, source: source, title: title, body: body,
+                                                            at: ISO8601DateFormatter().string(from: Date())), at: 0)
+            merge()
+            return true
+        }
         #endif
         guard current(machine), let client = FleetClients.shared.feedClient(forMachine: machine) else {
             failure = Failure(title: "Not sent", message: "This machine is no longer saved on this device as it was read.")
@@ -944,7 +889,10 @@ final class FeedStore: ObservableObject {
             uploads = try await upload(images, to: client)
             let request = try await client.feedCreate(source: source, title: title, body: body, images: uploads)
             await FeedImageLoader.keep(images.map(\.data))
+            // On top of 进行中 at once; the Feed reads every 2 s for a minute so the card its
+            // source publishes for it takes its place as soon as it is listed.
             machines[machine]?.requests?.insert(request, at: 0)
+            merge()
             Task { await load(fresh: true) }
             return true
         } catch {
@@ -959,19 +907,28 @@ final class FeedStore: ObservableObject {
     /// asked again since. A kept round without a generation names its question by id alone,
     /// which may be a newer asking, so it takes none.
     func takesDiscussion(_ entry: FeedEntry) -> Bool {
-        guard current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
+        guard entry.request == nil, current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
               let listed = self.entry(entry.asking), listed.shown == entry.shown else { return false }
         return entry.question?.generation != nil || !entry.isKept
     }
 
     /// The owner's messages about a thread's card, oldest first: what its machine lists, and
     /// what was sent from here since.
-    func messages(_ thread: FeedThread) -> [FeedMessage] {
-        let key = thread.key
-        let listed = (machines[thread.head.machine ?? ""]?.messages ?? [])
-            .filter { FeedThreads.key(machine: thread.head.machine, source: $0.source, id: $0.id) == key }
-        let tokens = Set(listed.map { FeedThreads.exact($0.message) })
-        return listed + (sentMessages[key] ?? []).filter { !tokens.contains(FeedThreads.exact($0.message)) }
+    func messages(_ thread: FeedThread) -> [FeedMessage] { allMessages[thread.key] ?? [] }
+
+    /// Every card's messages by `FeedThread.key`, as `messages` gives them.
+    private var allMessages: [String: [FeedMessage]] {
+        var all: [String: [FeedMessage]] = [:]
+        for (machine, served) in machines {
+            for message in served.messages ?? [] {
+                all[FeedThreads.key(machine: machine, source: message.source, id: message.id), default: []].append(message)
+            }
+        }
+        for (key, sent) in sentMessages {
+            let tokens = Set((all[key] ?? []).map { FeedThreads.exact($0.message) })
+            all[key, default: []] += sent.filter { !tokens.contains(FeedThreads.exact($0.message)) }
+        }
+        return all
     }
 
 
@@ -1068,14 +1025,16 @@ final class FeedStore: ObservableObject {
                     await self.load()
                 }
             }
-            // A message sent from here: read every 2 s until its reply lands, 3 minutes at most.
+            // A message sent from here: read every 2 s until its reply lands, 3 minutes at most;
+            // a request, until a card takes it on, a minute at most.
             // Leaving the Feed or the app stops it; coming back within the 3 minutes resumes it.
             // ponytail: reads every machine in scope, not just the card's; `load`'s guard keeps
             // a slow one from stacking readings.
             group.addTask {
                 while !Task.isCancelled {
                     do { try await Task.sleep(nanoseconds: FeedAwaiting.interval * 1_000_000_000) } catch { return }
-                    if await self.awaitsReply() { await self.load() }
+                    let (reply, request) = await (self.awaitsReply(), self.awaitsRequest())
+                    if reply || request { await self.load() }
                 }
             }
             for host in scope { group.addTask { await self.listen(host) } }
@@ -1089,6 +1048,11 @@ final class FeedStore: ObservableObject {
         // Published only on a change, so the open card does not redraw every 2 s.
         if next != awaiting { awaiting = next }
         return waits
+    }
+
+    /// A request sent within the last minute that no card has taken on yet.
+    private func awaitsRequest() -> Bool {
+        entries.contains { $0.request != nil && Date().timeIntervalSince($0.date ?? .distantPast) < 60 }
     }
 
     private func listen(_ host: SavedHost) async {
@@ -1153,8 +1117,6 @@ struct FeedView: View {
     @ObservedObject private var store = FeedStore.shared
     @State private var path: [FeedPage] = []
     @Environment(\.scenePhase) private var scenePhase
-    /// Active while the owner drags workstreams into their order.
-    @State private var editMode: EditMode = .inactive
     @State private var creating = false
 
     var body: some View {
@@ -1205,6 +1167,45 @@ struct FeedView: View {
     // MARK: - Header
 
     private var header: some View {
+        VStack(spacing: 6) {
+            titleBar
+            searchField
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
+
+    /// Search across every card, whatever the timeline shows (`FeedStore.query`).
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Palette.textFaint)
+            TextField("搜索卡片", text: $store.query)
+                .font(Typography.app(15))
+                .foregroundStyle(Palette.text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .accessibilityIdentifier("feed-search")
+            if !store.query.isEmpty {
+                Button { store.query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Palette.textFaint)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("feed-search-clear")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var titleBar: some View {
         HStack(alignment: .center) {
             Menu {
                 Picker("Timeline", selection: $store.filter) {
@@ -1229,11 +1230,6 @@ struct FeedView: View {
             }
             .accessibilityIdentifier("feed-timeline")
             Spacer(minLength: 8)
-            if editMode.isEditing {
-                Button("Done") { editMode = .inactive }
-                    .font(Typography.app(15, .semibold))
-                    .accessibilityIdentifier("feed-reorder-done")
-            }
             if !store.createHosts.isEmpty {
                 Button { creating = true } label: {
                     Image(systemName: "plus")
@@ -1264,9 +1260,6 @@ struct FeedView: View {
             .disabled(unread.isEmpty)
             .accessibilityLabel("Mark all as read")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
     }
 
     // MARK: - Timeline
@@ -1294,7 +1287,7 @@ struct FeedView: View {
         let buckets = store.buckets
         let entries = store.visible
         return List {
-            if store.filter.isTimeline {
+            if store.showsBuckets {
                 ForEach(buckets, id: \.bucket) { group in
                     if group.bucket == .settled {
                         // Grouped by day, newest activity first; the bucket's name over its first day.
@@ -1311,9 +1304,8 @@ struct FeedView: View {
                     } else {
                         Section {
                             ForEach(group.threads) { thread in
-                                activeRow(thread, in: group.threads).moveDisabled(!store.takesOrder(thread))
+                                activeRow(thread, in: group.threads)
                             }
-                            .onMove { store.reorder(group.threads, from: $0, to: $1) }
                         } header: {
                             sectionHeader("\(group.bucket.title) (\(group.threads.count))", tint: tint(group.bucket))
                                 .accessibilityIdentifier("feed-bucket-\(group.bucket)")
@@ -1330,8 +1322,9 @@ struct FeedView: View {
                     }
                 }
             }
-            if store.filter.isTimeline ? buckets.isEmpty : entries.isEmpty {
-                Text(store.filter == .starred ? "Star an item to keep it here."
+            if store.showsBuckets ? buckets.isEmpty : entries.isEmpty {
+                Text(store.searching ? "没有匹配的卡片。"
+                     : store.filter == .starred ? "Star an item to keep it here."
                      : store.filter == .answered ? "A card you answer stays here for 30 days from your answer. Where its herdr keeps receipts it stays until its asker reports done, and 30 days from then."
                      : store.hiddenReadCount > 0 ? "All caught up."
                      : "Nothing here yet.")
@@ -1340,7 +1333,7 @@ struct FeedView: View {
                     .listRowBackground(Palette.ground)
                     .listRowSeparator(.hidden)
             }
-            if store.filter.isTimeline, store.hiddenReadCount > 0 || (store.showRead && entries.contains(where: store.isRead)) {
+            if !store.searching, store.filter.isTimeline, store.hiddenReadCount > 0 || (store.showRead && entries.contains(where: store.isRead)) {
                 Button { store.showRead.toggle() } label: {
                     Text(verbatim: store.showRead ? "Hide read" : "Show \(store.hiddenReadCount) read")
                         .font(Typography.app(15, .semibold))
@@ -1367,7 +1360,7 @@ struct FeedView: View {
             }
         }
         .listStyle(.plain)
-        .environment(\.editMode, $editMode)
+        .scrollDismissesKeyboard(.immediately)
         .scrollContentBackground(.hidden)
         .modifier(NoTopScrollEdgeEffect())
         .refreshable { store.settle(); await store.load() }
@@ -1404,19 +1397,6 @@ struct FeedView: View {
         }
         .listRowBackground(Palette.ground)
         .contextMenu {
-            if store.takesOrder(thread), let index = shown.firstIndex(of: thread) {
-                // Up and down among the rows the source's order names: same machine and source.
-                let peers = shown.indices.filter {
-                    FeedThreads.orderKey(shown[$0].head) == FeedThreads.orderKey(entry) && store.takesOrder(shown[$0])
-                }
-                Button { editMode = .active } label: { Label("调整优先级", systemImage: "arrow.up.arrow.down") }
-                if let above = peers.last(where: { $0 < index }) {
-                    Button { store.reorder(shown, from: [index], to: above) } label: { Label("Move up", systemImage: "arrow.up") }
-                }
-                if let below = peers.first(where: { $0 > index }) {
-                    Button { store.reorder(shown, from: [index], to: below + 1) } label: { Label("Move down", systemImage: "arrow.down") }
-                }
-            }
             Button { store.toggleStar(entry) } label: {
                 Label(store.isStarred(entry) ? "Unstar" : "Star", systemImage: store.isStarred(entry) ? "star.slash" : "star")
             }
@@ -2132,7 +2112,7 @@ struct FeedReaderView: View {
         let (entry, doubt) = shown
         // A question pages through the other questions, an answer its asker has yet to confirm
         // through the others like it; anything else through the timeline.
-        let list = store.filter.isTimeline ? store.buckets.flatMap { $0.threads.map(\.head) } : store.visible
+        let list = store.showsBuckets ? store.buckets.flatMap { $0.threads.map(\.head) } : store.visible
         // A notification's page is not a place in the Feed's lists: it does not page on to
         // cards that take answers.
         let index = pinned == nil ? nil : list.firstIndex { $0.asking == entry?.asking }
@@ -2214,7 +2194,13 @@ struct FeedReaderView: View {
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
         .onAppear { if let entry, doubt == nil { store.setRead([entry], true) } }
         .onChange(of: pinned.flatMap { store.entry($0) }, initial: true) { _, listed in
-            if let listed { last = listed }
+            if let listed {
+                last = listed
+            } else if let request = last?.request,
+                      let taken = store.entries.first(where: { $0.machine == last?.machine && $0.from == request.reference }) {
+                // The request the page shows was taken on: the page goes on to its card.
+                pinned = taken.asking
+            }
         }
         // A reply is for the card as it read while it was written: a card that reads
         // otherwise now (one without a generation, rewritten under its id) starts empty.
@@ -2290,7 +2276,8 @@ struct FeedReaderView: View {
                 ChatMarkdownView(markdown: entry.body, tone: .article)
                     .padding(.top, 18)
             }
-            FeedImagesRow(entry: entry, height: 180, opensFullSize: true)
+            // A request's images are served under its token.
+            FeedImagesRow(entry: entry, height: 180, opensFullSize: true, token: entry.request?.request)
                 .padding(.top, 18)
             FeedStatusLine(entry: entry, output: store.outputs[entry.asking], lines: nil)
                 .padding(.top, 18)
