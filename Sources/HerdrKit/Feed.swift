@@ -364,6 +364,12 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public var history: [FeedStep]? = nil
     /// The card's revision as listed (`FeedCardFile.revision`).
     public var revision: String? = nil
+    /// What the card was published for: `owner/<request>` for a request the owner sent
+    /// (`FeedRequest.reference`).
+    public var from: String? = nil
+    /// An owner's request no card has taken on yet, shown as a card of its own
+    /// (`FeedRequest.card`). Nil for every card a machine serves.
+    public var request: FeedRequest? = nil
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -468,6 +474,7 @@ public enum FeedCards {
         entry.work = card.work?.value?.work
         entry.history = file.steps.flatMap { $0.isEmpty ? nil : $0 }
         entry.revision = file.revision
+        entry.from = card.from?.value?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         return entry
     }
 
@@ -612,6 +619,7 @@ public enum FeedCards {
         let outcome: String?
         let asker: Lenient<FeedAsker>?
         let work: Lenient<FeedWork.Wire>?
+        let from: Lenient<String>?
     }
 
     /// A field read when it is well formed and dropped when it is not, so that a card with

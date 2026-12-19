@@ -2,8 +2,8 @@ import UIKit
 import XCTest
 
 /// The Unified Feed (#106) over the `feed` mock listing (FeedMock): the four buckets in the
-/// owner's order and no Board, a card's timeline with its (text) discussion, workstreams in
-/// the publisher's priority order with the owner's order over it, and a new card.
+/// owner's order and no Board, a card's timeline with its (text) discussion, every bucket newest
+/// event first, search, and a new card shown at once.
 final class UnifiedFeedTests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
@@ -24,11 +24,16 @@ final class UnifiedFeedTests: XCTestCase {
 
     func testFourBucketsInOrderAndNoBoard() {
         let app = launch()
-        let headers = ["feed-bucket-needsYou", "feed-bucket-blocked", "feed-bucket-moving", "feed-bucket-settled"]
-            .map { element(app, $0) }
+        let headers = ["feed-bucket-needsYou", "feed-bucket-blocked", "feed-bucket-moving"].map { element(app, $0) }
         for header in headers { XCTAssertTrue(header.waitForExistence(timeout: 5), "\(header) missing") }
         let ys = headers.map(\.frame.minY)
         XCTAssertEqual(ys, ys.sorted(), "buckets are not in the owner's order: \(ys)")
+        // The last bucket may be below the fold on a phone, under the search field.
+        let settled = element(app, "feed-bucket-settled")
+        if !settled.exists { app.swipeUp() }
+        XCTAssertTrue(settled.waitForExistence(timeout: 5), "feed-bucket-settled missing")
+        XCTAssertLessThan(headers[2].frame.minY, settled.frame.minY, "已读与完成 is not last")
+        app.swipeDown()
         // The kept first round folds into its card: one row for the re-opened card.
         XCTAssertTrue(element(app, "feed-ask-mock-machine|fleet/q-release").exists)
         XCTAssertFalse(element(app, "feed-ask-mock-machine|fleet/q-release/ans-1").exists)
@@ -78,21 +83,29 @@ final class UnifiedFeedTests: XCTestCase {
         attach(app, "unified-feed-discussed")
     }
 
-    func testWorkstreamsGoByThePublishersPriority() {
+    func testEveryBucketGoesByItsNewestEvent() {
         let app = launch()
         let vendor = element(app, "feed-work-q-vendor")
         let wait = element(app, "feed-work-q-wait")
         XCTAssertTrue(wait.waitForExistence(timeout: 5))
-        XCTAssertLessThan(vendor.frame.minY, wait.frame.minY, "#2 is not above #3")
-        // The owner's order goes over it: #3 moved up stays above #2.
+        // The block started 2 days ago is an event; the scheduled wait has none.
+        XCTAssertLessThan(vendor.frame.minY, wait.frame.minY, "the card with an event is not above the one without")
+        // No reordering by hand: the order is the cards' events.
         wait.press(forDuration: 1.2)
-        let up = app.buttons["Move up"]
-        XCTAssertTrue(up.waitForExistence(timeout: 5), "no Move up on a workstream its herdr can order")
-        up.tap()
-        let moved = NSPredicate { _, _ in wait.frame.minY < vendor.frame.minY }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 5), .completed,
-                       "#3 did not move above #2")
-        attach(app, "unified-feed-reordered")
+        XCTAssertFalse(app.buttons["Move up"].waitForExistence(timeout: 2), "Move up is still offered")
+    }
+
+    func testSearchFindsCardsInEveryBucket() {
+        let app = launch()
+        let search = element(app, "feed-search")
+        XCTAssertTrue(search.waitForExistence(timeout: 5), "no search field")
+        search.tap()
+        search.typeText("vendor")
+        XCTAssertTrue(element(app, "feed-work-q-vendor").waitForExistence(timeout: 5), "the match is not shown")
+        XCTAssertFalse(element(app, "feed-work-q-moving").exists, "a card that does not match is shown")
+        attach(app, "unified-feed-search")
+        element(app, "feed-search-clear").tap()
+        XCTAssertTrue(element(app, "feed-work-q-moving").waitForExistence(timeout: 5), "clearing the search did not bring the feed back")
     }
 
     func testANewCardGoesToASourceOfTheMachine() {
@@ -111,5 +124,8 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
         send.tap()
         XCTAssertTrue(title.waitForNonExistence(timeout: 5), "the sheet stayed open after the card was sent")
+        XCTAssertTrue(labelled(app, "Rotate the staging certificates").waitForExistence(timeout: 5),
+                      "the new card is not in the Feed")
+        XCTAssertTrue(labelled(app, "等待接入").exists, "the new card does not say it waits to be taken on")
     }
 }

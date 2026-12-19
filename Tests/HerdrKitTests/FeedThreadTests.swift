@@ -85,9 +85,74 @@ final class FeedThreadTests: XCTestCase {
             file("s-new", #"{"title":"s-new","date":"2026-12-17T00:00:00Z"}"#),
         ], machine: "m2")
         let order = FeedThreads.threads(a + b, at: now).map(\.head.cardID)
-        // The longest real block first, a scheduled wait after real blocks; priority first,
-        // then the newest progress; settled newest first.
-        XCTAssertEqual(order, ["b2", "b1", "wait", "m-first", "m-new", "m-old", "s-new", "s-old"])
+        // Every bucket newest event first, whatever the priority; a wait with no event last.
+        XCTAssertEqual(order, ["b1", "b2", "wait", "m-new", "m-old", "m-first", "s-new", "s-old"])
+    }
+
+    func testTheNewestEventPutsACardOnTopOfItsBucket() throws {
+        let q = #","actions":[{"id":"ok","label":"OK"}]"#
+        let base = try entries([
+            file("p2", #"{"title":"p2","work":{"state":"moving","priority":2,"progress_at":"2026-12-18T08:00:00Z"}}"#),
+            file("p41", #"{"title":"p41","work":{"state":"moving","priority":41,"progress_at":"2026-12-18T07:00:00Z"}}"#),
+            file("none", #"{"title":"none","work":{"state":"moving","progress_at":"2026-12-18T06:00:00Z"}}"#),
+            file("ask2", #"{"title":"ask2","date":"2026-12-18T09:00:00Z"\#(q),"work":{"state":"moving","priority":2}}"#, state: .unanswered),
+            file("ask9", #"{"title":"ask9","date":"2026-12-18T08:30:00Z"\#(q),"work":{"state":"moving","priority":9}}"#, state: .unanswered),
+            file("s-a", #"{"title":"s-a","work":{"state":"done","ended_at":"2026-12-18T01:00:00Z"}}"#),
+            file("s-b", #"{"title":"s-b","work":{"state":"done","ended_at":"2026-12-18T02:00:00Z"}}"#),
+        ])
+        func order(_ list: [FeedEntry], _ messages: [String: [FeedMessage]] = [:]) -> [String] {
+            FeedThreads.threads(list, messages: messages, at: now).map(\.head.cardID)
+        }
+        XCTAssertEqual(order(base), ["ask2", "ask9", "p2", "p41", "none", "s-b", "s-a"])
+        // The owner just answered p41 (priority 41): it goes on top of 进行中, above #2.
+        var answered = base
+        let i = answered.firstIndex { $0.cardID == "p41" }!
+        answered[i].reply = FeedReply(action: nil, text: "go", at: FeedCards.parseDate("2026-12-18T11:00:00Z"))
+        XCTAssertEqual(order(answered), ["ask2", "ask9", "p41", "p2", "none", "s-b", "s-a"])
+        // A message about the card without priority, or about a settled one, does the same.
+        let message = FeedMessage(source: "fleet", id: "none", message: "m", at: "2026-12-18T11:30:00Z", text: "how is it?")
+        let settled = FeedMessage(source: "fleet", id: "s-a", message: "n", at: "2026-12-18T11:30:00Z", text: "again?")
+        let messages = [FeedThreads.key(machine: "m1", source: "fleet", id: "none"): [message],
+                        FeedThreads.key(machine: "m1", source: "fleet", id: "s-a"): [settled]]
+        XCTAssertEqual(order(base, messages), ["ask2", "ask9", "none", "p2", "p41", "s-a", "s-b"])
+        // So does a new step, in 需要你 as anywhere.
+        var stepped = base
+        let j = stepped.firstIndex { $0.cardID == "ask9" }!
+        stepped[j].history = [FeedStep(at: "2026-12-18T10:00:00Z", kind: "reply", text: "done", by: "w1")]
+        XCTAssertEqual(order(stepped), ["ask9", "ask2", "p2", "p41", "none", "s-b", "s-a"])
+        // Blocked: the newest block first.
+        let blocked = try entries([
+            file("old", #"{"title":"old","work":{"state":"blocked","blocked_on":"x","priority":1,"blocked_since":"2026-12-10T00:00:00Z"}}"#),
+            file("new", #"{"title":"new","work":{"state":"blocked","blocked_on":"x","priority":5,"blocked_since":"2026-12-17T00:00:00Z"}}"#),
+        ])
+        XCTAssertEqual(order(blocked), ["new", "old"])
+    }
+
+    func testARequestShowsAsACardUntilASourceTakesItOn() throws {
+        let sha = String(repeating: "c", count: 64)
+        let request = FeedRequest(request: "r1", source: "fleet", title: "Redis 稳定性研究", body: "look into reconnects",
+                                  at: "2026-12-18T11:59:00Z",
+                                  images: [FeedImage(sha256: sha, mime: "image/png", size: 3, name: "a.png")])
+        let old = FeedRequest(request: "r0", source: "fleet", title: "old", body: "", at: "2026-12-01T00:00:00Z")
+        let moving = try entries([file("m", #"{"title":"m","work":{"state":"moving","progress_at":"2026-12-18T11:00:00Z"}}"#)])
+        let waiting = FeedThreads.waitingRequests([request, old], cards: moving, machine: "m1", at: now)
+        XCTAssertEqual(waiting.map(\.cardID), ["r1"], "a request past the window is not shown")
+        let card = waiting[0]
+        XCTAssertEqual(card.request, request)
+        XCTAssertEqual(card.title, "Redis 稳定性研究")
+        XCTAssertEqual(card.images?.count, 1)
+        XCTAssertFalse(card.isPending(at: now), "nothing to answer on a request")
+        let threads = FeedThreads.threads(moving + waiting, at: now)
+        XCTAssertEqual(threads.map(\.head.cardID), ["r1", "m"], "a request just sent is on top of 进行中")
+        XCTAssertEqual(threads[0].bucket, .moving)
+        // The source publishes a card for it: the request is no longer a card of its own.
+        let taken = try entries([file("redis", #"{"title":"Redis","from":"owner/r1","work":{"state":"moving"}}"#)])
+        XCTAssertEqual(taken[0].from, "owner/r1")
+        XCTAssertTrue(FeedThreads.waitingRequests([request], cards: taken, machine: "m1", at: now).isEmpty)
+        // A `from` of the wrong type is dropped alone.
+        XCTAssertNil(try FeedCards.entry(file("x", #"{"title":"x","from":7}"#)).from)
+        // The request card survives the cache.
+        XCTAssertEqual(try JSONDecoder().decode(FeedEntry.self, from: JSONEncoder().encode(card)).request, request)
     }
 
     func testKeptRoundsFoldIntoTheirCardAndTheTimelineInterleaves() throws {
