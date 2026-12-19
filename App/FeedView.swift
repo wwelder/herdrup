@@ -791,6 +791,8 @@ final class FeedStore: ObservableObject {
 
     /// Messages sent from here that their machine has yet to list, by `FeedThread.key`.
     @Published private(set) var sentMessages: [String: [FeedMessage]] = [:]
+    /// Messages sent from here that wait for their reply: the Feed reads every 2 s meanwhile.
+    @Published private(set) var awaiting = FeedAwaiting()
 
     /// The filter's cards as threads in the owner's four buckets, each in its order (§3.3).
     var threads: [FeedThread] { FeedThreads.threads(picked, orders: orders) }
@@ -988,6 +990,7 @@ final class FeedStore: ObservableObject {
                 source: entry.source, id: entry.questionID, message: UUID().uuidString,
                 at: ISO8601DateFormatter().string(from: Date()), text: text, generation: entry.question?.generation,
                 images: images.isEmpty ? nil : images.map(\.listed)))
+            if let sent = sentMessages[FeedThreads.key(entry)]?.last { awaiting.add(sent.message, at: Date()) }
             return true
         }
         #endif
@@ -1002,6 +1005,7 @@ final class FeedStore: ObservableObject {
             if let sent = try await client.feedDiscuss(source: entry.source, id: entry.questionID, text: text,
                                                       generation: entry.question?.generation, images: uploads) {
                 sentMessages[FeedThreads.key(entry), default: []].append(sent)
+                awaiting.add(sent.message, at: Date())
             }
             await FeedImageLoader.keep(images.map(\.data))
         } catch {
@@ -1064,8 +1068,27 @@ final class FeedStore: ObservableObject {
                     await self.load()
                 }
             }
+            // A message sent from here: read every 2 s until its reply lands, 3 minutes at most.
+            // Leaving the Feed or the app stops it; coming back within the 3 minutes resumes it.
+            // ponytail: reads every machine in scope, not just the card's; `load`'s guard keeps
+            // a slow one from stacking readings.
+            group.addTask {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: FeedAwaiting.interval * 1_000_000_000) } catch { return }
+                    if await self.awaitsReply() { await self.load() }
+                }
+            }
             for host in scope { group.addTask { await self.listen(host) } }
         }
+    }
+
+    /// Drops what has its reply or is past the window (`FeedAwaiting`); true while any waits.
+    private func awaitsReply() -> Bool {
+        var next = awaiting
+        let waits = next.settle(steps: machines.values.flatMap { $0.entries.flatMap { $0.history ?? [] } }, now: Date())
+        // Published only on a change, so the open card does not redraw every 2 s.
+        if next != awaiting { awaiting = next }
+        return waits
     }
 
     private func listen(_ host: SavedHost) async {
@@ -2272,7 +2295,7 @@ struct FeedReaderView: View {
             FeedStatusLine(entry: entry, output: store.outputs[entry.asking], lines: nil)
                 .padding(.top, 18)
             if let thread {
-                FeedHistorySection(thread: thread, messages: store.messages(thread))
+                FeedHistorySection(thread: thread, messages: store.messages(thread), awaiting: store.awaiting)
                     .padding(.top, 22)
             }
         }
@@ -2607,11 +2630,13 @@ private struct FeedWorkPanel: View {
 private struct FeedHistorySection: View {
     let thread: FeedThread
     let messages: [FeedMessage]
+    let awaiting: FeedAwaiting
     @State private var expanded: Bool
 
-    init(thread: FeedThread, messages: [FeedMessage]) {
+    init(thread: FeedThread, messages: [FeedMessage], awaiting: FeedAwaiting) {
         self.thread = thread
         self.messages = messages
+        self.awaiting = awaiting
         _expanded = State(initialValue: thread.bucket == .settled || !messages.isEmpty)
     }
 
@@ -2639,7 +2664,8 @@ private struct FeedHistorySection: View {
                             .foregroundStyle(Palette.textDim)
                             .padding(.top, 4)
                     }
-                    FeedEventRow(event: event, card: thread.head)
+                    FeedEventRow(event: event, card: thread.head,
+                                 waiting: !event.answered && event.message.map { awaiting.waits($0.message) } == true)
                 }
             }
         }
@@ -2649,6 +2675,8 @@ private struct FeedHistorySection: View {
 private struct FeedEventRow: View {
     let event: FeedEvent
     let card: FeedEntry
+    /// A message sent from here whose reply is still being read for (`FeedAwaiting`).
+    var waiting = false
     @State private var whole = false
 
     var body: some View {
@@ -2670,9 +2698,12 @@ private struct FeedEventRow: View {
                         .lineLimit(whole ? nil : 3)
                         .onTapGesture { whole.toggle() }
                     if event.message != nil {
-                        Text(verbatim: event.answered ? "已回复" : "已送达 · 等 agent 回复")
-                            .font(Typography.app(12))
-                            .foregroundStyle(event.answered ? Palette.done : Palette.textFaint)
+                        HStack(spacing: 6) {
+                            if waiting { ProgressView().controlSize(.small) }
+                            Text(verbatim: event.answered ? "已回复" : waiting ? "已送达 · 回复中…" : "已送达 · 等 agent 回复")
+                                .font(Typography.app(12))
+                                .foregroundStyle(event.answered ? Palette.done : Palette.textFaint)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
