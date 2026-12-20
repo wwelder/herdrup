@@ -26,5 +26,6 @@ final class FeedActionLayoutTests: XCTestCase {
         XCTAssertEqual(FeedActionLayout(labels: ["一二三四五六七八九"]), .flow)       // 18 wide
         // Each short, together too wide for one row: 14 + 14.
         XCTAssertEqual(FeedActionLayout(labels: ["Upload iOS now", "Wait for Mac 1"]), .stacked)
+        XCTAssertEqual(FeedActionLayout(labels: ["OK\nnow"]), .stacked)  // a line break of its own
     }
 }

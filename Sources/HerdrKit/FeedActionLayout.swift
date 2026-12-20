@@ -1,7 +1,7 @@
 /// How a card's buttons are laid out so every label is read whole, never cut to "…".
 /// `.flow`: a few short buttons as pills that wrap onto a new row when they run out of room.
 /// `.stacked`: one full-width, left-aligned row per button, its label wrapping over as many
-/// lines as it needs: for long labels and for cards with many choices.
+/// lines as it needs: for long or multi-line labels and for cards with many choices.
 public enum FeedActionLayout: Equatable, Sendable {
     case flow, stacked
 
@@ -13,6 +13,7 @@ public enum FeedActionLayout: Equatable, Sendable {
     public init(labels: [String]) {
         let widths = labels.map(Self.displayWidth)
         self = labels.count >= 3 || widths.contains { $0 >= Self.longLabel } || widths.reduce(0, +) > Self.compactRow
+            || labels.contains { $0.contains(where: \.isNewline) }
             ? .stacked : .flow
     }
 

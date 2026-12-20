@@ -1884,20 +1884,22 @@ private struct FeedActionButtons: View {
     /// Opens the agent to ask about the card (the reader, when there is one to ask).
     var onAsk: (() -> Void)?
     /// The most height the stacked rows take before they scroll: the card's page passes it,
-    /// so many long choices never push its text field off the screen.
+    /// lower while the keyboard is up, so many long choices never crowd out the card and its
+    /// text field.
     var stackCap: CGFloat?
+    @State private var rowsHeight: CGFloat = 0
 
     var body: some View {
         Group {
             if FeedActionLayout(labels: entry.actions.map(\.label)) == .stacked {
                 VStack(alignment: .leading, spacing: 10) {
                     if let stackCap {
-                        // The rows as they are when they fit, scrolling in the cap when not.
-                        ViewThatFits(in: .vertical) {
-                            rows
-                            ScrollView { rows }
+                        // As tall as the rows, up to the cap; past it they scroll.
+                        ScrollView {
+                            rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowsHeight = $0 }
                         }
-                        .frame(maxHeight: stackCap)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(height: min(rowsHeight, stackCap))
                     } else {
                         rows
                     }
@@ -2565,7 +2567,7 @@ private struct FeedDecideBar: View {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
                 store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
-            }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
+            }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: typing ? 132 : 220)
         } else if sending {
             ProgressView().controlSize(.small).tint(Palette.textDim)
         }
