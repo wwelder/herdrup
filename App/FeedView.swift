@@ -1872,8 +1872,10 @@ private struct FeedAskCard: View {
     }
 }
 
-/// A card's actions as pills: the first is filled with ink (the design's acting control), the
-/// rest quiet, a destructive one in red. Reply, where the caller offers it, comes last.
+/// A card's actions, every label read whole (`FeedActionLayout`). A few short ones are pills
+/// that wrap onto a new row; long ones, or three or more, are full-width rows, one per action,
+/// with Reply and Ask agent on a row of their own under them. The first action is filled with
+/// ink (the design's acting control), the rest quiet, a destructive one in red.
 private struct FeedActionButtons: View {
     let entry: FeedEntry
     let sending: Bool
@@ -1881,47 +1883,144 @@ private struct FeedActionButtons: View {
     var onReply: (() -> Void)?
     /// Opens the agent to ask about the card (the reader, when there is one to ask).
     var onAsk: (() -> Void)?
+    /// The most height the stacked rows take before they scroll: the card's page passes it,
+    /// so many long choices never push its text field off the screen.
+    var stackCap: CGFloat?
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(entry.actions.enumerated()), id: \.element.id) { index, action in
-                pill(action.label, primary: index == 0 && !action.isDestructive,
-                     destructive: action.isDestructive) { onChoose(action) }
-            }
-            if let onReply {
-                pill("Reply", primary: entry.actions.isEmpty, destructive: false, action: onReply)
-            }
-            Spacer(minLength: 0)
-            if sending { ProgressView().controlSize(.small).tint(Palette.textDim) }
-            if let onAsk {
-                Button(action: onAsk) {
-                    Label("Ask agent", systemImage: "bubble.left.and.text.bubble.right")
-                        .font(Typography.app(15, .semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(Palette.brand)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .contentShape(Capsule())
+        Group {
+            if FeedActionLayout(labels: entry.actions.map(\.label)) == .stacked {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let stackCap {
+                        // The rows as they are when they fit, scrolling in the cap when not.
+                        ViewThatFits(in: .vertical) {
+                            rows
+                            ScrollView { rows }
+                        }
+                        .frame(maxHeight: stackCap)
+                    } else {
+                        rows
+                    }
+                    if onReply != nil || sending || onAsk != nil {
+                        HStack(spacing: 8) {
+                            if let onReply { pill("Reply", primary: false, destructive: false, action: onReply) }
+                            Spacer(minLength: 0)
+                            footer
+                        }
+                    }
                 }
-                .buttonStyle(.borderless)
-                .accessibilityIdentifier("feed-ask-agent")
+            } else {
+                FlowWrapLayout(spacing: 8) {
+                    ForEach(Array(entry.actions.enumerated()), id: \.element.id) { index, action in
+                        pill(action.label, primary: index == 0 && !action.isDestructive,
+                             destructive: action.isDestructive) { onChoose(action) }
+                    }
+                    if let onReply {
+                        pill("Reply", primary: entry.actions.isEmpty, destructive: false, action: onReply)
+                    }
+                    footer
+                }
             }
         }
         .disabled(sending)
     }
 
+    private var rows: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(entry.actions.enumerated()), id: \.element.id) { index, action in
+                row(action, primary: index == 0 && !action.isDestructive)
+            }
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if sending { ProgressView().controlSize(.small).tint(Palette.textDim).frame(minHeight: 38) }
+        if let onAsk {
+            Button(action: onAsk) {
+                Label("Ask agent", systemImage: "bubble.left.and.text.bubble.right")
+                    .font(Typography.app(15, .semibold))
+                    .foregroundStyle(Palette.brand)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("feed-ask-agent")
+        }
+    }
+
     private func pill(_ label: String, primary: Bool, destructive: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button(action: action) {
             Text(verbatim: label)
                 .font(Typography.app(15, .semibold))
-                .lineLimit(1)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(primary ? Palette.ground : destructive ? Palette.died : Palette.text)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 36)
-                .background(Capsule().fill(primary ? Palette.text : Palette.surfaceRaised))
-                .contentShape(Capsule())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(minHeight: 38)
+                .background(shape.fill(primary ? Palette.text : Palette.surfaceRaised))
+                .contentShape(shape)
         }
         .buttonStyle(.borderless)
+    }
+
+    private func row(_ action: FeedAction, primary: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let destructive = action.isDestructive
+        return Button { onChoose(action) } label: {
+            Text(verbatim: action.label)
+                .font(Typography.app(15, .semibold))
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(primary ? Palette.ground : destructive ? Palette.died : Palette.text)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .background(shape.fill(primary ? Palette.text : destructive ? Palette.died.opacity(0.12) : Palette.surfaceRaised))
+                .overlay(shape.strokeBorder(primary ? .clear : destructive ? Palette.died.opacity(0.35) : Palette.hairlineQuiet))
+                .contentShape(shape)
+        }
+        .buttonStyle(.borderless)
+    }
+}
+
+/// Lays its views out left to right, starting a new row when the next one does not fit. A view
+/// wider than the row is offered the row's width, so a long label wraps inside its button.
+private struct FlowWrapLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        let frames = place(subviews, width: proposal.width ?? .infinity)
+        return CGSize(width: frames.map(\.maxX).max() ?? 0, height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        for (subview, frame) in zip(subviews, place(subviews, width: bounds.width)) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    /// Each view's frame, centred on its row's middle.
+    private func place(_ subviews: Subviews, width: CGFloat) -> [CGRect] {
+        var frames: [CGRect] = []
+        var rowStart = 0, x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        func endRow() {
+            for i in rowStart..<frames.count { frames[i].origin.y = y + (rowHeight - frames[i].height) / 2 }
+            y += rowHeight + spacing
+            rowStart = frames.count; x = 0; rowHeight = 0
+        }
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0, x + size.width > width { endRow() }
+            frames.append(CGRect(origin: CGPoint(x: x, y: 0), size: size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        if rowStart < frames.count { endRow() }
+        return frames
     }
 }
 
@@ -2466,7 +2565,7 @@ private struct FeedDecideBar: View {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
                 store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
-            }, onAsk: ask.map { ask in { typing = false; ask() } })
+            }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
         } else if sending {
             ProgressView().controlSize(.small).tint(Palette.textDim)
         }
