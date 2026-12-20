@@ -1884,8 +1884,7 @@ private struct FeedActionButtons: View {
     /// Opens the agent to ask about the card (the reader, when there is one to ask).
     var onAsk: (() -> Void)?
     /// The most height the stacked rows take before they scroll: the card's page passes it,
-    /// lower while the keyboard is up, so many long choices never crowd out the card and its
-    /// text field.
+    /// so many long choices never crowd out the card and its text field.
     var stackCap: CGFloat?
     @State private var rowsHeight: CGFloat = 0
 
@@ -1899,7 +1898,8 @@ private struct FeedActionButtons: View {
                             rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowsHeight = $0 }
                         }
                         .scrollBounceBehavior(.basedOnSize)
-                        .frame(height: min(rowsHeight, stackCap))
+                        // Gives up height first when the bar around it is short of room.
+                        .frame(minHeight: min(rowsHeight, 44), maxHeight: min(rowsHeight, stackCap))
                     } else {
                         rows
                     }
@@ -1985,6 +1985,21 @@ private struct FeedActionButtons: View {
                 .contentShape(shape)
         }
         .buttonStyle(.borderless)
+    }
+}
+
+/// Offers its view at most `cap` of the height it is offered, and is as tall as the view
+/// then is: unlike `frame(maxHeight:)`, which takes the whole cap.
+private struct HeightCap: Layout {
+    var cap: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        subviews.first?.sizeThatFits(ProposedViewSize(width: proposal.width,
+                                                      height: min(proposal.height ?? .infinity, cap))) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -2183,6 +2198,8 @@ struct FeedReaderView: View {
     @State private var asking: FeedAskTarget?
     /// On an open card: deciding it (the answer bar), or discussing it with its agent.
     @State private var discussing = false
+    /// The card's page's height above the keyboard: the answer bar takes at most part of it.
+    @State private var readerHeight: CGFloat = 0
     /// Each card's draft: its reply and its message to its agent.
     @State private var drafts = Drafts()
 
@@ -2284,7 +2301,9 @@ struct FeedReaderView: View {
                     if let doubt {
                         if !doubt.text.isEmpty { doubtBar(doubt) }
                     } else if entry.asking == pinned, entry.isPending() {
-                        answerBar(entry)
+                        // Never so tall that the card is crowded out (keyboard up, landscape):
+                        // past this the bar's stacked buttons give up height and scroll.
+                        HeightCap(cap: readerHeight > 0 ? readerHeight * 0.6 : .infinity) { answerBar(entry) }
                     } else if pinned != nil, store.takesDiscussion(entry) {
                         // Never hidden on a card that takes no answer: follow up on any of them.
                         FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
@@ -2295,6 +2314,8 @@ struct FeedReaderView: View {
                             .overlay(alignment: .top) { Rectangle().fill(Palette.hairlineQuiet).frame(height: 1) }
                     }
                 }
+                // Measured outside the inset: inside, the bar's own height would feed back into it.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { readerHeight = $0 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
             } else if let doubt, !doubt.text.isEmpty {
                 VStack(spacing: 14) {
@@ -2567,7 +2588,7 @@ private struct FeedDecideBar: View {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
                 store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
-            }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: typing ? 132 : 220)
+            }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
         } else if sending {
             ProgressView().controlSize(.small).tint(Palette.textDim)
         }
