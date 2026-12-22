@@ -60,7 +60,7 @@ final class FeedStore: ObservableObject {
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
             threadCache = nil
-            FeedDrafts.shared.keep(entries.filter { $0.isPending() })
+            keepDrafts()
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -188,6 +188,21 @@ final class FeedStore: ObservableObject {
         guard let machine, let endpoint = machines[machine]?.endpoint else { return false }
         return SavedHostsStore.shared.hosts.first { $0.id.uuidString == machine }?.connectionKey == endpoint
     }
+    /// The drafts of the cards that wait. Kept in step with what the machines list.
+    private let drafts = FeedDrafts()
+
+    private func keepDrafts() { drafts.keep(entries.filter { $0.isPending() }.map(draftKey)) }
+
+    /// By the connection the card was listed over; for a card from the cache, not read yet in
+    /// this run, the one its machine is saved with now.
+    func draftKey(_ entry: FeedEntry) -> FeedDrafts.Key {
+        let saved = { SavedHostsStore.shared.hosts.first { $0.id.uuidString == entry.machine }?.connectionKey }
+        return FeedDrafts.Key(entry, connection: entry.machine.flatMap { machines[$0]?.endpoint } ?? saved())
+    }
+
+    /// The draft of a card that waits; nil for any other.
+    func draft(_ key: FeedDrafts.Key) -> FeedDraftBox? { drafts[key] }
+
     /// Bumped by an answer, so a list fetched before it can't put the card back as unanswered.
     private var generation = 0
 
@@ -604,6 +619,7 @@ final class FeedStore: ObservableObject {
         // and an open card, which a reading every 2 s (`FeedAwaiting`) mostly does not change.
         let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
         if entries != self.entries { self.entries = entries }
+        keepDrafts()   // the same cards over another connection are other drafts
         let sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         if sources != self.sources { self.sources = sources }
         let unreadable = all.flatMap(\.unreadable).sorted()
@@ -1864,12 +1880,13 @@ private struct FeedAskCard: View {
                     .accessibilityIdentifier("feed-previous-round")
             }
             FeedImagesRow(entry: entry)
-            let draft = FeedDrafts.shared.box(entry)
-            // Another question under the same thread is another field: what is being typed for
-            // this one never goes on into it.
-            FeedCardAnswer(entry: entry, box: draft, sending: sending)
-                .id(ObjectIdentifier(draft))
-                .padding(.top, 6)
+            if let draft = FeedStore.shared.draft(FeedStore.shared.draftKey(entry)) {
+                // Another question under the same thread is another field: what is being typed
+                // for this one never goes on into it.
+                FeedCardAnswer(entry: entry, box: draft, sending: sending)
+                    .id(ObjectIdentifier(draft))
+                    .padding(.top, 6)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1902,6 +1919,8 @@ private struct FeedCardAnswer: View {
             FeedReplyRow(entry: entry, box: box, sending: busy, ground: Palette.surfaceRaised,
                          identifier: "feed-card-reply-field", typing: $typing)
         }
+        // An answer on its way is not written on: the field goes with the card once it is in.
+        .disabled(sending)
     }
 }
 
@@ -2269,15 +2288,16 @@ struct FeedReaderView: View {
     /// The card's page's height above the keyboard: the answer bar takes at most part of it.
     @State private var readerHeight: CGFloat = 0
 
-    /// The drafts of the cards this page has shown, kept while it is open: also those of cards
-    /// that no longer wait, whose discussion goes on.
+    /// The drafts this page has shown, its own once a card no longer waits: its discussion goes
+    /// on here. Never offered to the timeline or to the same card asked again.
     @State private var drafts = Drafts()
-    private final class Drafts { var boxes: [ObjectIdentifier: FeedDraftBox] = [:] }
+    private final class Drafts { var boxes: [FeedDrafts.Key: FeedDraftBox] = [:] }
 
     /// The card's draft: its reply and its message to its agent.
     private func draft(_ entry: FeedEntry) -> FeedDraftBox {
-        let box = FeedDrafts.shared.box(entry)
-        drafts.boxes[ObjectIdentifier(box)] = box
+        let key = store.draftKey(entry)
+        let box = store.draft(key) ?? drafts.boxes[key] ?? FeedDraftBox()
+        drafts.boxes[key] = box
         return box
     }
 
@@ -2598,14 +2618,18 @@ private struct FeedDecideBar: View {
 
     var body: some View {
         // Nothing is answered while an image is still loading.
-        let sending = store.sending.contains(entry.asking) || !box.draft.answerImages.ready
+        let inFlight = store.sending.contains(entry.asking)
+        let sending = inFlight || !box.draft.answerImages.ready
+        // An answer on its way is not written on: the field goes with the card once it is in.
         FeedAttachmentStrip(images: $box.draft.answerImages.images)
+            .disabled(inFlight)
         HStack(alignment: .bottom, spacing: 8) {
             // Images go with an answer where the card's herdr keeps the owner's messages.
             if store.takesDiscussion(entry) { FeedAttachButton(attached: $box.draft.answerImages) }
             FeedReplyRow(entry: entry, box: box, sending: sending, ground: Palette.surface,
                          identifier: "feed-reply-field", typing: $typing)
         }
+        .disabled(inFlight)
         // The row also shows for a card with no buttons when there is an agent to ask.
         if !entry.actions.isEmpty || ask != nil {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in

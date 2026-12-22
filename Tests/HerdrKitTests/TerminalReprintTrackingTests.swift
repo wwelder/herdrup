@@ -92,14 +92,23 @@ final class TerminalReprintTrackingTests: XCTestCase {
         XCTAssertFalse(reprint.isRunning(at: 107.3))
     }
 
+    func testModesAreReadAsNumbersLikeSwiftTermReadsThem() {
+        var reprint = opened()
+        XCTAssertEqual(reprint.read(Data((wipe + "\u{1b}[?02026h").utf8), at: 100.5), .began)
+        XCTAssertTrue(reprint.isRunning(at: 102))
+        let many = (1...60).map(String.init).joined(separator: ";")
+        XCTAssertEqual(reprint.read(Data("\u{1b}[?\(many):02026l".utf8), at: 102), .ended)
+        XCTAssertNil(reprint.read(Data("\u{1b}[2026h\u{1b}[13J".utf8), at: 102.1), "neither is the sequence meant")
+        XCTAssertEqual(reprint.read(Data("\u{1b}[03J".utf8), at: 102.2), .began)
+    }
+
     func testItsTimesAreCountedFromItsWipeAndItsLastOutput() throws {
         var reprint = opened()
-        XCTAssertEqual(reprint.ceilingLeft(at: 100), 0)
         _ = reprint.read(Data(wipe.utf8), at: 101)
         XCTAssertEqual(try XCTUnwrap(reprint.runsFor(at: 101.1)), 0.15, accuracy: 0.001)
-        reprint.opened(at: 101.1)
-        XCTAssertEqual(reprint.ceilingLeft(at: 101.1), 5.9, accuracy: 0.001, "showing it again adds nothing")
         XCTAssertNil(reprint.runsFor(at: 101.3))
-        XCTAssertEqual(reprint.ceilingLeft(at: 101.3), 0)
+        _ = reprint.read(Data((wipe + begin).utf8), at: 102)
+        reprint.opened(at: 103)
+        XCTAssertEqual(try XCTUnwrap(reprint.runsFor(at: 103)), 5, accuracy: 0.001, "showing it again adds nothing")
     }
 }

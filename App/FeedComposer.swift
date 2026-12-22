@@ -93,52 +93,34 @@ final class FeedDraftBox: ObservableObject {
     }
 }
 
-/// Every waiting card's draft, shared by its card in the timeline and its own page: a reply
-/// begun on one goes on in the other. Not observed: a keystroke redraws the bar that observes
+/// The drafts of the cards that wait for the owner, shared by a card in the timeline and its own
+/// page: a reply begun on one goes on in the other. Only a card listed as waiting has one here.
+/// When it stops waiting its draft is gone from here for good, whoever still shows it, so the
+/// same card asked again starts empty. Not observed: a keystroke redraws the bar that observes
 /// its draft, never the card above it (its markdown, history and images).
 @MainActor
 final class FeedDrafts {
-    static let shared = FeedDrafts()
-
-    /// A draft is for one card as it reads, over one connection: a card rewritten under its id
-    /// (no generation) is another question, and a saved machine edited in place (its id stays)
-    /// is another machine. Both start with an empty draft.
-    private struct Key: Hashable {
+    /// A draft is for one card as it reads, over the connection that listed it: a card rewritten
+    /// under its id (no generation) is another question, and a saved machine edited in place
+    /// (its id stays) is another machine.
+    struct Key: Hashable {
         let connection: String?
         let asking: FeedAsking
         let shown: [[UInt8]]
 
-        @MainActor init(_ entry: FeedEntry) {
-            connection = SavedHostsStore.shared.hosts.first { $0.id.uuidString == entry.machine }?.connectionKey
-            (asking, shown) = (entry.asking, entry.shown)
+        init(_ entry: FeedEntry, connection: String?) {
+            (self.connection, asking, shown) = (connection, entry.asking, entry.shown)
         }
     }
-    /// A draft whose card no longer waits is let go (`keep`): it lives on only in the page or
-    /// the send that still holds it.
-    private struct Held {
-        var kept: FeedDraftBox?
-        weak var box: FeedDraftBox?
-    }
-    private var boxes: [Key: Held] = [:]
+    private var boxes: [Key: FeedDraftBox] = [:]
 
-    /// The draft of this card as it reads now, alone.
-    func box(_ entry: FeedEntry) -> FeedDraftBox {
-        let key = Key(entry)
-        if let box = boxes[key]?.box { return box }
-        let box = FeedDraftBox()
-        boxes[key] = Held(kept: box, box: box)
-        return box
+    /// The feed was read: these are the cards that wait now.
+    func keep(_ waiting: [Key]) {
+        boxes = Dictionary(waiting.map { ($0, boxes[$0] ?? FeedDraftBox()) }, uniquingKeysWith: { a, _ in a })
     }
 
-    /// The feed was read: only what still waits for the owner keeps its draft.
-    func keep(_ waiting: [FeedEntry]) {
-        guard !boxes.isEmpty else { return }
-        let live = Set(waiting.map(Key.init))
-        for (key, held) in boxes {
-            boxes[key]?.kept = live.contains(key) ? held.box : nil
-        }
-        boxes = boxes.filter { $0.value.box != nil }
-    }
+    /// Nil for a card that is not listed as waiting.
+    subscript(key: Key) -> FeedDraftBox? { boxes[key] }
 }
 
 /// The thumbnails of what is attached, each with a remove button.

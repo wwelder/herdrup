@@ -55,6 +55,19 @@ final class TerminalReprintTests: XCTestCase {
         XCTAssertTrue(screen(view).contains("REPRINT row 319"), "the newest output is on screen")
     }
 
+    /// Shown just after the last output of a reprint without a batch: nothing more comes to end
+    /// the cover, which must not wait for a ceiling.
+    func testAPaneShownAsItsReprintStopsIsRevealedSoon() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        coordinator.setForeground(false)
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H" + reprintRows(0..<100) + "> composer")
+        try await waitUntil("the reprint landed while hidden") { screen(view).contains("REPRINT row 99") }
+        coordinator.setForeground(true)
+        try await waitUntil("the cover came off", timeout: 2.5) { !surface.isCovered }
+        XCTAssertTrue(atTail(view))
+    }
+
     /// The keyframe is laid out for another screen: it is not shown until this pane's size is in.
     func testAPaneOpensCoveredUntilItsOwnSizeIsApplied() async throws {
         let (_, view, surface, coordinator, window) = mount()

@@ -25,7 +25,31 @@ public struct TerminalReprint: Sendable {
     /// Where the bytes read so far stand: a sequence can be split across two chunks.
     private enum Scan { case text, escape, sequence }
     private var scan = Scan.text
-    private var parameters: [UInt8] = []
+    /// The sequence's parameters as SwiftTerm reads them: numbers, whatever their zeros, apart
+    /// by `;` or `:`, however many. Only what is asked of them is kept.
+    private struct Parameters {
+        var isPrivate = false, isPlain = true
+        var current = 0
+        var first: Int?
+        var names2026 = false
+
+        mutating func add(_ byte: UInt8) {
+            switch byte {
+            case 0x30...0x39: current = min(current * 10 + Int(byte - 0x30), 1_000_000)
+            case 0x3A, 0x3B: close()
+            default:
+                isPlain = false
+                isPrivate = byte == UInt8(ascii: "?")
+            }
+        }
+
+        mutating func close() {
+            if first == nil { first = current }
+            if current == 2026 { names2026 = true }
+            current = 0
+        }
+    }
+    private var parameters = Parameters()
 
     public enum Change: Sendable, Equatable { case began, ended }
 
@@ -39,7 +63,7 @@ public struct TerminalReprint: Sendable {
         startedAt = nil
         batchAt = nil
         scan = .text
-        parameters = []
+        parameters = Parameters()
     }
 
     public func isRunning(at now: TimeInterval) -> Bool { runsFor(at: now) != nil }
@@ -50,12 +74,6 @@ public struct TerminalReprint: Sendable {
         let ceiling = startedAt + Self.ceiling
         let end = batchAt == nil ? min(ceiling, lastDataAt + Self.quiet) : ceiling
         return end > now ? end - now : nil
-    }
-
-    /// What is left of a running reprint's ceiling, counted from its wipe; 0 when none runs.
-    public func ceilingLeft(at now: TimeInterval) -> TimeInterval {
-        guard let startedAt, isRunning(at: now) else { return 0 }
-        return max(0, startedAt + Self.ceiling - now)
     }
 
     /// Reads one chunk, before it is fed. `.began`: a reprint starts in it (also one that ends
@@ -76,11 +94,12 @@ public struct TerminalReprint: Sendable {
                     break
                 case (.escape, 0x5B):   // [
                     scan = .sequence
-                    parameters.removeAll(keepingCapacity: true)
-                case (.sequence, 0x20...0x3F) where parameters.count < 64:
-                    parameters.append(byte)
+                    parameters = Parameters()
+                case (.sequence, 0x20...0x3F):
+                    parameters.add(byte)
                 case (.sequence, 0x40...0x7E):
                     scan = .text
+                    parameters.close()
                     switch finished(byte, at: now) {
                     case .began?: change = .began
                     case .ended? where change == nil: change = .ended
@@ -97,14 +116,14 @@ public struct TerminalReprint: Sendable {
     /// One whole control sequence, `parameters` and its final byte.
     private mutating func finished(_ final: UInt8, at now: TimeInterval) -> Change? {
         switch final {
-        case UInt8(ascii: "h") where setsBatchMode:
+        case UInt8(ascii: "h") where parameters.isPrivate && parameters.names2026:
             batchAt = now
-        case UInt8(ascii: "l") where setsBatchMode:
+        case UInt8(ascii: "l") where parameters.isPrivate && parameters.names2026:
             batchAt = nil
             guard startedAt != nil else { return nil }
             startedAt = nil
             return .ended
-        case UInt8(ascii: "J") where parameters == [UInt8(ascii: "3")]:
+        case UInt8(ascii: "J") where parameters.isPlain && parameters.first == 3:
             guard startedAt == nil, let openedAt, now - openedAt < Self.window else { return nil }
             startedAt = now
             return .began
@@ -112,11 +131,5 @@ public struct TerminalReprint: Sendable {
             break
         }
         return nil
-    }
-
-    /// A private-mode list that names 2026, alone or with other modes (`?25;2026`).
-    private var setsBatchMode: Bool {
-        parameters.first == UInt8(ascii: "?")
-            && parameters.dropFirst().split(separator: UInt8(ascii: ";")).contains { $0.elementsEqual("2026".utf8) }
     }
 }
