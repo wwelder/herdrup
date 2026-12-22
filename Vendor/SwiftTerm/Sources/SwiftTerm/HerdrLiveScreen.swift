@@ -33,7 +33,8 @@ extension Terminal {
         for row in stride (from: rows - 1, through: floor, by: -1) where buffer.yBase + row < buffer.lines.count {
             // The screen's own columns: a row laid out wider keeps cells to the right of them,
             // which the program cannot erase.
-            let text = buffer.lines [buffer.yBase + row].translateToString (trimRight: true, startCol: 0, endCol: cols)
+            let text = buffer.lines [buffer.yBase + row].translateToString (
+                trimRight: true, startCol: 0, endCol: cols, characterProvider: { self.getCharacter (for: $0) })
             if !text.allSatisfy ({ $0.isWhitespace || $0 == "\0" }) { return row + 1 }
         }
         return floor
