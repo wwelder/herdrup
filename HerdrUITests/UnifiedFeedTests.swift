@@ -39,10 +39,18 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertFalse(element(app, "feed-ask-mock-machine|fleet/q-release/ans-1").exists)
         XCTAssertTrue(labelled(app, "你回答「批准").exists,
                       "the previous round's line is not on the card")
+        // A card that offers only choices (no `input`) has its buttons and a reply field, which
+        // opens the card with the keyboard up.
+        XCTAssertTrue(app.buttons["批准"].firstMatch.exists, "the card's buttons are gone")
+        let field = app.buttons["输入回复或补充说明…"].firstMatch
+        XCTAssertTrue(field.exists, "a card with only choices has no reply field")
         // The Board is gone from the tab bar and the sidebar alike.
         XCTAssertFalse(app.buttons["Board"].exists, "a Board tab is still there")
         XCTAssertFalse(app.staticTexts["Board"].exists, "a Board section is still there")
         attach(app, "unified-feed-buckets")
+        field.tap()
+        XCTAssertTrue(element(app, "feed-reply-field").waitForExistence(timeout: 10), "the reply field did not open the card")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the card opened without the keyboard")
     }
 
     func testReaderShowsTheTimelineAndDiscussesWithoutDeciding() {

@@ -1430,7 +1430,8 @@ struct FeedView: View {
         Group {
             if entry.isPending() {
                 FeedAskCard(entry: entry, thread: thread, sending: store.sending.contains(entry.asking),
-                            onOpen: open, onChoose: { store.choose(entry, $0, text: nil) })
+                            onOpen: open, onReply: { path.append(FeedPage(asking: entry.asking, replying: true)) },
+                            onChoose: { store.choose(entry, $0, text: nil) })
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     .listRowSeparator(.hidden)
             } else {
@@ -1820,14 +1821,16 @@ private func feedPreview(_ entry: FeedEntry) -> String {
         .trimmingCharacters(in: .whitespaces)
 }
 
-/// A card waiting for the owner, in "Needs you": its buttons sit on the card. Reply is always
-/// one of them and opens the card with the text field, so the owner can answer in their own
-/// words when none of the card's choices is the one they want.
+/// A card waiting for the owner, in "Needs you": its buttons sit on the card, and under them
+/// always a reply field, so the owner can answer in their own words when none of the card's
+/// choices is the one they want. A tap on it opens the card with the keyboard up: what is
+/// written, and its draft, live on the card's page alone.
 private struct FeedAskCard: View {
     let entry: FeedEntry
     var thread: FeedThread? = nil
     let sending: Bool
     let onOpen: () -> Void
+    let onReply: () -> Void
     let onChoose: (FeedAction) -> Void
 
     var body: some View {
@@ -1859,8 +1862,25 @@ private struct FeedAskCard: View {
                     .accessibilityIdentifier("feed-previous-round")
             }
             FeedImagesRow(entry: entry)
-            FeedActionButtons(entry: entry, sending: sending, onChoose: onChoose, onReply: onOpen)
-                .padding(.top, 6)
+            if !entry.actions.isEmpty || sending {
+                FeedActionButtons(entry: entry, sending: sending, onChoose: onChoose)
+                    .padding(.top, 6)
+            }
+            Button(action: onReply) {
+                Text(verbatim: entry.replyPlaceholder ?? "Reply")
+                    .font(Typography.app(16))
+                    .foregroundStyle(Palette.textFaint)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.borderless)
+            .disabled(sending)
+            .accessibilityHint("Opens the card to write a reply")
+            .padding(.top, 4)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1874,13 +1894,12 @@ private struct FeedAskCard: View {
 
 /// A card's actions, every label read whole (`FeedActionLayout`). A few short ones are pills
 /// that wrap onto a new row; long ones, or three or more, are full-width rows, one per action,
-/// with Reply and Ask agent on a row of their own under them. The first action is filled with
+/// with Ask agent on a row of its own under them. The first action is filled with
 /// ink (the design's acting control), the rest quiet, a destructive one in red.
 private struct FeedActionButtons: View {
     let entry: FeedEntry
     let sending: Bool
     let onChoose: (FeedAction) -> Void
-    var onReply: (() -> Void)?
     /// Opens the agent to ask about the card (the reader, when there is one to ask).
     var onAsk: (() -> Void)?
     /// The most height the stacked rows take before they scroll: the card's page passes it,
@@ -1903,9 +1922,8 @@ private struct FeedActionButtons: View {
                     } else {
                         rows
                     }
-                    if onReply != nil || sending || onAsk != nil {
+                    if sending || onAsk != nil {
                         HStack(spacing: 8) {
-                            if let onReply { pill("Reply", primary: false, destructive: false, action: onReply) }
                             Spacer(minLength: 0)
                             footer
                         }
@@ -1916,9 +1934,6 @@ private struct FeedActionButtons: View {
                     ForEach(Array(entry.actions.enumerated()), id: \.element.id) { index, action in
                         pill(action.label, primary: index == 0 && !action.isDestructive,
                              destructive: action.isDestructive) { onChoose(action) }
-                    }
-                    if let onReply {
-                        pill("Reply", primary: entry.actions.isEmpty, destructive: false, action: onReply)
                     }
                     footer
                 }
@@ -2166,6 +2181,8 @@ struct FeedPage: Hashable {
     var asking: FeedAsking?
     /// From a notification: what it named. Such a page is to read (`FeedCards.match`).
     var link: FeedStore.Link?
+    /// Opened from a card's reply field: the page's own field takes the keyboard.
+    var replying = false
 }
 
 /// One card, full screen: its markdown body, and for a question the answer bar (text field
@@ -2226,8 +2243,12 @@ struct FeedReaderView: View {
         return box
     }
 
+    /// The page's reply field takes the keyboard once, on the card it was opened to answer.
+    @State private var startsTyping: Bool
+
     init(page: FeedPage) {
         _pinned = State(initialValue: page.asking)
+        _startsTyping = State(initialValue: page.replying)
         link = page.link
     }
 
@@ -2514,7 +2535,7 @@ struct FeedReaderView: View {
             if discussing && discusses {
                 FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
             } else {
-                FeedDecideBar(entry: entry, box: draft(entry), ask: ask).id(entry.asking)
+                FeedDecideBar(entry: entry, box: draft(entry), ask: ask, startsTyping: $startsTyping).id(entry.asking)
             }
         }
         .padding(.horizontal, 16)
@@ -2546,6 +2567,7 @@ private struct FeedDecideBar: View {
     let entry: FeedEntry
     @ObservedObject var box: FeedDraftBox
     let ask: (() -> Void)?
+    @Binding var startsTyping: Bool
     @ObservedObject private var store = FeedStore.shared
     @FocusState private var typing: Bool
 
@@ -2554,12 +2576,11 @@ private struct FeedDecideBar: View {
         let images = box.draft.answerImages
         // Nothing is answered while an image is still loading.
         let sending = store.sending.contains(entry.asking) || !images.ready
-        let placeholder = entry.input.flatMap { $0.isEmpty ? nil : $0 } ?? "Reply"
         FeedAttachmentStrip(images: $box.draft.answerImages.images)
         HStack(alignment: .bottom, spacing: 8) {
             // Images go with an answer where the card's herdr keeps the owner's messages.
             if store.takesDiscussion(entry) { FeedAttachButton(attached: $box.draft.answerImages) }
-            TextField(placeholder, text: $box.draft.answer, axis: .vertical)
+            TextField(entry.replyPlaceholder ?? "Reply", text: $box.draft.answer, axis: .vertical)
                 .lineLimit(1...6)
                 .font(Typography.app(16))
                 .foregroundStyle(Palette.text)
@@ -2582,6 +2603,14 @@ private struct FeedDecideBar: View {
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(note.isEmpty || sending)
             .accessibilityLabel("Send")
+        }
+        .task {
+            guard startsTyping else { return }
+            // A field takes no focus while its page is still being pushed.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            startsTyping = false
+            typing = true
         }
         // The row also shows for a card with no buttons when there is an agent to ask.
         if !entry.actions.isEmpty || ask != nil {

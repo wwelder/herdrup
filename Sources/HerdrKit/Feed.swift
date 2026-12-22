@@ -325,7 +325,7 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     public let date: Date?
     public let link: URL?
     public let actions: [FeedAction]
-    /// The text field's placeholder: present when the card takes text.
+    /// The text field's placeholder, when the card has its own (`replyPlaceholder`).
     public let input: String?
     /// Asked again before an action is sent.
     public let confirm: String?
@@ -377,6 +377,21 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
 
     /// Whether the card asks the owner something.
     public var asks: Bool { !actions.isEmpty || input != nil }
+
+    /// The reply field's placeholder. Every card that asks takes the owner's own words, with or
+    /// without an `input` of its own; nil for a card that asks nothing.
+    public var replyPlaceholder: String? {
+        guard asks else { return nil }
+        let own = input?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return own.isEmpty ? "输入回复或补充说明…" : own
+    }
+
+    /// Asks only to be acknowledged: its one button is 知道了 (`ack`). Nothing to decide, whether
+    /// or not it has an `input` too.
+    public var isAckOnly: Bool {
+        guard actions.count == 1, let only = actions.first else { return false }
+        return only.id == "ack" || only.label.trimmingCharacters(in: .whitespacesAndNewlines) == "知道了"
+    }
 
     /// Still waiting for the owner. A herdr with receipts says so itself (`unanswered`, the
     /// cards its badge counts). For an older one: it asks, and is neither answered, settled

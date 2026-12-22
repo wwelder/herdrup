@@ -283,6 +283,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     /// Called when DEC 2026 synchronized output begins (true) or ends (false).
     public var synchronizedOutputChangeHandler: ((Bool) -> Void)?
 
+    /// Called when the program itself ends synchronized output, also when the terminal's
+    /// timeout ended it before.
+    public var synchronizedOutputResetHandler: (() -> Void)?
+
+    /// Called before the program erases the scrollback (ED 3), with it still in place.
+    public var scrollbackWillEraseHandler: (() -> Void)?
+
     /// Called after every actual CoreText paint. The flag is false when the
     /// paint happened mid-synchronized-batch, i.e. the view's backing image is
     /// not a complete frame and must not be treated as one.
@@ -1640,6 +1647,14 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         terminalDelegate?.scrolled(source: self, position: scrollPosition)
     }
     
+    open func synchronizedOutputReset(source: Terminal) {
+        synchronizedOutputResetHandler? ()
+    }
+
+    open func scrollbackWillErase(source: Terminal) {
+        scrollbackWillEraseHandler? ()
+    }
+
     open func linefeed(source: Terminal) {
         // Preserve manual selection while output is streaming when mouse reporting is disabled.
         if allowMouseReporting {

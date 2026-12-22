@@ -263,6 +263,9 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     /// The newest event on the thread (`FeedThreads.latest`): what orders every bucket.
     public let updatedAt: Date?
 
+    /// Waits for no more than the owner's 知道了: after every real question in 需要你.
+    public var onlyAck: Bool { bucket == .needsYou && head.isAckOnly && work?.waitsForOwner != true }
+
     /// The thread by the bytes of its machine, source and id (`key`), for lists and moves.
     public var id: String { key }
     /// `machine|source/id` of the card itself: what its messages and order go by.
@@ -314,7 +317,8 @@ public enum FeedThreads {
 
     /// The feed's cards as threads, sorted into the four buckets and, inside each, the newest
     /// event first (`latest`): a card just answered, discussed or reported on is on top of its
-    /// bucket, whatever its priority. Equal times go by priority (none last), then as listed.
+    /// bucket, whatever its priority. In 需要你 the cards that only want a 知道了 come after
+    /// every real question (`FeedThread.onlyAck`), however new. Equal times go by priority (none last), then as listed.
     /// `messages` holds the owner's messages by thread `key`; `orders` the owner's orders by
     /// `orderKey`, used where newer than what the source applied.
     public static func threads(_ entries: [FeedEntry], messages: [String: [FeedMessage]] = [:],
@@ -350,6 +354,7 @@ public enum FeedThreads {
         return withOwnerOrder(threads, orders: orders, applied: applied(entries)).enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
             if x.bucket != y.bucket { return x.bucket < y.bucket }
+            if x.onlyAck != y.onlyAck { return y.onlyAck }
             switch (x.updatedAt, y.updatedAt) {
             case let (p?, q?) where p != q: return p > q
             case (.some, nil): return true
