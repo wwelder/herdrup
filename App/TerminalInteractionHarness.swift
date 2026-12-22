@@ -12,6 +12,9 @@ import UniformTypeIdentifiers
 final class TerminalInteractionDriver: @unchecked Sendable {
     enum Scenario: String, CaseIterable {
         case quiet, delayed, wider, failure, busy, synchronized, beforeMarker, afterResponse
+        /// As agy: a new grid wipes the screen down to the prompt, and the transcript, shorter
+        /// than the pane, is printed again 1.2 s later.
+        case reprint
     }
     private struct Request: Decodable {
         let id: String
@@ -228,6 +231,7 @@ final class TerminalInteractionDriver: @unchecked Sendable {
                 cols = effectiveCols; rows = plan.2
                 emitFrame("resize", extra: ["cols": cols, "rows": rows])
                 if plan.0 == .busy { appendRecord() }
+                if plan.0 == .reprint { emitData("\u{1b}[?2026h\u{1b}[H\u{1b}[Jfixture> \u{1b}[?2026l") }
             }
         }
         if plan.0 == .afterResponse {
@@ -237,6 +241,16 @@ final class TerminalInteractionDriver: @unchecked Sendable {
             }
         } else {
             commit()
+        }
+        if plan.0 == .reprint {
+            Task {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                locked {
+                    guard epoch == plan.3, lifetime == plan.4 else { return }
+                    emitData("\u{1b}[2J\u{1b}[3J\u{1b}[H")
+                    emitData("\u{1b}[?2026hREPRINTED one\r\nREPRINTED two\r\nfixture> \u{1b}[?2026l")
+                }
+            }
         }
         if plan.0 == .synchronized { await splitRedraw(epoch: plan.3, lifetime: plan.4) }
         // Geometry is already on the stream while this response is deliberately late.
@@ -802,6 +816,8 @@ final class TerminalInteractionHarness: ObservableObject {
         if let surface = surfaces[id] {
             value.merge(surface.isCovered() ? (surface.retained ?? surface.painted) : surface.painted) { _, rhs in rhs }
             value["covered"] = surface.isCovered()
+            value["blankBelow"] = blankBelow(surface) ?? -1
+            value["worstBlank"] = worstBlank
             value["coverInstalls"] = surface.coverInstalls()
             value["lastCoverMs"] = surface.lastCoverMilliseconds()
             value["stableMs"] = noteStability(paneID: id, surface)
@@ -835,7 +851,23 @@ final class TerminalInteractionHarness: ObservableObject {
         value.merge(Self.driver.hostReceipt()) { _, rhs in rhs }
         return TerminalInteractionDriver.json(value)
     }
-    func tick() { revision += 1 }
+    func tick() {
+        revision += 1
+        // Only once the pane's own grid is in: the fixture itself starts panes at 80x24.
+        if let surface = surfaces[activeID], !surface.isCovered(), let view = surface.view,
+           let pane = view.superview, view.cellSize.height > 0,
+           view.getTerminal().rows == Int(pane.bounds.height / view.cellSize.height) {
+            worstBlank = max(worstBlank, blankBelow(surface) ?? 0)
+        }
+    }
+    /// The most blank rows seen under the last used one, uncovered, since `natural`.
+    private var worstBlank = 0
+    private func blankBelow(_ surface: Surface) -> Int? {
+        guard let view = surface.view, let pane = view.superview, view.cellSize.height > 0 else { return nil }
+        let terminal = view.getTerminal()
+        let used = CGFloat(terminal.buffer.yDisp + terminal.usedScreenRows()) * view.cellSize.height
+        return Int((pane.bounds.height - (view.frame.minY + used - view.contentOffset.y)) / view.cellSize.height)
+    }
     func grid(_ cols: Int, _ rows: Int) {
         naturalPanes.remove(activeID)
         fits[activeID] = (cols, rows)
@@ -845,6 +877,7 @@ final class TerminalInteractionHarness: ObservableObject {
         // Opt this pane back into real sidebar/orientation/font fitting.
         fits[activeID] = nil
         naturalPanes.insert(activeID)
+        worstBlank = 0
         surfaces[activeID]?.view?.setNeedsLayout()
         if let view = surfaces[activeID]?.view, view.cellSize.width > 0, view.cellSize.height > 0 {
             surfaces[activeID]?.requestFit(Int(view.bounds.width / view.cellSize.width),

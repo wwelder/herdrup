@@ -450,6 +450,27 @@ final class TerminalResizeTests: TerminalInteractionTestCase {
         attach("busy-output-tail-restored")
     }
 
+    /// Switching between terminals always shows the prompt at the bottom edge: never the wiped
+    /// screen of an agent about to print its transcript again, nor blank rows under a short
+    /// one.
+    func testSwitchingTerminalsLeavesNoBlankUnderThePrompt() {
+        launch("resize")
+        wait { ($0["mounted"] as? Int) == 2 }
+        command("reprint", until: { $0["scenario"] as? String == "reprint" })
+        command("natural", until: { $0["naturalFit"] as? Bool == true })
+        wait { ($0["visible"] as? String ?? "").contains("REPRINTED two") && ($0["covered"] as? Bool) == false }
+        XCTAssertLessThanOrEqual(probe()["worstBlank"] as? Int ?? 99, 1, "the wiped screen was shown")
+        for pane in ["ix:b", "ix:a"] {
+            command("switch", until: { $0["pane"] as? String == pane })
+            let state = wait { ($0["pane"] as? String) == pane && ($0["covered"] as? Bool) == false }
+            XCTAssertEqual(state["tail"] as? Bool, true)
+            if pane == "ix:a" {
+                XCTAssertTrue((0...1).contains(state["blankBelow"] as? Int ?? 99), "blank under the prompt: \(state)")
+            }
+        }
+        attach("switched-back-at-the-bottom")
+    }
+
     func testMountedPaneSwitchResetAndCloseDuringResize() {
         launch("resize")
         wait { ($0["mounted"] as? Int) == 2 }

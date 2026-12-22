@@ -55,6 +55,62 @@ final class TerminalReprintTests: XCTestCase {
         XCTAssertTrue(screen(view).contains("REPRINT row 319"), "the newest output is on screen")
     }
 
+    /// agy wipes its screen down to the prompt at once and reprints only 0.2 to 1.6 s later. The
+    /// pane was shown in between: its prompt on top and the rest blank.
+    func testAnEmptiedScreenIsNotShownBeforeItsReprint() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+
+        let rows = Int(surface.bounds.height / view.cellSize.height)
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":50,"rows":\#(rows)}"#)
+        pane.data("\u{1b}[?2026h\u{1b}[H\u{1b}[J> composer\r\n? for shortcuts\u{1b}[?2026l")
+        try await waitUntil("the emptied screen landed") { !self.screen(view).contains("REDRAW") }
+        for _ in 0..<16 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertTrue(surface.isCovered, "the emptied screen was shown")
+        }
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H")
+        pane.data("\u{1b}[?2026h" + reprintRows(0..<100) + "> composer\u{1b}[?2026l")
+        try await waitUntil("the end of the reprint took the cover off", timeout: 2) { !surface.isCovered }
+        XCTAssertTrue(atTail(view), "revealed at the tail")
+        XCTAssertLessThan(blankBelow(view, in: surface), 2 * view.cellSize.height)
+    }
+
+    /// An agent that empties its screen and prints nothing more is still shown soon.
+    func testAnEmptiedScreenWithNoReprintIsShown() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":50,"rows":38}"#)
+        pane.data("\u{1b}[?2026h\u{1b}[H\u{1b}[J> composer\u{1b}[?2026l")
+        try await waitUntil("the emptied screen landed") { !self.screen(view).contains("REDRAW") }
+        try await waitUntil("the wait ended", timeout: 4) { !surface.isCovered }
+    }
+
+    /// A transcript shorter than the pane rests on the bottom edge, and becomes an ordinary
+    /// full screen as it grows.
+    func testAShortTranscriptEndsAtTheBottomOfThePane() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        let rows = Int(surface.bounds.height / view.cellSize.height)
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":50,"rows":\#(rows)}"#)
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H\u{1b}[?2026h" + reprintRows(0..<8) + "> composer\u{1b}[?2026l")
+        try await waitUntil("the short transcript is shown", timeout: 4) {
+            !surface.isCovered && self.screen(view).contains("REPRINT row 7")
+        }
+        XCTAssertLessThan(blankBelow(view, in: surface), 2 * view.cellSize.height, "blank under the prompt")
+        XCTAssertGreaterThan(view.frame.minY, 0)
+
+        coordinator.setForeground(false)
+        coordinator.setForeground(true)
+        XCTAssertLessThan(blankBelow(view, in: surface), 2 * view.cellSize.height, "blank after a switch")
+
+        pane.data("\r\n" + reprintRows(8..<100) + "> composer")
+        try await waitUntil("it grew past the pane") { self.screen(view).contains("REPRINT row 99") }
+        XCTAssertEqual(view.frame, surface.bounds, "a full screen fills the pane")
+        XCTAssertTrue(atTail(view))
+    }
+
     /// Output that never lets up cannot hold the cover past the reprint's ceiling.
     func testAReprintThatNeverEndsIsRevealedAtItsCeiling() async throws {
         let (pane, _, surface, coordinator, window) = try await openResizedPane()
@@ -183,6 +239,15 @@ final class TerminalReprintTests: XCTestCase {
 
     private func atTail(_ view: LiveTerminalView.ReadOnlyTerminalView) -> Bool {
         view.contentOffset.y >= view.contentSize.height - view.bounds.height - view.cellSize.height / 2
+    }
+
+    /// The height of the pane under the last row with text.
+    private func blankBelow(_ view: LiveTerminalView.ReadOnlyTerminalView,
+                            in surface: LiveTerminalView.TerminalSurfaceView) -> CGFloat {
+        let rows = screen(view).components(separatedBy: "\n")
+        let last = (rows.lastIndex { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? -1) + 1
+        let bottom = CGFloat(view.getTerminal().buffer.yDisp + last) * view.cellSize.height - view.contentOffset.y
+        return surface.bounds.height - (view.frame.minY + bottom)
     }
 
     private func screen(_ view: LiveTerminalView.ReadOnlyTerminalView) -> String {
