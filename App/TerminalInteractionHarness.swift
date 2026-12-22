@@ -15,6 +15,8 @@ final class TerminalInteractionDriver: @unchecked Sendable {
         /// As agy: a new grid wipes the screen down to the prompt, and the transcript, shorter
         /// than the pane, is printed again 1.2 s later.
         case reprint
+        /// As agy before that: the screen wiped down to one line, under its history.
+        case wiped
     }
     private struct Request: Decodable {
         let id: String
@@ -231,6 +233,7 @@ final class TerminalInteractionDriver: @unchecked Sendable {
                 cols = effectiveCols; rows = plan.2
                 emitFrame("resize", extra: ["cols": cols, "rows": rows])
                 if plan.0 == .busy { appendRecord() }
+                if plan.0 == .wiped { emitData("\u{1b}[?2026h\u{1b}[H\u{1b}[J? for shortcuts\u{1b}[?2026l") }
                 if plan.0 == .reprint { emitData("\u{1b}[?2026h\u{1b}[H\u{1b}[Jfixture> \u{1b}[?2026l") }
             }
         }

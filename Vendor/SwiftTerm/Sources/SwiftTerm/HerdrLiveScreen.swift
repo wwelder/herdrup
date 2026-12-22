@@ -49,6 +49,12 @@ extension Terminal {
         }
     }
 
-    /// Whether rows have scrolled off above the live screen.
-    public var hasHistory: Bool { buffer.yBase > 0 }
+    /// The rows that have scrolled off above the live screen.
+    public var historyRows: Int { buffer.yBase }
+
+    /// The rows from the oldest one kept to the last one in use, where the newest output ends.
+    /// A full-screen program owns its whole grid, blank rows included.
+    public var tailRows: Int {
+        isCurrentBufferAlternate ? buffer.lines.count : min (buffer.yBase + usedScreenRows (), buffer.lines.count)
+    }
 }

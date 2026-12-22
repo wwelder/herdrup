@@ -111,6 +111,74 @@ final class TerminalReprintTests: XCTestCase {
         XCTAssertTrue(atTail(view))
     }
 
+    /// agy's answer to a resize, as recorded from its `pane.stream`: the screen wiped down to the
+    /// one status line, on top, with the scrollback still above it. It must read as the last page
+    /// with that line at the bottom, not as one line over a blank pane.
+    func testAScreenWipedUnderItsHistoryShowsTheLastPage() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        let rows = Int(surface.bounds.height / view.cellSize.height)
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":50,"rows":\#(rows)}"#)
+        pane.data("\r\n" + reprintRows(0..<100))
+        pane.data("\u{1b}[?2026h\u{1b}[H\u{1b}[J? for shortcuts\u{1b}[?2026l")
+        try await waitUntil("the wiped screen is shown", timeout: 4) {
+            !surface.isCovered && self.screen(view).contains("? for shortcuts")
+        }
+        XCTAssertGreaterThan(view.getTerminal().historyRows, rows)
+        assertLastPage(view, in: surface, endsWith: "? for shortcuts", "wiped-under-history")
+
+        // Scrolling up from there starts at the page on screen, and Latest comes back to it.
+        let rest = view.contentOffset.y
+        view.scrollTo(row: 5)
+        XCTAssertFalse(atTail(view))
+        view.scrollTo(row: Int.max)
+        XCTAssertEqual(view.contentOffset.y, rest, accuracy: 1)
+    }
+
+    /// Opening an agent takes its size and its stream at once, so the keyframe can be the wiped
+    /// screen itself, already at this pane's grid: no resize follows and nothing covers it.
+    func testAKeyframeOfAWipedScreenShowsTheLastPage() async throws {
+        let (_, view, surface, coordinator, window) = mount(screen: "? for shortcuts", atPaneGrid: true)
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        try await waitUntil("the keyframe was seeded") { self.screen(view).contains("? for shortcuts") }
+        try await waitUntil("nothing covers it", timeout: 4) { !surface.isCovered }
+        assertLastPage(view, in: surface, endsWith: "? for shortcuts", "wiped-keyframe")
+    }
+
+    /// Another, larger viewer's grid is taller than this pane: its bottom is what shows.
+    func testAGridTallerThanThePaneShowsItsBottom() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        let rows = Int(surface.bounds.height / view.cellSize.height) + 20
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":120,"rows":\#(rows)}"#)
+        pane.data("\u{1b}[?2026h\r\n" + reprintRows(0..<150) + "> composer\u{1b}[?2026l")
+        try await waitUntil("the tall grid is shown", timeout: 6) {
+            !surface.isCovered && self.screen(view).contains("> composer")
+        }
+        assertLastPage(view, in: surface, endsWith: "> composer", "taller-grid")
+    }
+
+    /// Between the wipe and the transcript agy draws its prompt alone, in a batch of its own,
+    /// however long after the resize that is. The end of that batch is not the reprint's.
+    func testThePromptAloneAfterTheWipeIsNotTheReprint() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        let rows = Int(surface.bounds.height / view.cellSize.height)
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":50,"rows":\#(rows)}"#)
+        pane.data("\u{1b}[?2026h\u{1b}[H\u{1b}[J? for shortcuts\u{1b}[?2026l")
+        try await Task.sleep(nanoseconds: 2_300_000_000)
+        XCTAssertTrue(surface.isCovered)
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H")
+        pane.data("\u{1b}[?2026h\u{1b}[J? for shortcuts\r\u{1b}[?2026l")
+        for _ in 0..<8 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertTrue(surface.isCovered, "the prompt alone was shown")
+        }
+        pane.data("\u{1b}[?2026h" + reprintRows(0..<100) + "? for shortcuts\u{1b}[?2026l")
+        try await waitUntil("the transcript took the cover off", timeout: 2) { !surface.isCovered }
+        assertLastPage(view, in: surface, endsWith: "? for shortcuts", "after-reprint")
+    }
+
     /// Output that never lets up cannot hold the cover past the reprint's ceiling.
     func testAReprintThatNeverEndsIsRevealedAtItsCeiling() async throws {
         let (pane, _, surface, coordinator, window) = try await openResizedPane()
@@ -212,12 +280,17 @@ final class TerminalReprintTests: XCTestCase {
         return (pane, view, surface, coordinator, window)
     }
 
-    private func mount() -> (ScriptedPane, LiveTerminalView.ReadOnlyTerminalView,
+    private func mount(screen: String? = nil, atPaneGrid: Bool = false) -> (ScriptedPane, LiveTerminalView.ReadOnlyTerminalView,
                              LiveTerminalView.TerminalSurfaceView, Coordinator, UIWindow) {
-        let transport = ScriptedTransport()
-        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1", geometryKey: "w1:p1")
         let view = LiveTerminalView.ReadOnlyTerminalView(
             frame: CGRect(x: 0, y: 0, width: 400, height: 600), font: nil)
+        var transport = ScriptedTransport()
+        if let screen { transport.screen = screen }
+        if atPaneGrid {
+            transport.cols = Int(400 / view.cellSize.width)
+            transport.rows = Int(600 / view.cellSize.height)
+        }
+        let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1", geometryKey: "w1:p1")
         let surface = LiveTerminalView.TerminalSurfaceView(terminal: view)
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
@@ -239,6 +312,29 @@ final class TerminalReprintTests: XCTestCase {
 
     private func atTail(_ view: LiveTerminalView.ReadOnlyTerminalView) -> Bool {
         view.contentOffset.y >= view.contentSize.height - view.bounds.height - view.cellSize.height / 2
+    }
+
+    /// What the reader sees: every row of the pane has text down to `last`, on its bottom edge.
+    private func assertLastPage(_ view: LiveTerminalView.ReadOnlyTerminalView,
+                                in surface: LiveTerminalView.TerminalSurfaceView, endsWith last: String,
+                                _ name: String, line: UInt = #line) {
+        let shot = XCTAttachment(image: UIGraphicsImageRenderer(bounds: surface.bounds).image { _ in
+            surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
+        })
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+        let terminal = view.getTerminal(), cell = view.cellSize.height
+        let top = Int((view.contentOffset.y / cell).rounded(.up))
+        let page = (top..<top + Int(surface.bounds.height / cell)).map { row in
+            terminal.getScrollInvariantLine(row: terminal.buffer.totalLinesTrimmed + row)?
+                .translateToString(trimRight: true) ?? ""
+        }
+        XCTAssertEqual(view.frame, surface.bounds, line: line)
+        XCTAssertTrue(page.last?.contains(last) == true, "not at the bottom: \(page)", line: line)
+        XCTAssertFalse(page.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty },
+                       "blank rows in the last page: \(page)", line: line)
+        XCTAssertLessThan(blankBelow(view, in: surface), cell, line: line)
     }
 
     /// The height of the pane under the last row with text.
@@ -293,6 +389,8 @@ private final class ScriptedPane: @unchecked Sendable {
 /// A current server: the keyframe carries 200 rows of history above a full 80x24 screen.
 private struct ScriptedTransport: HerdrTransport {
     let pane = ScriptedPane()
+    var screen = (0..<24).map { "SCREEN row \($0)" }.joined(separator: "\r\n")
+    var cols = 80, rows = 24
 
     func roundTrip(_ requestLine: String) async throws -> String {
         if requestLine.contains("pane.set_pty_size") { return MockWireFixtures.panePtySize }
@@ -303,12 +401,11 @@ private struct ScriptedTransport: HerdrTransport {
         guard requestLine.contains("pane.stream") else {
             return AsyncThrowingStream { $0.finish(throwing: TransportError.closedBeforeResponse) }
         }
-        let pane = pane
+        let pane = pane, screen = screen, cols = cols, rows = rows
         return AsyncThrowingStream { continuation in
             continuation.yield(MockWireFixtures.paneStreamAck)
             let history = (0..<200).map { "HISTORY row \($0)\r\n" }.joined()
-            let screen = (0..<24).map { "SCREEN row \($0)" }.joined(separator: "\r\n")
-            continuation.yield(#"{"stream":"pane.bytes","frame":"reset","seq":0,"epoch":7,"cols":80,"rows":24,"data_b64":"\#(Data(screen.utf8).base64EncodedString())","history_b64":"\#(Data(history.utf8).base64EncodedString())"}"#)
+            continuation.yield(#"{"stream":"pane.bytes","frame":"reset","seq":0,"epoch":7,"cols":\#(cols),"rows":\#(rows),"data_b64":"\#(Data(screen.utf8).base64EncodedString())","history_b64":"\#(Data(history.utf8).base64EncodedString())"}"#)
             let pings = MockTransport.keepAlive(continuation)
             continuation.onTermination = { _ in pings.cancel() }
             pane.open(continuation)

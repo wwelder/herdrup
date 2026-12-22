@@ -1674,7 +1674,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         let displayBuffer = terminal.displayBuffer
         contentSize = CGSize (width: CGFloat(visibleColumns(in: displayBuffer, startingAt: displayBuffer.yDisp)) * cellDimension.width,
-                              height: CGFloat (displayBuffer.lines.count) * cellDimension.height)
+                              height: CGFloat (terminal.tailRows) * cellDimension.height)
         // Let the gesture own contentOffset while the finger is physically down
         // (isTracking), and while frozen history coasts under momentum —
         // re-asserting it there fights the drag and blocks the user from reaching
@@ -1691,7 +1691,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             return
         }
         let rowOffset = CGFloat (displayBuffer.yDisp) * cellDimension.height
-        let desiredY = userScrolling ? rowOffset + manualScrollOffsetWithinRow : rowOffset
+        // herdr: the content ends at the last row in use, not at the grid's last row, and
+        // following the tail rests there. An agent that wiped its screen down to one line, or a
+        // grid that is not this view's height, then shows the last page with that line at the
+        // bottom, instead of the line on top of blank rows. A full-screen program stays at its top.
+        let desiredY = userScrolling ? rowOffset + manualScrollOffsetWithinRow
+            : terminal.isDisplayBufferAlternate ? rowOffset : .greatestFiniteMagnitude
         // Clamp to the scroll view's real maximum so following the bottom rests
         // flush against the last line instead of over-scrolling past it.
         let offsetY = min(desiredY, maxContentOffsetY())
@@ -1699,6 +1704,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         setContentOffsetFromTerminal(CGPoint(x: offsetX, y: offsetY))
         //Xscroller.doubleValue = scrollPosition
         //Xscroller.knobProportion = scrollThumbsize
+    }
+
+    /// herdr: output can move the last row in use without scrolling, which nothing else reports.
+    public func followTail ()
+    {
+        guard !terminal.synchronizedOutputActive else { return }
+        updateScroller ()
     }
 
     private func visibleColumns(in buffer: Buffer, startingAt row: Int) -> Int {
@@ -1804,7 +1816,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
         let displayBuffer = terminal.displayBuffer
         terminal.setViewYDisp(maxDisplayRow(in: displayBuffer))
-        let bottomOffset = min(CGFloat(displayBuffer.yDisp) * cellDimension.height, maxContentOffsetY())
+        let bottomOffset = terminal.isDisplayBufferAlternate ? 0 : maxContentOffsetY()
         setContentOffsetFromTerminal(CGPoint(x: 0, y: bottomOffset))
     }
 
