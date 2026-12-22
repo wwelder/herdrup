@@ -471,6 +471,28 @@ final class TerminalResizeTests: TerminalInteractionTestCase {
         attach("switched-back-at-the-bottom")
     }
 
+    /// The last page fills the pane, with the input line on its bottom edge, when an agent has
+    /// wiped its screen down to that line: not the line on top of a blank pane.
+    func testAWipedScreenShowsTheLastPageAfterASwitch() {
+        launch("resize")
+        wait { ($0["mounted"] as? Int) == 2 }
+        command("wiped", until: { $0["scenario"] as? String == "wiped" })
+        command("natural", until: { $0["naturalFit"] as? Bool == true })
+        func assertLastPage() {
+            let state = wait { ($0["visible"] as? String ?? "").contains("? for shortcuts") && ($0["covered"] as? Bool) == false }
+            let page = (state["visible"] as? String ?? "").components(separatedBy: "\n")
+            XCTAssertTrue(page.last?.contains("? for shortcuts") == true, "not at the bottom: \(page)")
+            XCTAssertGreaterThan(page.count, 10)
+            XCTAssertFalse(page.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }, "blank rows: \(page)")
+            XCTAssertTrue((0...1).contains(state["blankBelow"] as? Int ?? 99), "blank under the prompt: \(state)")
+        }
+        assertLastPage()
+        command("switch", until: { $0["pane"] as? String == "ix:b" })
+        command("switch", until: { $0["pane"] as? String == "ix:a" })
+        assertLastPage()
+        attach("wiped-screen-shows-the-last-page")
+    }
+
     func testMountedPaneSwitchResetAndCloseDuringResize() {
         launch("resize")
         wait { ($0["mounted"] as? Int) == 2 }

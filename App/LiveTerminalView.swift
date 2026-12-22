@@ -501,19 +501,17 @@ struct LiveTerminalView: UIViewRepresentable {
         // MARK: a screen that is not full rests on the bottom edge
         //
         // An agent with a short transcript ends it far above the last row of a tall pane, and
-        // the rest of the pane was blank under its prompt. With no history to fill the rows
-        // above, the terminal is moved down by its blank rows, so its last line sits where a
-        // full screen's does.
-        // ponytail: a screen with history above it (a shell after `clear`) stays where the
-        // program put it; moving it would make the first scroll jump by the same distance.
+        // the rest of the pane was blank under its prompt. SwiftTerm scrolls history into those
+        // rows when there is any (`updateScroller`); when all there is does not fill the pane, the
+        // terminal is moved down by the rest, so its last line sits where a full screen's does.
 
-        /// The used rows of a screen with nothing above it; nil when it fills its pane by
-        /// other means (history, or a full-screen program).
+        /// The rows there are, history included, when they do not fill the grid; nil when they do.
         private var shortScreenRows: Int? {
             let emulator = terminal.getTerminal()
             guard terminal.cellSize.height > 0, !emulator.isCurrentBufferAlternate,
-                  !emulator.hasHistory else { return nil }
-            return emulator.usedScreenRows()
+                  emulator.historyRows < emulator.rows else { return nil }
+            let rows = emulator.tailRows
+            return rows < emulator.rows ? rows : nil
         }
 
         private var tailDrop: CGFloat = 0
@@ -538,6 +536,7 @@ struct LiveTerminalView: UIViewRepresentable {
         /// New output can move the cursor or the last line, and a committed grid ends the
         /// anchoring: lay out now, before the paint this output queued.
         func contentDidChange() {
+            terminal.followTail()
             updateTailDrop()
             guard isLiveAnchored else {
                 if terminal.frame.size == bounds.size, terminal.frame != restingFrame {
@@ -604,33 +603,36 @@ struct LiveTerminalView: UIViewRepresentable {
             let cell = terminal.cellSize.height
             guard cell > 0, let fit = containerFit(), fit.rows >= 2 else { return nil }
             let rows = anchoredRows, newRows = fit.rows
-            let lines = max(rows, Int((terminal.contentSize.height / cell).rounded()))
-            let history = lines - rows
+            let history = emulator.historyRows
+            let lines = history + rows
+            let blank = lines - emulator.tailRows
             guard emulator.buffer.yDisp >= history else { return nil }
             let inset = terminal.adjustedContentInset.bottom
-            // The scroller's resting offset at the tail of `lines` in a view `height` tall.
-            func tail(lines: Int, rows: Int, height: CGFloat) -> CGFloat {
-                min(CGFloat(lines - rows) * cell, max(0, CGFloat(lines) * cell - height + inset))
+            // The scroller's resting offset at the end of `used` lines in a view `height` tall.
+            func tail(used: Int, height: CGFloat) -> CGFloat {
+                emulator.isCurrentBufferAlternate ? 0 : max(0, CGFloat(used) * cell - height + inset)
             }
             // Old screen row `from` becomes new screen row `to`.
-            let from: Int, to: Int, newLines: Int
+            let from: Int, to: Int, newLines: Int, newBlank: Int
             if newRows < rows {
                 let belowCursor = min(rows - newRows, max(0, rows - 1 - emulator.buffer.y))
                 from = rows - newRows - belowCursor
                 to = 0
                 newLines = lines - belowCursor
+                newBlank = max(0, blank - belowCursor)
             } else {
                 let pulled = emulator.isCurrentBufferAlternate ? 0 : min(newRows - rows, history)
                 from = 0
                 to = pulled
                 newLines = lines + newRows - rows - pulled
+                newBlank = blank + newRows - rows - pulled
             }
             // The alternate screen keeps no history: whatever scrolled off is gone.
             let kept = emulator.isCurrentBufferAlternate ? newRows : newLines
             let before = CGFloat(history + from) * cell
-                - tail(lines: lines, rows: rows, height: anchoredHeight)
+                - tail(used: lines - blank, height: anchoredHeight)
             let after = CGFloat(kept - newRows + to) * cell
-                - tail(lines: kept, rows: newRows, height: bounds.height)
+                - tail(used: kept - newBlank, height: bounds.height)
             return after - before
         }
 
@@ -3387,7 +3389,7 @@ struct LiveTerminalView: UIViewRepresentable {
             presentationSyncEnded = false
             lastCompleteDraw = nil
             if changed {
-                noteGridWillChange(terminal)
+                expectReprint(terminal)
                 resizeCount += 1
                 prediction.reset()
                 reprintExpectedFrom = .now
@@ -3993,11 +3995,12 @@ struct LiveTerminalView: UIViewRepresentable {
             let terminal = view.getTerminal()
             guard !terminal.isCurrentBufferAlternate else { return false }
             let used = terminal.usedScreenRows()
-            return used * 2 < terminal.rows && (terminal.hasHistory || used * 2 < usedRowsBeforeResize)
+            return used * 2 < terminal.rows && (terminal.historyRows > 0 || used * 2 < usedRowsBeforeResize)
         }
 
-        /// Before the emulator takes a new grid. The reveal is looked at again when the wait ends.
-        private func noteGridWillChange(_ terminal: Terminal) {
+        /// Before the emulator takes a new grid, and when a reprint wipes the scrollback. The
+        /// reveal is looked at again when the wait ends.
+        private func expectReprint(_ terminal: Terminal) {
             // A second change before the reprint compares with the screen from before the first.
             usedRowsBeforeResize = awaitsReprint
                 ? max(usedRowsBeforeResize, terminal.usedScreenRows()) : terminal.usedScreenRows()
@@ -4016,6 +4019,9 @@ struct LiveTerminalView: UIViewRepresentable {
                   ContinuousClock.now - from < Self.reprintWindow else { return }
             coverReprint()
             reprintRunning = true
+            // agy draws its prompt alone in a batch of its own between the wipe and the
+            // transcript. That batch ends this reprint, so the wait for a filled screen restarts.
+            if let view { expectReprint(view.getTerminal()) }
             reprintCeilingTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: Self.reprintCeiling) } catch { return }
                 self?.endReprint()
@@ -4067,14 +4073,12 @@ struct LiveTerminalView: UIViewRepresentable {
             return backingDrawComplete || evenUnpainted ? surface.captureTerminalFrame() : nil
         }
 
-        /// Whether the terminal follows its newest output: the emulator's own row, not the pixel
-        /// offset, which rests short of the end while the grid is taller than the pane.
+        /// Whether the terminal follows its newest output, by the emulator's own row.
         private var followsTail: Bool {
             guard let view, view.cellSize.height > 0 else { return true }
             let terminal = view.getTerminal()
             if terminal.isCurrentBufferAlternate { return true }
-            let lines = Int((view.contentSize.height / view.cellSize.height).rounded())
-            return terminal.buffer.yDisp >= lines - terminal.rows
+            return terminal.buffer.yDisp >= terminal.historyRows
         }
 
         /// A keyframe at another viewer's grid (a desktop's, taller and wider than this pane)

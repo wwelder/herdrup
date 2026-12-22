@@ -20,6 +20,15 @@ struct UsedScreenRowsTests {
         #expect(terminal("one\u{1b}[5;1H").usedScreenRows() == 5)
     }
 
+    /// The newest output ends at the last row in use, below whatever has scrolled off.
+    @Test func theTailEndsUnderTheHistoryAtTheLastRowInUse() {
+        let wiped = terminal((0..<30).map { "row \($0)" }.joined(separator: "\r\n") + "\u{1b}[H\u{1b}[Jprompt")
+        #expect(wiped.historyRows == 20)
+        #expect(wiped.tailRows == 21)
+        wiped.feed(text: "\u{1b}[?1049h\u{1b}[Hfull-screen")
+        #expect(wiped.tailRows == 10)
+    }
+
     /// Emoji and combined letters are stored as terminal-local indices, not characters.
     @Test func countsARowOfOnlyEmojiOrCombinedLetters() {
         #expect(terminal("\u{1b}[8;1H🎉\u{1b}[H").usedScreenRows() == 8)
