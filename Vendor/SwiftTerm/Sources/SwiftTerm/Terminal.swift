@@ -91,6 +91,14 @@ public protocol TerminalDelegate: AnyObject {
     /// Invoked when synchronized output mode is toggled on or off.
     /// The default implementation does nothing.
     func synchronizedOutputChanged (source: Terminal, active: Bool)
+
+    /// herdr: the program itself ended synchronized output (DECRST 2026), also when the
+    /// terminal's own timeout had ended it already. The default implementation does nothing.
+    func synchronizedOutputReset (source: Terminal)
+
+    /// herdr: the program is erasing the scrollback (ED 3); called before it is erased.
+    /// The default implementation does nothing.
+    func scrollbackWillErase (source: Terminal)
     
     /// Should raise the bell
     /// The default implementation does nothing.
@@ -2455,6 +2463,7 @@ open class Terminal {
             clearAllKittyImages()
             updateRange (0)
         case 3:
+            tdel?.scrollbackWillErase (source: self)
             // Clear scrollback (everything not in viewport)
             let scrollBackSize = buffer.lines.count - rows
             if scrollBackSize > 0 {
@@ -4226,6 +4235,7 @@ open class Terminal {
                 break
             case 2026: // synchronized output (https://github.com/contour-terminal/vt-extensions)
                 endSynchronizedOutput ()
+                tdel?.synchronizedOutputReset (source: self)
             default:
                 log ("Unhandled DEC Private Mode Reset (DECRST) with \(par)")
                 break
@@ -6981,6 +6991,14 @@ public extension TerminalDelegate {
     }
 
     func synchronizedOutputChanged(source: Terminal, active: Bool) {
+        // nothing
+    }
+
+    func synchronizedOutputReset(source: Terminal) {
+        // nothing
+    }
+
+    func scrollbackWillErase(source: Terminal) {
         // nothing
     }
     

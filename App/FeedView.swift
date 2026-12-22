@@ -44,11 +44,11 @@ final class FeedStore: ObservableObject {
         let text: String?
         /// Images the owner answers with.
         var images: [FeedAttachment] = []
-        /// The draft it was written in, and that draft's text as it was sent.
-        var draft: FeedDraftBox?
-        var typed = ""
         var id: String { entry.id }
     }
+
+    /// Images that went with an answer, by `FeedAttachment.id`: off their drafts.
+    @Published private(set) var deliveredImages: Set<UUID> = []
 
     @Published private(set) var entries: [FeedEntry] = [] {
         // The Live Activity's island shows this count; the lock screen calls it Unhandled.
@@ -60,7 +60,6 @@ final class FeedStore: ObservableObject {
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
             threadCache = nil
-            keepDrafts()
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -188,21 +187,6 @@ final class FeedStore: ObservableObject {
         guard let machine, let endpoint = machines[machine]?.endpoint else { return false }
         return SavedHostsStore.shared.hosts.first { $0.id.uuidString == machine }?.connectionKey == endpoint
     }
-    /// The drafts of the cards that wait. Kept in step with what the machines list.
-    private let drafts = FeedDrafts()
-
-    private func keepDrafts() { drafts.keep(entries.filter { $0.isPending() }.map(draftKey)) }
-
-    /// By the connection the card was listed over; for a card from the cache, not read yet in
-    /// this run, the one its machine is saved with now.
-    func draftKey(_ entry: FeedEntry) -> FeedDrafts.Key {
-        let saved = { SavedHostsStore.shared.hosts.first { $0.id.uuidString == entry.machine }?.connectionKey }
-        return FeedDrafts.Key(entry, connection: entry.machine.flatMap { machines[$0]?.endpoint } ?? saved())
-    }
-
-    /// The draft of a card that waits; nil for any other.
-    func draft(_ key: FeedDrafts.Key) -> FeedDraftBox? { drafts[key] }
-
     /// Bumped by an answer, so a list fetched before it can't put the card back as unanswered.
     private var generation = 0
 
@@ -619,7 +603,6 @@ final class FeedStore: ObservableObject {
         // and an open card, which a reading every 2 s (`FeedAwaiting`) mostly does not change.
         let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
         if entries != self.entries { self.entries = entries }
-        keepDrafts()   // the same cards over another connection are other drafts
         let sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         if sources != self.sources { self.sources = sources }
         let unreadable = all.flatMap(\.unreadable).sorted()
@@ -670,11 +653,8 @@ final class FeedStore: ObservableObject {
 
     /// The owner picked `action` (or sent `text`) on `entry`: asks the card's `confirm`
     /// question first, if it has one.
-    func choose(_ entry: FeedEntry, _ action: FeedAction?, draft: FeedDraftBox) {
-        let typed = draft.draft.answer
-        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let choice = Choice(entry: entry, action: action, text: text.isEmpty ? nil : text,
-                            images: draft.draft.answerImages.images, draft: draft, typed: typed)
+    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?, images: [FeedAttachment] = []) {
+        let choice = Choice(entry: entry, action: action, text: text, images: images)
         if entry.confirm != nil {
             confirming = choice
         } else {
@@ -729,8 +709,7 @@ final class FeedStore: ObservableObject {
             sending.remove(asking)
         }
         guard entry.state != nil, let machine = entry.machine else {
-            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text, images: choice.images,
-                                      draft: choice.draft, typed: choice.typed),
+            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text, images: choice.images),
                                uploads: images, to: client)
             return
         }
@@ -772,7 +751,6 @@ final class FeedStore: ObservableObject {
         generation += 1
         unsettled[machine, default: []].append(Unsettled(asking: asking, id: entry.id, since: readingsBegun, answered: answered))
         if answered {
-            choice.draft?.answered(typed: choice.typed, images: choice.images)
             self.answered = Answered(asking: asking, next: nextPending(after: asking))
         }
         await load(fresh: true)
@@ -812,7 +790,6 @@ final class FeedStore: ObservableObject {
             badge()
             outputs[asking] = output
             setRead([entry], true)
-            choice.draft?.answered(typed: choice.typed, images: choice.images)
             answered = Answered(asking: asking, next: next)
         } catch let error as APIError {
             for image in uploads { await client.feedDiscardUpload(image.uploadID) }
@@ -1063,6 +1040,7 @@ final class FeedStore: ObservableObject {
     /// owner hears of any the machine did not keep (a herdr changed since the upload).
     private func answeredWith(_ images: [FeedAttachment], sent: [HerdrClient.FeedImageRef], kept: [FeedImage]?) async {
         guard !images.isEmpty else { return }
+        deliveredImages.formUnion(images.map(\.id))
         await FeedImageLoader.keep(images.map(\.data))
         if (kept?.count ?? 0) < sent.count {
             failure = Failure(title: "Answered without images",
@@ -1452,7 +1430,8 @@ struct FeedView: View {
         Group {
             if entry.isPending() {
                 FeedAskCard(entry: entry, thread: thread, sending: store.sending.contains(entry.asking),
-                            onOpen: open)
+                            onOpen: open, onReply: { path.append(FeedPage(asking: entry.asking, replying: true)) },
+                            onChoose: { store.choose(entry, $0, text: nil) })
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     .listRowSeparator(.hidden)
             } else {
@@ -1843,13 +1822,16 @@ private func feedPreview(_ entry: FeedEntry) -> String {
 }
 
 /// A card waiting for the owner, in "Needs you": its buttons sit on the card, and under them
-/// always the text field, so the owner can answer in their own words when none of the card's
-/// choices is the one they want. A tap anywhere else opens the card.
+/// always a reply field, so the owner can answer in their own words when none of the card's
+/// choices is the one they want. A tap on it opens the card with the keyboard up: what is
+/// written, and its draft, live on the card's page alone.
 private struct FeedAskCard: View {
     let entry: FeedEntry
     var thread: FeedThread? = nil
     let sending: Bool
     let onOpen: () -> Void
+    let onReply: () -> Void
+    let onChoose: (FeedAction) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1880,13 +1862,25 @@ private struct FeedAskCard: View {
                     .accessibilityIdentifier("feed-previous-round")
             }
             FeedImagesRow(entry: entry)
-            if let draft = FeedStore.shared.draft(FeedStore.shared.draftKey(entry)) {
-                // Another question under the same thread is another field: what is being typed
-                // for this one never goes on into it.
-                FeedCardAnswer(entry: entry, box: draft, sending: sending)
-                    .id(ObjectIdentifier(draft))
+            if !entry.actions.isEmpty || sending {
+                FeedActionButtons(entry: entry, sending: sending, onChoose: onChoose)
                     .padding(.top, 6)
             }
+            Button(action: onReply) {
+                Text(verbatim: entry.replyPlaceholder ?? "Reply")
+                    .font(Typography.app(16))
+                    .foregroundStyle(Palette.textFaint)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.borderless)
+            .disabled(sending)
+            .accessibilityHint("Opens the card to write a reply")
+            .padding(.top, 4)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1895,72 +1889,6 @@ private struct FeedAskCard: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onOpen)
         .accessibilityIdentifier("feed-ask-\(entry.id)")
-    }
-}
-
-/// The buttons and the text field of a card in the timeline. Observes the card's draft, which
-/// its page shares, so a keystroke redraws this alone; a button sends what is written with it.
-private struct FeedCardAnswer: View {
-    let entry: FeedEntry
-    @ObservedObject var box: FeedDraftBox
-    let sending: Bool
-    @FocusState private var typing: Bool
-
-    var body: some View {
-        let busy = sending || !box.draft.answerImages.ready
-        VStack(alignment: .leading, spacing: 10) {
-            if !entry.actions.isEmpty {
-                FeedActionButtons(entry: entry, sending: busy, onChoose: { action in
-                    typing = false
-                    FeedStore.shared.choose(entry, action, draft: box)
-                })
-            }
-            FeedAttachmentStrip(images: $box.draft.answerImages.images)
-            FeedReplyRow(entry: entry, box: box, sending: busy, ground: Palette.surfaceRaised,
-                         identifier: "feed-card-reply-field", typing: $typing)
-        }
-        // An answer on its way is not written on: the field goes with the card once it is in.
-        .disabled(sending)
-    }
-}
-
-/// A card's reply field and its Send, which answers with the text alone.
-private struct FeedReplyRow: View {
-    let entry: FeedEntry
-    @ObservedObject var box: FeedDraftBox
-    let sending: Bool
-    let ground: Color
-    let identifier: String
-    var typing: FocusState<Bool>.Binding
-
-    var body: some View {
-        let note = box.draft.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField(entry.replyPlaceholder ?? "Reply", text: $box.draft.answer, axis: .vertical)
-                .lineLimit(1...6)
-                .font(Typography.app(16))
-                .foregroundStyle(Palette.text)
-                .focused(typing)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(ground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .accessibilityIdentifier(identifier)
-            Button {
-                typing.wrappedValue = false
-                FeedStore.shared.choose(entry, nil, draft: box)
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Palette.ground)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(note.isEmpty ? Palette.textFaint : Palette.text))
-            }
-            .buttonStyle(.plain)
-            // From the field being typed in: the timeline shows many at once.
-            .keyboardShortcut(typing.wrappedValue ? KeyboardShortcut(.return, modifiers: .command) : nil)
-            .disabled(note.isEmpty || sending)
-            .accessibilityLabel("Send")
-        }
     }
 }
 
@@ -2253,6 +2181,8 @@ struct FeedPage: Hashable {
     var asking: FeedAsking?
     /// From a notification: what it named. Such a page is to read (`FeedCards.match`).
     var link: FeedStore.Link?
+    /// Opened from a card's reply field: the page's own field takes the keyboard.
+    var replying = false
 }
 
 /// One card, full screen: its markdown body, and for a question the answer bar (text field
@@ -2287,22 +2217,38 @@ struct FeedReaderView: View {
     @State private var discussing = false
     /// The card's page's height above the keyboard: the answer bar takes at most part of it.
     @State private var readerHeight: CGFloat = 0
-
-    /// The drafts this page has shown, its own once a card no longer waits: its discussion goes
-    /// on here. Never offered to the timeline or to the same card asked again.
+    /// Each card's draft: its reply and its message to its agent.
     @State private var drafts = Drafts()
-    private final class Drafts { var boxes: [FeedDrafts.Key: FeedDraftBox] = [:] }
 
-    /// The card's draft: its reply and its message to its agent.
+    /// A draft is for one card as it reads: its asking and its words. A card rewritten under
+    /// its id (no generation) is another question, and starts with an empty draft.
+    private struct DraftKey: Hashable {
+        let asking: FeedAsking
+        let shown: [[UInt8]]
+    }
+
+    /// Not observed by the page: a keystroke redraws the bar that observes its draft, never
+    /// the card above it (its markdown, history and images).
+    private final class Drafts {
+        var boxes: [DraftKey: FeedDraftBox] = [:]
+    }
+
+    /// The draft of this card as it reads now, alone: a message that is sent after the owner
+    /// paged on, or after the card was rewritten, clears the draft it was written in.
     private func draft(_ entry: FeedEntry) -> FeedDraftBox {
-        let key = store.draftKey(entry)
-        let box = store.draft(key) ?? drafts.boxes[key] ?? FeedDraftBox()
+        let key = DraftKey(asking: entry.asking, shown: entry.shown)
+        if let box = drafts.boxes[key] { return box }
+        let box = FeedDraftBox()
         drafts.boxes[key] = box
         return box
     }
 
+    /// The page's reply field takes the keyboard once, on the card it was opened to answer.
+    @State private var startsTyping: Bool
+
     init(page: FeedPage) {
         _pinned = State(initialValue: page.asking)
+        _startsTyping = State(initialValue: page.replying)
         link = page.link
     }
 
@@ -2381,7 +2327,7 @@ struct FeedReaderView: View {
                         HeightCap(cap: readerHeight > 0 ? readerHeight * 0.6 : .infinity) { answerBar(entry) }
                     } else if pinned != nil, store.takesDiscussion(entry) {
                         // Never hidden on a card that takes no answer: follow up on any of them.
-                        FeedDiscussBar(entry: entry, box: draft(entry)).id(ObjectIdentifier(draft(entry)))
+                        FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .conversationColumn(cap: Self.compactWidth)
@@ -2452,9 +2398,17 @@ struct FeedReaderView: View {
                 pinned = taken.asking
             }
         }
+        // Images that went with an answer are off its draft, whether or not the reader stays.
+        .onChange(of: store.deliveredImages) { _, delivered in
+            for box in drafts.boxes.values where box.draft.answerImages.images.contains(where: { delivered.contains($0.id) }) {
+                box.draft.answerImages.images.removeAll { delivered.contains($0.id) }
+            }
+        }
         .onChange(of: store.answered) { _, answered in
             guard let answered, answered.asking == pinned else { return }
             store.answered = nil
+            // The reply went: it is not offered again if the card comes back.
+            for (key, box) in drafts.boxes where key.asking == answered.asking { box.draft.answer = "" }
             if let next = answered.next.flatMap({ store.entry($0) }) {
                 show(next)
             } else {
@@ -2579,9 +2533,9 @@ struct FeedReaderView: View {
                 .accessibilityIdentifier("feed-mode")
             }
             if discussing && discusses {
-                FeedDiscussBar(entry: entry, box: draft(entry)).id(ObjectIdentifier(draft(entry)))
+                FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
             } else {
-                FeedDecideBar(entry: entry, box: draft(entry), ask: ask).id(ObjectIdentifier(draft(entry)))
+                FeedDecideBar(entry: entry, box: draft(entry), ask: ask, startsTyping: $startsTyping).id(entry.asking)
             }
         }
         .padding(.horizontal, 16)
@@ -2613,28 +2567,56 @@ private struct FeedDecideBar: View {
     let entry: FeedEntry
     @ObservedObject var box: FeedDraftBox
     let ask: (() -> Void)?
+    @Binding var startsTyping: Bool
     @ObservedObject private var store = FeedStore.shared
     @FocusState private var typing: Bool
 
     var body: some View {
+        let note = box.draft.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = box.draft.answerImages
         // Nothing is answered while an image is still loading.
-        let inFlight = store.sending.contains(entry.asking)
-        let sending = inFlight || !box.draft.answerImages.ready
-        // An answer on its way is not written on: the field goes with the card once it is in.
+        let sending = store.sending.contains(entry.asking) || !images.ready
         FeedAttachmentStrip(images: $box.draft.answerImages.images)
-            .disabled(inFlight)
         HStack(alignment: .bottom, spacing: 8) {
             // Images go with an answer where the card's herdr keeps the owner's messages.
             if store.takesDiscussion(entry) { FeedAttachButton(attached: $box.draft.answerImages) }
-            FeedReplyRow(entry: entry, box: box, sending: sending, ground: Palette.surface,
-                         identifier: "feed-reply-field", typing: $typing)
+            TextField(entry.replyPlaceholder ?? "Reply", text: $box.draft.answer, axis: .vertical)
+                .lineLimit(1...6)
+                .font(Typography.app(16))
+                .foregroundStyle(Palette.text)
+                .focused($typing)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .accessibilityIdentifier("feed-reply-field")
+            Button {
+                typing = false
+                store.choose(entry, nil, text: note, images: images.images)
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(Palette.ground)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(note.isEmpty ? Palette.textFaint : Palette.text))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(note.isEmpty || sending)
+            .accessibilityLabel("Send")
         }
-        .disabled(inFlight)
+        .task {
+            guard startsTyping else { return }
+            // A field takes no focus while its page is still being pushed.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            startsTyping = false
+            typing = true
+        }
         // The row also shows for a card with no buttons when there is an agent to ask.
         if !entry.actions.isEmpty || ask != nil {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
-                store.choose(entry, action, draft: box)
+                store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
             }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
         } else if sending {
             ProgressView().controlSize(.small).tint(Palette.textDim)

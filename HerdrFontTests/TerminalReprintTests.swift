@@ -55,6 +55,24 @@ final class TerminalReprintTests: XCTestCase {
         XCTAssertTrue(screen(view).contains("REPRINT row 319"), "the newest output is on screen")
     }
 
+    /// Output that never lets up cannot hold the cover past the reprint's ceiling.
+    func testAReprintThatNeverEndsIsRevealedAtItsCeiling() async throws {
+        let (pane, _, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H\u{1b}[?2026h")
+        try await waitUntil("the wipe put the frame on screen over the terminal") { surface.isCovered }
+        let wiped = Date()
+        var row = 0
+        while surface.isCovered, Date().timeIntervalSince(wiped) < 9 {
+            pane.data(reprintRows(row..<row + 1))
+            row += 1
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertFalse(surface.isCovered, "steady output held the cover past its ceiling")
+        XCTAssertGreaterThan(Date().timeIntervalSince(wiped), 5, "revealed in the middle of the reprint")
+    }
+
     /// Shown just after the last output of a reprint without a batch: nothing more comes to end
     /// the cover, which must not wait for a ceiling.
     func testAPaneShownAsItsReprintStopsIsRevealedSoon() async throws {

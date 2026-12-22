@@ -65,7 +65,7 @@ struct FeedAttached {
     var ready: Bool { loading == 0 }
 }
 
-/// What the owner is writing about one card as it reads now (`FeedDrafts.Key`), so
+/// What the owner is writing about one card as it reads now (`FeedReaderView.DraftKey`), so
 /// that paging, switching between deciding and discussing, or a card rewritten under its id
 /// never moves it to another question.
 struct FeedDraft {
@@ -84,43 +84,6 @@ struct FeedDraft {
 /// not the card above it.
 final class FeedDraftBox: ObservableObject {
     @Published var draft = FeedDraft()
-
-    /// An answer went: only what went is cleared. What was written or attached meanwhile stays.
-    func answered(typed: String, images: [FeedAttachment]) {
-        if draft.answer == typed { draft.answer = "" }
-        let sent = Set(images.map(\.id))
-        draft.answerImages.images.removeAll { sent.contains($0.id) }
-    }
-}
-
-/// The drafts of the cards that wait for the owner, shared by a card in the timeline and its own
-/// page: a reply begun on one goes on in the other. Only a card listed as waiting has one here.
-/// When it stops waiting its draft is gone from here for good, whoever still shows it, so the
-/// same card asked again starts empty. Not observed: a keystroke redraws the bar that observes
-/// its draft, never the card above it (its markdown, history and images).
-@MainActor
-final class FeedDrafts {
-    /// A draft is for one card as it reads, over the connection that listed it: a card rewritten
-    /// under its id (no generation) is another question, and a saved machine edited in place
-    /// (its id stays) is another machine.
-    struct Key: Hashable {
-        let connection: String?
-        let asking: FeedAsking
-        let shown: [[UInt8]]
-
-        init(_ entry: FeedEntry, connection: String?) {
-            (self.connection, asking, shown) = (connection, entry.asking, entry.shown)
-        }
-    }
-    private var boxes: [Key: FeedDraftBox] = [:]
-
-    /// The feed was read: these are the cards that wait now.
-    func keep(_ waiting: [Key]) {
-        boxes = Dictionary(waiting.map { ($0, boxes[$0] ?? FeedDraftBox()) }, uniquingKeysWith: { a, _ in a })
-    }
-
-    /// Nil for a card that is not listed as waiting.
-    subscript(key: Key) -> FeedDraftBox? { boxes[key] }
 }
 
 /// The thumbnails of what is attached, each with a remove button.
