@@ -25,4 +25,29 @@ extension Terminal {
                                           characterProvider: { self.getCharacter (for: $0) })
         }
     }
+
+    /// The rows of the live screen a program uses: down to the last one with text, or the
+    /// cursor's. Read from the bottom, so a full screen ends at the first look.
+    public func usedScreenRows () -> Int {
+        let floor = min (buffer.y + 1, rows)
+        for row in stride (from: rows - 1, through: floor, by: -1) where buffer.yBase + row < buffer.lines.count {
+            // The screen's own columns: a row laid out wider keeps cells to the right of them,
+            // which the program cannot erase.
+            let text = buffer.lines [buffer.yBase + row].translateToString (trimRight: true, startCol: 0, endCol: cols)
+            if !text.allSatisfy ({ $0.isWhitespace || $0 == "\0" }) { return row + 1 }
+        }
+        return floor
+    }
+
+    /// The newest `count` rows, history included, ending at the last used one.
+    public func newestRows (_ count: Int) -> [String] {
+        let end = min (buffer.yBase + usedScreenRows (), buffer.lines.count)
+        return (max (0, end - count)..<end).map {
+            buffer.lines [$0].translateToString (trimRight: true, skipNullCellsFollowingWide: true,
+                                                 characterProvider: { self.getCharacter (for: $0) })
+        }
+    }
+
+    /// Whether rows have scrolled off above the live screen.
+    public var hasHistory: Bool { buffer.yBase > 0 }
 }

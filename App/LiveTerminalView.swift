@@ -408,7 +408,7 @@ struct LiveTerminalView: UIViewRepresentable {
 
         private var cover: UIView?
         private var coverContent: UIView?
-        private var coverContentSize: CGSize = .zero
+        private var coverContentFrame: CGRect = .zero
 
         var isCovered: Bool { cover != nil }
         /// Monotonic receipt for DEBUG/UI tests. Sampling `isCovered` is racy by design:
@@ -432,12 +432,13 @@ struct LiveTerminalView: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             layoutKeptScreen()
-            if !isLiveAnchored, terminal.frame != bounds {
+            updateTailDrop()
+            if !isLiveAnchored, terminal.frame.size != bounds.size {
                 // May start a live anchor, so the target is read after it.
                 onGeometryWillChange?()
             }
             guard isLiveAnchored else {
-                if terminal.frame != bounds { terminal.frame = bounds }
+                if terminal.frame != restingFrame { terminal.frame = restingFrame }
                 layoutCover()
                 reportWidthChange()
                 return
@@ -494,13 +495,56 @@ struct LiveTerminalView: UIViewRepresentable {
             guard isLiveAnchored else { return }
             isLiveAnchored = false
             anchoredFit = nil
-            placeAnchored(bounds)
+            placeAnchored(restingFrame)
         }
 
-        /// New output can move the cursor, and a committed grid ends the anchoring: lay
-        /// out now, before the paint this output queued.
+        // MARK: a screen that is not full rests on the bottom edge
+        //
+        // An agent with a short transcript ends it far above the last row of a tall pane, and
+        // the rest of the pane was blank under its prompt. With no history to fill the rows
+        // above, the terminal is moved down by its blank rows, so its last line sits where a
+        // full screen's does.
+        // ponytail: a screen with history above it (a shell after `clear`) stays where the
+        // program put it; moving it would make the first scroll jump by the same distance.
+
+        /// The used rows of a screen with nothing above it; nil when it fills its pane by
+        /// other means (history, or a full-screen program).
+        private var shortScreenRows: Int? {
+            let emulator = terminal.getTerminal()
+            guard terminal.cellSize.height > 0, !emulator.isCurrentBufferAlternate,
+                  !emulator.hasHistory else { return nil }
+            return emulator.usedScreenRows()
+        }
+
+        private var tailDrop: CGFloat = 0
+        private var restingFrame: CGRect { bounds.offsetBy(dx: 0, dy: tailDrop) }
+
+        /// Not in the middle of a batch: a half-drawn screen says nothing about its end.
+        private func updateTailDrop() {
+            let emulator = terminal.getTerminal()
+            guard !emulator.synchronizedOutputActive else { return }
+            let cell = terminal.cellSize.height
+            tailDrop = shortScreenRows.map { used in
+                max(0, min(CGFloat(emulator.rows - used) * cell, bounds.height - CGFloat(used) * cell))
+            } ?? 0
+        }
+
+        /// The ground above a short screen is the terminal's too: a tap there focuses it.
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let hit = super.hitTest(point, with: event)
+            return hit === self ? terminal : hit
+        }
+
+        /// New output can move the cursor or the last line, and a committed grid ends the
+        /// anchoring: lay out now, before the paint this output queued.
         func contentDidChange() {
-            guard isLiveAnchored else { return }
+            updateTailDrop()
+            guard isLiveAnchored else {
+                if terminal.frame.size == bounds.size, terminal.frame != restingFrame {
+                    terminal.frame = restingFrame
+                }
+                return
+            }
             setNeedsLayout()
             layoutIfNeeded()
         }
@@ -537,6 +581,11 @@ struct LiveTerminalView: UIViewRepresentable {
         }
 
         private func anchoredFrame() -> CGRect {
+            // A short screen that still fits rests on the bottom edge, before and after.
+            if let used = shortScreenRows, let fit = containerFit(), used <= fit.rows {
+                return CGRect(x: 0, y: CGFloat(fit.rows - used) * terminal.cellSize.height,
+                              width: bounds.width, height: anchoredHeight)
+            }
             let spare = bounds.height - anchoredHeight
             let y = anchoredOffset() ?? 0
             return CGRect(x: 0, y: min(max(y, min(0, spare)), max(0, spare)),
@@ -589,7 +638,9 @@ struct LiveTerminalView: UIViewRepresentable {
         /// UIKit has nothing to hand back (no first paint yet).
         func captureTerminalFrame() -> UIView? {
             guard terminal.bounds.width > 0, terminal.bounds.height > 0 else { return nil }
-            return terminal.snapshotView(afterScreenUpdates: false)
+            let picture = terminal.snapshotView(afterScreenUpdates: false)
+            picture?.frame.origin = terminal.frame.origin   // a short screen sits lower
+            return picture
         }
 
         func installCover(_ content: UIView) {
@@ -605,7 +656,7 @@ struct LiveTerminalView: UIViewRepresentable {
             addSubview(container)
             cover = container
             coverContent = content
-            coverContentSize = content.bounds.size
+            coverContentFrame = content.frame
             coverInstallCount += 1
             coverInstalledAt = CACurrentMediaTime()
             layoutCover()
@@ -662,14 +713,14 @@ struct LiveTerminalView: UIViewRepresentable {
             keptText = nil
         }
 
-        /// The rows from the top, as the terminal draws them; when the kept screen had more
-        /// rows than now fit, its bottom (the prompt, the newest output) stays in view.
+        /// On the bottom edge, as the terminal rests: the prompt and the newest output are in
+        /// view whether the kept screen had more rows than now fit or fewer.
         private func layoutKeptScreen() {
             guard let keptScreen, let keptText else { return }
             keptScreen.frame = bounds
             let height = keptText.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude,
                                                       height: .greatestFiniteMagnitude)).height
-            keptText.frame = CGRect(x: 0, y: min(0, bounds.height - height), width: bounds.width, height: height)
+            keptText.frame = CGRect(x: 0, y: bounds.height - height, width: bounds.width, height: height)
             bringSubviewToFront(keptScreen)
         }
 
@@ -686,11 +737,10 @@ struct LiveTerminalView: UIViewRepresentable {
             // the whole point: a still terminal until the new grid is ready, then one
             // change.
             //
-            // The capture comes from `terminal`, whose frame IS these bounds at that
-            // moment, so its captured origin is already the correct one. Growth shows
+            // The capture keeps the origin `terminal` had at that moment. Growth shows
             // background at the edge the layout actually moved; a shrink clips.
             cover.frame = bounds
-            content.frame = CGRect(origin: .zero, size: coverContentSize)
+            content.frame = coverContentFrame
         }
     }
 
@@ -2578,6 +2628,7 @@ struct LiveTerminalView: UIViewRepresentable {
             view?.synchronizedOutputResetHandler = nil
             view?.scrollbackWillEraseHandler = nil
             clearReprint()
+            reprintWaitTask?.cancel()
             view?.displayCompletedHandler = nil
             view?.onWillInsertText = nil
             view?.onCancelControl = nil
@@ -2730,6 +2781,9 @@ struct LiveTerminalView: UIViewRepresentable {
                     let terminal = view.getTerminal()
                     let grid = streamAppliedGeometry ?? (cols: terminal.cols, rows: terminal.rows)
                     view.applyTerminalSize(cols: grid.cols, rows: grid.rows)
+                    // Another screen took the width while this pane was hidden: taking it back
+                    // makes the agent redraw, so that is covered as on a first opening.
+                    _ = coverForeignGrid(cols: grid.cols, rows: grid.rows, previous: nil)
                 }
                 // The agent may answer the re-claimed size with a reprint, or be in one already.
                 reprintExpectedFrom = .now
@@ -3333,6 +3387,7 @@ struct LiveTerminalView: UIViewRepresentable {
             presentationSyncEnded = false
             lastCompleteDraw = nil
             if changed {
+                noteGridWillChange(terminal)
                 resizeCount += 1
                 prediction.reset()
                 reprintExpectedFrom = .now
@@ -3791,7 +3846,10 @@ struct LiveTerminalView: UIViewRepresentable {
         }
 
         private func noteSynchronizedOutput(active: Bool) {
-            if !active { prediction.synchronizedOutputEnded() }
+            if !active {
+                prediction.synchronizedOutputEnded()
+                surface?.contentDidChange()   // also when the batch timed out, with no output after it
+            }
             guard presentationActive else { return }
             if active {
                 synchronizedBatchBegan = true
@@ -3826,7 +3884,7 @@ struct LiveTerminalView: UIViewRepresentable {
             guard presentationActive, !stopped, let view else { return }
             // Not while a reprint runs, whatever the size and its deadline say. `endReprint`, which
             // its own ceiling calls at the latest, comes back here.
-            guard !reprintRunning else { return }
+            guard !reprintRunning, !awaitsReprint else { return }
             // NOT WHILE THE KEYBOARD IS STILL MOVING. The sweep deliberately leaves
             // `desiredTarget` alone, so "settled" is still being judged against the
             // PRE-sweep target: a late response for that target satisfies it mid-
@@ -3906,6 +3964,13 @@ struct LiveTerminalView: UIViewRepresentable {
         /// The longest a reprint counts as running, from its wipe, whatever it still prints.
         static let reprintCeiling: Duration = .seconds(6)
         private var reprintExpectedFrom: ContinuousClock.Instant?
+        /// How long after a grid change a screen the agent emptied is not shown. agy answers a
+        /// resize by wiping its screen down to the prompt, and prints the transcript again
+        /// 0.2 to 1.6 s later (measured over `pane.stream`): in between, most of it is blank.
+        static let reprintWait: Duration = .milliseconds(2500)
+        private var gridChangedAt: ContinuousClock.Instant?
+        private var usedRowsBeforeResize = 0
+        private var reprintWaitTask: Task<Void, Never>?
         /// The agent is printing its transcript again. Followed in a hidden pane too: it may be
         /// shown in the middle of one.
         private var reprintRunning = false
@@ -3920,6 +3985,29 @@ struct LiveTerminalView: UIViewRepresentable {
         private var reprintQuietTask: Task<Void, Never>?
         /// The kept screen from the last launch is this presentation's picture, and goes with it.
         private var keptScreenCovers = false
+
+        /// The resize left less than half a screen where there was more: the rest is on its way.
+        private var awaitsReprint: Bool {
+            guard let view, let changed = gridChangedAt,
+                  ContinuousClock.now - changed < Self.reprintWait else { return false }
+            let terminal = view.getTerminal()
+            guard !terminal.isCurrentBufferAlternate else { return false }
+            let used = terminal.usedScreenRows()
+            return used * 2 < terminal.rows && (terminal.hasHistory || used * 2 < usedRowsBeforeResize)
+        }
+
+        /// Before the emulator takes a new grid. The reveal is looked at again when the wait ends.
+        private func noteGridWillChange(_ terminal: Terminal) {
+            // A second change before the reprint compares with the screen from before the first.
+            usedRowsBeforeResize = awaitsReprint
+                ? max(usedRowsBeforeResize, terminal.usedScreenRows()) : terminal.usedScreenRows()
+            gridChangedAt = .now
+            reprintWaitTask?.cancel()
+            reprintWaitTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: Self.reprintWait) } catch { return }
+                self?.evaluatePresentationReveal()
+            }
+        }
 
         /// The agent is about to wipe the scrollback: a reprint, when the pane was just shown or
         /// resized. The frame on screen is still the one from before it.
@@ -3992,12 +4080,15 @@ struct LiveTerminalView: UIViewRepresentable {
         /// A keyframe at another viewer's grid (a desktop's, taller and wider than this pane)
         /// shows the TOP of that screen here until this pane's own size is applied, and only
         /// then its newest rows. While that size is on its way, the previous frame, the last
-        /// launch's kept screen or a plain ground stays up instead, for at most the resize's own
-        /// ceiling. False when nothing covers it.
+        /// launch's kept screen or that keyframe's newest rows as text stay up instead, for at
+        /// most the resize's own ceiling and the wait for a reprint. False when nothing covers it.
         private func coverForeignGrid(cols: Int, rows: Int, previous: UIView?) -> Bool {
             guard foreground, !stopped, !sceneBackgrounded, !fitsStreamWidth, followsTail, let surface,
                   let desired = desiredTarget, desired.cols != cols || desired.rows != rows else { return false }
             presentationClosed = false
+            if previous == nil, !surface.isShowingKeptScreen, let terminal = view?.getTerminal() {
+                surface.showKeptScreen(terminal.newestRows(max(1, desired.rows)).joined(separator: "\n"), font: paneFont)
+            }
             keptScreenCovers = surface.isShowingKeptScreen
             beginResizePresentation(reason: .local, picture: previous ?? UIView(frame: surface.bounds))
             armPresentationDeadline(after: Self.resizeSettleDuration + Self.presentationDeadlineDuration)
