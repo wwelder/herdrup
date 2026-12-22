@@ -3752,8 +3752,8 @@ struct LiveTerminalView: UIViewRepresentable {
             presentationDeadlineTask?.cancel()
             presentationDeadlineReached = false
             // A reprint still landing is not cut short by a resize's own ceiling.
-            let delay = reprint.isRunning(at: Self.monotonicNow)
-                ? max(delay, .seconds(TerminalReprint.ceiling)) : delay
+            // Its ceiling counts from its wipe, however often this is armed again.
+            let delay = max(delay, .seconds(reprint.ceilingLeft(at: Self.monotonicNow)))
             let generation = presentationGeneration
             let target = targetGeneration
             presentationDeadlineTask = Task { @MainActor [weak self] in
@@ -3810,12 +3810,12 @@ struct LiveTerminalView: UIViewRepresentable {
             evaluatePresentationReveal()
         }
 
-        private func scheduleQuietReveal() {
+        private func scheduleQuietReveal(after delay: Duration = LiveTerminalView.Coordinator.presentationQuietDuration) {
             guard presentationActive else { return }
             presentationRevealTask?.cancel()
             let generation = presentationGeneration
             presentationRevealTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: Self.presentationQuietDuration) } catch { return }
+                do { try await Task.sleep(for: delay) } catch { return }
                 guard let self, self.presentationGeneration == generation else { return }
                 self.presentationRevealTask = nil
                 self.evaluatePresentationReveal()
@@ -3839,7 +3839,12 @@ struct LiveTerminalView: UIViewRepresentable {
             guard presentationGeometrySettled || presentationDeadlineReached else { return }
             // SwiftTerm ends a synchronized batch by itself after 1 s, so mid-reprint its "batch
             // over" is not the end. `reprintEnded`, the quiet check or the ceiling reveals it.
-            guard presentationDeadlineReached || !reprint.isRunning(at: Self.monotonicNow) else { return }
+            // Looked at again when it can be over: a pane shown just after the last output gets
+            // no more output to schedule that.
+            if !presentationDeadlineReached, let left = reprint.runsFor(at: Self.monotonicNow) {
+                scheduleQuietReveal(after: .seconds(left + 0.005))
+                return
+            }
             let terminal = view.getTerminal()
             guard !terminal.synchronizedOutputActive else { return }
             if !presentationDeadlineReached, presentationStartedOnNormalBuffer,
@@ -3947,7 +3952,7 @@ struct LiveTerminalView: UIViewRepresentable {
                 // half-finished screen.
                 presentationSyncEnded = false
                 lastCompleteDraw = nil
-                armPresentationDeadline(after: .seconds(TerminalReprint.ceiling))
+                armPresentationDeadline(after: Self.presentationDeadlineDuration)
                 return
             }
             // A burst still open is the resize's, which this reprint supersedes; and a closed
@@ -3958,7 +3963,7 @@ struct LiveTerminalView: UIViewRepresentable {
             // ground: the transcript must not be seen running past.
             let ground = backingDrawComplete && !view.isHidden ? nil : UIView(frame: surface.bounds)
             beginResizePresentation(reason: .server, picture: ground)
-            armPresentationDeadline(after: .seconds(TerminalReprint.ceiling))
+            armPresentationDeadline(after: Self.presentationDeadlineDuration)
             evaluateGeometrySettled()   // the grid is the stream's already; only the reprint is awaited
         }
 

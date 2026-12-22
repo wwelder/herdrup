@@ -75,4 +75,31 @@ final class TerminalReprintTrackingTests: XCTestCase {
         XCTAssertFalse(reprint.isRunning(at: 100.6))
         XCTAssertNil(reprint.read(Data(end.utf8), at: 100.7))
     }
+
+    func testABatchSetTogetherWithOtherModesCounts() {
+        var reprint = opened()
+        XCTAssertEqual(reprint.read(Data((wipe + "\u{1b}[?25;20").utf8), at: 100.5), .began)
+        XCTAssertNil(reprint.read(Data("26hrow".utf8), at: 100.6))
+        XCTAssertTrue(reprint.isRunning(at: 102))
+        XCTAssertNil(reprint.read(Data("\u{1b}[?25l\u{1b}[?12026l".utf8), at: 102), "other modes end nothing")
+        XCTAssertEqual(reprint.read(Data("\u{1b}[?2026;25l".utf8), at: 102.1), .ended)
+    }
+
+    func testABatchWhoseEndNeverCameDoesNotHoldALaterReprint() {
+        var reprint = opened()
+        XCTAssertNil(reprint.read(Data(begin.utf8), at: 100))
+        XCTAssertEqual(reprint.read(Data(wipe.utf8), at: 107), .began)
+        XCTAssertFalse(reprint.isRunning(at: 107.3))
+    }
+
+    func testItsTimesAreCountedFromItsWipeAndItsLastOutput() throws {
+        var reprint = opened()
+        XCTAssertEqual(reprint.ceilingLeft(at: 100), 0)
+        _ = reprint.read(Data(wipe.utf8), at: 101)
+        XCTAssertEqual(try XCTUnwrap(reprint.runsFor(at: 101.1)), 0.15, accuracy: 0.001)
+        reprint.opened(at: 101.1)
+        XCTAssertEqual(reprint.ceilingLeft(at: 101.1), 5.9, accuracy: 0.001, "showing it again adds nothing")
+        XCTAssertNil(reprint.runsFor(at: 101.3))
+        XCTAssertEqual(reprint.ceilingLeft(at: 101.3), 0)
+    }
 }

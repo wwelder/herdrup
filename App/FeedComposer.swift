@@ -84,43 +84,60 @@ struct FeedDraft {
 /// not the card above it.
 final class FeedDraftBox: ObservableObject {
     @Published var draft = FeedDraft()
+
+    /// An answer went: only what went is cleared. What was written or attached meanwhile stays.
+    func answered(typed: String, images: [FeedAttachment]) {
+        if draft.answer == typed { draft.answer = "" }
+        let sent = Set(images.map(\.id))
+        draft.answerImages.images.removeAll { sent.contains($0.id) }
+    }
 }
 
-/// Every card's draft, shared by its card in the timeline and its own page: a reply begun on
-/// one goes on in the other. Not observed: a keystroke redraws the bar that observes its
-/// draft, never the card above it (its markdown, history and images).
+/// Every waiting card's draft, shared by its card in the timeline and its own page: a reply
+/// begun on one goes on in the other. Not observed: a keystroke redraws the bar that observes
+/// its draft, never the card above it (its markdown, history and images).
 @MainActor
 final class FeedDrafts {
     static let shared = FeedDrafts()
 
-    /// A draft is for one card as it reads: its asking and its words. A card rewritten under
-    /// its id (no generation) is another question, and starts with an empty draft.
+    /// A draft is for one card as it reads, over one connection: a card rewritten under its id
+    /// (no generation) is another question, and a saved machine edited in place (its id stays)
+    /// is another machine. Both start with an empty draft.
     private struct Key: Hashable {
+        let connection: String?
         let asking: FeedAsking
         let shown: [[UInt8]]
-    }
-    private var boxes: [Key: FeedDraftBox] = [:]
 
-    /// The draft of this card as it reads now, alone: a message that is sent after the owner
-    /// paged on, or after the card was rewritten, clears the draft it was written in.
+        @MainActor init(_ entry: FeedEntry) {
+            connection = SavedHostsStore.shared.hosts.first { $0.id.uuidString == entry.machine }?.connectionKey
+            (asking, shown) = (entry.asking, entry.shown)
+        }
+    }
+    /// A draft whose card no longer waits is let go (`keep`): it lives on only in the page or
+    /// the send that still holds it.
+    private struct Held {
+        var kept: FeedDraftBox?
+        weak var box: FeedDraftBox?
+    }
+    private var boxes: [Key: Held] = [:]
+
+    /// The draft of this card as it reads now, alone.
     func box(_ entry: FeedEntry) -> FeedDraftBox {
-        let key = Key(asking: entry.asking, shown: entry.shown)
-        if let box = boxes[key] { return box }
+        let key = Key(entry)
+        if let box = boxes[key]?.box { return box }
         let box = FeedDraftBox()
-        boxes[key] = box
+        boxes[key] = Held(kept: box, box: box)
         return box
     }
 
-    /// The reply went: it is not offered again if the card comes back.
-    func answered(_ asking: FeedAsking) {
-        for (key, box) in boxes where key.asking == asking { box.draft.answer = "" }
-    }
-
-    /// Images that went with an answer are off its draft, whether or not the reader stays.
-    func delivered(_ images: Set<UUID>) {
-        for box in boxes.values where box.draft.answerImages.images.contains(where: { images.contains($0.id) }) {
-            box.draft.answerImages.images.removeAll { images.contains($0.id) }
+    /// The feed was read: only what still waits for the owner keeps its draft.
+    func keep(_ waiting: [FeedEntry]) {
+        guard !boxes.isEmpty else { return }
+        let live = Set(waiting.map(Key.init))
+        for (key, held) in boxes {
+            boxes[key]?.kept = live.contains(key) ? held.box : nil
         }
+        boxes = boxes.filter { $0.value.box != nil }
     }
 }
 

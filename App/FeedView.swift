@@ -44,6 +44,9 @@ final class FeedStore: ObservableObject {
         let text: String?
         /// Images the owner answers with.
         var images: [FeedAttachment] = []
+        /// The draft it was written in, and that draft's text as it was sent.
+        var draft: FeedDraftBox?
+        var typed = ""
         var id: String { entry.id }
     }
 
@@ -57,6 +60,7 @@ final class FeedStore: ObservableObject {
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
             threadCache = nil
+            FeedDrafts.shared.keep(entries.filter { $0.isPending() })
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -650,8 +654,11 @@ final class FeedStore: ObservableObject {
 
     /// The owner picked `action` (or sent `text`) on `entry`: asks the card's `confirm`
     /// question first, if it has one.
-    func choose(_ entry: FeedEntry, _ action: FeedAction?, text: String?, images: [FeedAttachment] = []) {
-        let choice = Choice(entry: entry, action: action, text: text, images: images)
+    func choose(_ entry: FeedEntry, _ action: FeedAction?, draft: FeedDraftBox) {
+        let typed = draft.draft.answer
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let choice = Choice(entry: entry, action: action, text: text.isEmpty ? nil : text,
+                            images: draft.draft.answerImages.images, draft: draft, typed: typed)
         if entry.confirm != nil {
             confirming = choice
         } else {
@@ -706,7 +713,8 @@ final class FeedStore: ObservableObject {
             sending.remove(asking)
         }
         guard entry.state != nil, let machine = entry.machine else {
-            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text, images: choice.images),
+            await sendAsBefore(Choice(entry: entry, action: choice.action, text: choice.text, images: choice.images,
+                                      draft: choice.draft, typed: choice.typed),
                                uploads: images, to: client)
             return
         }
@@ -748,7 +756,7 @@ final class FeedStore: ObservableObject {
         generation += 1
         unsettled[machine, default: []].append(Unsettled(asking: asking, id: entry.id, since: readingsBegun, answered: answered))
         if answered {
-            FeedDrafts.shared.answered(asking)
+            choice.draft?.answered(typed: choice.typed, images: choice.images)
             self.answered = Answered(asking: asking, next: nextPending(after: asking))
         }
         await load(fresh: true)
@@ -788,7 +796,7 @@ final class FeedStore: ObservableObject {
             badge()
             outputs[asking] = output
             setRead([entry], true)
-            FeedDrafts.shared.answered(asking)
+            choice.draft?.answered(typed: choice.typed, images: choice.images)
             answered = Answered(asking: asking, next: next)
         } catch let error as APIError {
             for image in uploads { await client.feedDiscardUpload(image.uploadID) }
@@ -1039,7 +1047,6 @@ final class FeedStore: ObservableObject {
     /// owner hears of any the machine did not keep (a herdr changed since the upload).
     private func answeredWith(_ images: [FeedAttachment], sent: [HerdrClient.FeedImageRef], kept: [FeedImage]?) async {
         guard !images.isEmpty else { return }
-        FeedDrafts.shared.delivered(Set(images.map(\.id)))
         await FeedImageLoader.keep(images.map(\.data))
         if (kept?.count ?? 0) < sent.count {
             failure = Failure(title: "Answered without images",
@@ -1857,7 +1864,11 @@ private struct FeedAskCard: View {
                     .accessibilityIdentifier("feed-previous-round")
             }
             FeedImagesRow(entry: entry)
-            FeedCardAnswer(entry: entry, box: FeedDrafts.shared.box(entry), sending: sending)
+            let draft = FeedDrafts.shared.box(entry)
+            // Another question under the same thread is another field: what is being typed for
+            // this one never goes on into it.
+            FeedCardAnswer(entry: entry, box: draft, sending: sending)
+                .id(ObjectIdentifier(draft))
                 .padding(.top, 6)
         }
         .padding(14)
@@ -1879,14 +1890,12 @@ private struct FeedCardAnswer: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        let note = box.draft.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = box.draft.answerImages
-        let busy = sending || !images.ready
+        let busy = sending || !box.draft.answerImages.ready
         VStack(alignment: .leading, spacing: 10) {
             if !entry.actions.isEmpty {
                 FeedActionButtons(entry: entry, sending: busy, onChoose: { action in
                     typing = false
-                    FeedStore.shared.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
+                    FeedStore.shared.choose(entry, action, draft: box)
                 })
             }
             FeedAttachmentStrip(images: $box.draft.answerImages.images)
@@ -1919,7 +1928,7 @@ private struct FeedReplyRow: View {
                 .accessibilityIdentifier(identifier)
             Button {
                 typing.wrappedValue = false
-                FeedStore.shared.choose(entry, nil, text: note, images: box.draft.answerImages.images)
+                FeedStore.shared.choose(entry, nil, draft: box)
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 16, weight: .bold))
@@ -2260,8 +2269,17 @@ struct FeedReaderView: View {
     /// The card's page's height above the keyboard: the answer bar takes at most part of it.
     @State private var readerHeight: CGFloat = 0
 
+    /// The drafts of the cards this page has shown, kept while it is open: also those of cards
+    /// that no longer wait, whose discussion goes on.
+    @State private var drafts = Drafts()
+    private final class Drafts { var boxes: [ObjectIdentifier: FeedDraftBox] = [:] }
+
     /// The card's draft: its reply and its message to its agent.
-    private func draft(_ entry: FeedEntry) -> FeedDraftBox { FeedDrafts.shared.box(entry) }
+    private func draft(_ entry: FeedEntry) -> FeedDraftBox {
+        let box = FeedDrafts.shared.box(entry)
+        drafts.boxes[ObjectIdentifier(box)] = box
+        return box
+    }
 
     init(page: FeedPage) {
         _pinned = State(initialValue: page.asking)
@@ -2343,7 +2361,7 @@ struct FeedReaderView: View {
                         HeightCap(cap: readerHeight > 0 ? readerHeight * 0.6 : .infinity) { answerBar(entry) }
                     } else if pinned != nil, store.takesDiscussion(entry) {
                         // Never hidden on a card that takes no answer: follow up on any of them.
-                        FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
+                        FeedDiscussBar(entry: entry, box: draft(entry)).id(ObjectIdentifier(draft(entry)))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .conversationColumn(cap: Self.compactWidth)
@@ -2541,9 +2559,9 @@ struct FeedReaderView: View {
                 .accessibilityIdentifier("feed-mode")
             }
             if discussing && discusses {
-                FeedDiscussBar(entry: entry, box: draft(entry)).id(entry.asking)
+                FeedDiscussBar(entry: entry, box: draft(entry)).id(ObjectIdentifier(draft(entry)))
             } else {
-                FeedDecideBar(entry: entry, box: draft(entry), ask: ask).id(entry.asking)
+                FeedDecideBar(entry: entry, box: draft(entry), ask: ask).id(ObjectIdentifier(draft(entry)))
             }
         }
         .padding(.horizontal, 16)
@@ -2579,10 +2597,8 @@ private struct FeedDecideBar: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        let note = box.draft.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = box.draft.answerImages
         // Nothing is answered while an image is still loading.
-        let sending = store.sending.contains(entry.asking) || !images.ready
+        let sending = store.sending.contains(entry.asking) || !box.draft.answerImages.ready
         FeedAttachmentStrip(images: $box.draft.answerImages.images)
         HStack(alignment: .bottom, spacing: 8) {
             // Images go with an answer where the card's herdr keeps the owner's messages.
@@ -2594,7 +2610,7 @@ private struct FeedDecideBar: View {
         if !entry.actions.isEmpty || ask != nil {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
-                store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
+                store.choose(entry, action, draft: box)
             }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
         } else if sending {
             ProgressView().controlSize(.small).tint(Palette.textDim)

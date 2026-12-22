@@ -20,14 +20,12 @@ public struct TerminalReprint: Sendable {
     private var openedAt: TimeInterval?
     private var startedAt: TimeInterval?
     private var lastDataAt: TimeInterval = 0
-    /// Inside a DEC 2026 batch, as the bytes say.
-    private var inBatch = false
-    /// The previous chunk's last bytes: a sequence can be split across two chunks.
-    private var carry: [UInt8] = []
-
-    private static let wipe = Array("\u{1b}[3J".utf8)
-    private static let batchBegin = Array("\u{1b}[?2026h".utf8)
-    private static let batchEnd = Array("\u{1b}[?2026l".utf8)
+    /// Since when the output is inside a DEC 2026 batch, as the bytes say.
+    private var batchAt: TimeInterval?
+    /// Where the bytes read so far stand: a sequence can be split across two chunks.
+    private enum Scan { case text, escape, sequence }
+    private var scan = Scan.text
+    private var parameters: [UInt8] = []
 
     public enum Change: Sendable, Equatable { case began, ended }
 
@@ -39,13 +37,25 @@ public struct TerminalReprint: Sendable {
     /// A keyframe replaced the screen: whatever was being printed is in it.
     public mutating func reset() {
         startedAt = nil
-        inBatch = false
-        carry = []
+        batchAt = nil
+        scan = .text
+        parameters = []
     }
 
-    public func isRunning(at now: TimeInterval) -> Bool {
-        guard let startedAt, now - startedAt < Self.ceiling else { return false }
-        return inBatch || now - lastDataAt < Self.quiet
+    public func isRunning(at now: TimeInterval) -> Bool { runsFor(at: now) != nil }
+
+    /// How long it goes on counting as running if no more output comes; nil when it is over.
+    public func runsFor(at now: TimeInterval) -> TimeInterval? {
+        guard let startedAt else { return nil }
+        let ceiling = startedAt + Self.ceiling
+        let end = batchAt == nil ? min(ceiling, lastDataAt + Self.quiet) : ceiling
+        return end > now ? end - now : nil
+    }
+
+    /// What is left of a running reprint's ceiling, counted from its wipe; 0 when none runs.
+    public func ceilingLeft(at now: TimeInterval) -> TimeInterval {
+        guard let startedAt, isRunning(at: now) else { return 0 }
+        return max(0, startedAt + Self.ceiling - now)
     }
 
     /// Reads one chunk, before it is fed. `.began`: a reprint starts in it (also one that ends
@@ -53,31 +63,60 @@ public struct TerminalReprint: Sendable {
     public mutating func read(_ data: Data, at now: TimeInterval) -> Change? {
         // Nothing went on long enough: what comes now is not part of the last reprint.
         if startedAt != nil, !isRunning(at: now) { startedAt = nil }
+        // A batch whose end never came.
+        if let batchAt, now - batchAt >= Self.ceiling { self.batchAt = nil }
         lastDataAt = now
-        let bytes = carry + data
-        let fresh = carry.count          // a sequence that ends before this was read already
         var change: Change?
-        var index = 0
-        while let escape = bytes[index...].firstIndex(of: 0x1B) {
-            let rest = bytes[escape...]
-            func isNew(_ sequence: [UInt8]) -> Bool {
-                escape + sequence.count > fresh && rest.starts(with: sequence)
-            }
-            if isNew(Self.batchBegin) {
-                inBatch = true
-            } else if isNew(Self.batchEnd) {
-                inBatch = false
-                if startedAt != nil {
-                    startedAt = nil
-                    if change != .began { change = .ended }
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            for byte in bytes {
+                switch (scan, byte) {
+                case (_, 0x1B):
+                    scan = .escape
+                case (.text, _):
+                    break
+                case (.escape, 0x5B):   // [
+                    scan = .sequence
+                    parameters.removeAll(keepingCapacity: true)
+                case (.sequence, 0x20...0x3F) where parameters.count < 64:
+                    parameters.append(byte)
+                case (.sequence, 0x40...0x7E):
+                    scan = .text
+                    switch finished(byte, at: now) {
+                    case .began?: change = .began
+                    case .ended? where change == nil: change = .ended
+                    default: break
+                    }
+                default:
+                    scan = .text
                 }
-            } else if isNew(Self.wipe), let openedAt, now - openedAt < Self.window {
-                if startedAt == nil { change = .began }
-                startedAt = startedAt ?? now
             }
-            index = escape + 1
         }
-        carry = Array(bytes.suffix(Self.batchBegin.count - 1))
         return change
+    }
+
+    /// One whole control sequence, `parameters` and its final byte.
+    private mutating func finished(_ final: UInt8, at now: TimeInterval) -> Change? {
+        switch final {
+        case UInt8(ascii: "h") where setsBatchMode:
+            batchAt = now
+        case UInt8(ascii: "l") where setsBatchMode:
+            batchAt = nil
+            guard startedAt != nil else { return nil }
+            startedAt = nil
+            return .ended
+        case UInt8(ascii: "J") where parameters == [UInt8(ascii: "3")]:
+            guard startedAt == nil, let openedAt, now - openedAt < Self.window else { return nil }
+            startedAt = now
+            return .began
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// A private-mode list that names 2026, alone or with other modes (`?25;2026`).
+    private var setsBatchMode: Bool {
+        parameters.first == UInt8(ascii: "?")
+            && parameters.dropFirst().split(separator: UInt8(ascii: ";")).contains { $0.elementsEqual("2026".utf8) }
     }
 }
