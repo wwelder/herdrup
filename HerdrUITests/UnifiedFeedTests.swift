@@ -39,6 +39,11 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertFalse(element(app, "feed-ask-mock-machine|fleet/q-release/ans-1").exists)
         XCTAssertTrue(labelled(app, "你回答「批准").exists,
                       "the previous round's line is not on the card")
+        // A card that offers only choices (no `input`) has its buttons and a text field.
+        XCTAssertTrue(app.buttons["批准"].firstMatch.exists, "the card's buttons are gone")
+        XCTAssertTrue(app.descendants(matching: .any)
+            .matching(NSPredicate(format: "placeholderValue == %@", "输入回复或补充说明…")).firstMatch.exists,
+                      "a card with only choices has no text field")
         // The Board is gone from the tab bar and the sidebar alike.
         XCTAssertFalse(app.buttons["Board"].exists, "a Board tab is still there")
         XCTAssertFalse(app.staticTexts["Board"].exists, "a Board section is still there")

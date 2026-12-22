@@ -65,7 +65,7 @@ struct FeedAttached {
     var ready: Bool { loading == 0 }
 }
 
-/// What the owner is writing about one card as it reads now (`FeedReaderView.DraftKey`), so
+/// What the owner is writing about one card as it reads now (`FeedDrafts.Key`), so
 /// that paging, switching between deciding and discussing, or a card rewritten under its id
 /// never moves it to another question.
 struct FeedDraft {
@@ -84,6 +84,44 @@ struct FeedDraft {
 /// not the card above it.
 final class FeedDraftBox: ObservableObject {
     @Published var draft = FeedDraft()
+}
+
+/// Every card's draft, shared by its card in the timeline and its own page: a reply begun on
+/// one goes on in the other. Not observed: a keystroke redraws the bar that observes its
+/// draft, never the card above it (its markdown, history and images).
+@MainActor
+final class FeedDrafts {
+    static let shared = FeedDrafts()
+
+    /// A draft is for one card as it reads: its asking and its words. A card rewritten under
+    /// its id (no generation) is another question, and starts with an empty draft.
+    private struct Key: Hashable {
+        let asking: FeedAsking
+        let shown: [[UInt8]]
+    }
+    private var boxes: [Key: FeedDraftBox] = [:]
+
+    /// The draft of this card as it reads now, alone: a message that is sent after the owner
+    /// paged on, or after the card was rewritten, clears the draft it was written in.
+    func box(_ entry: FeedEntry) -> FeedDraftBox {
+        let key = Key(asking: entry.asking, shown: entry.shown)
+        if let box = boxes[key] { return box }
+        let box = FeedDraftBox()
+        boxes[key] = box
+        return box
+    }
+
+    /// The reply went: it is not offered again if the card comes back.
+    func answered(_ asking: FeedAsking) {
+        for (key, box) in boxes where key.asking == asking { box.draft.answer = "" }
+    }
+
+    /// Images that went with an answer are off its draft, whether or not the reader stays.
+    func delivered(_ images: Set<UUID>) {
+        for box in boxes.values where box.draft.answerImages.images.contains(where: { images.contains($0.id) }) {
+            box.draft.answerImages.images.removeAll { images.contains($0.id) }
+        }
+    }
 }
 
 /// The thumbnails of what is attached, each with a remove button.

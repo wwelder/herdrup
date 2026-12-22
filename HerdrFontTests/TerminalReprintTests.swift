@@ -36,6 +36,59 @@ final class TerminalReprintTests: XCTestCase {
         XCTAssertTrue(screen(view).contains("REPRINT row 299"), "the newest output is on screen")
     }
 
+    /// SwiftTerm ends a batch by itself after 1 s; the cover used to come off then, with most of
+    /// a long transcript still to run past.
+    func testAReprintLongerThanSwiftTermsBatchLimitStaysCoveredToItsEnd() async throws {
+        let (pane, view, surface, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+
+        pane.data("\u{1b}[2J\u{1b}[3J\u{1b}[H\u{1b}[?2026h")
+        try await waitUntil("the wipe put the frame on screen over the terminal") { surface.isCovered }
+        for part in 0..<16 {
+            pane.data(reprintRows(part * 20..<part * 20 + 20))
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertTrue(surface.isCovered, "the transcript was seen scrolling past at part \(part)")
+        }
+        pane.data("> composer\u{1b}[?2026l")
+        try await waitUntil("the end of the reprint took the cover off", timeout: 2) { !surface.isCovered }
+        XCTAssertTrue(atTail(view), "revealed at the tail")
+        XCTAssertTrue(screen(view).contains("REPRINT row 319"), "the newest output is on screen")
+    }
+
+    /// The keyframe is laid out for another screen: it is not shown until this pane's size is in.
+    func testAPaneOpensCoveredUntilItsOwnSizeIsApplied() async throws {
+        let (_, view, surface, coordinator, window) = mount()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+        try await waitUntil("the keyframe was seeded") { self.screen(view).contains("SCREEN row 23") }
+        XCTAssertTrue(surface.isCovered, "the other screen's grid showed")
+        try await waitUntil("the opening cover came off", timeout: 3) { !surface.isCovered }
+        XCTAssertTrue(atTail(view), "the pane opens at its tail")
+    }
+
+    /// Switching away and back: a pane that follows its tail is at the tail in the very pass
+    /// that shows it, and one the reader scrolled up stays where they left it.
+    func testSwitchingBackKeepsTheTailAndTheReadersPlace() async throws {
+        let (pane, view, _, coordinator, window) = try await openResizedPane()
+        defer { coordinator.stop(dismantling: true); window.isHidden = true }
+
+        coordinator.setForeground(false)
+        pane.data((0..<50).map { "\r\nHIDDEN row \($0)" }.joined())
+        try await waitUntil("output grew while the pane was hidden") { screen(view).contains("HIDDEN row 49") }
+        coordinator.setForeground(true)
+        XCTAssertTrue(atTail(view), "the pane was shown away from its tail")
+
+        view.scrollTo(row: 5)
+        try await waitUntil("the reader scrolled up") { !atTail(view) }
+        let place = view.getTerminal().buffer.yDisp
+        coordinator.setForeground(false)
+        coordinator.setForeground(true)
+        let height = view.contentSize.height
+        pane.data("\r\nLATER row")
+        try await waitUntil("more output came") { view.contentSize.height > height }
+        XCTAssertEqual(view.getTerminal().buffer.yDisp, place, "the reader was moved")
+        XCTAssertFalse(atTail(view))
+    }
+
     func testAReaderScrolledIntoHistoryIsNotCoveredOrMoved() async throws {
         let (pane, view, surface, coordinator, window) = try await openResizedPane()
         defer { coordinator.stop(dismantling: true); window.isHidden = true }
@@ -56,6 +109,24 @@ final class TerminalReprintTests: XCTestCase {
     /// with that resize's cover off again: the state a reprint ~0.5 s later finds.
     private func openResizedPane() async throws -> (ScriptedPane, LiveTerminalView.ReadOnlyTerminalView,
                                                     LiveTerminalView.TerminalSurfaceView, Coordinator, UIWindow) {
+        let (pane, view, surface, coordinator, window) = mount()
+
+        try await waitUntil("the keyframe was seeded") { self.screen(view).contains("SCREEN row 23") }
+        // Let the mount's own size claim settle and any cover it raised come off.
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try await waitUntil("the mount's cover came off") { !surface.isCovered }
+
+        pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":60,"rows":24}"#)
+        pane.data("\u{1b}[?2026h\u{1b}[23A\u{1b}[J"
+            + (0..<23).map { "REDRAW row \($0)" }.joined(separator: "\r\n") + "\u{1b}[?2026l")
+        try await waitUntil("the agent's quick redraw landed") { self.screen(view).contains("REDRAW row 22") }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        try await waitUntil("the resize's cover came off") { !surface.isCovered }
+        return (pane, view, surface, coordinator, window)
+    }
+
+    private func mount() -> (ScriptedPane, LiveTerminalView.ReadOnlyTerminalView,
+                             LiveTerminalView.TerminalSurfaceView, Coordinator, UIWindow) {
         let transport = ScriptedTransport()
         let coordinator = Coordinator(client: .init(transport: transport), paneID: "w1:p1", geometryKey: "w1:p1")
         let view = LiveTerminalView.ReadOnlyTerminalView(
@@ -68,18 +139,10 @@ final class TerminalReprintTests: XCTestCase {
         window.addSubview(surface)
         window.isHidden = false
         coordinator.attach(surface)
-
-        try await waitUntil("the keyframe was seeded") { self.screen(view).contains("SCREEN row 23") }
-        // Let the mount's own size claim settle and any cover it raised come off.
-        try await Task.sleep(nanoseconds: 1_500_000_000)
-        try await waitUntil("the mount's cover came off") { !surface.isCovered }
-
-        transport.pane.send(#"{"stream":"pane.bytes","frame":"resize","seq":1,"epoch":7,"cols":60,"rows":24}"#)
-        transport.pane.data("\u{1b}[?2026h\u{1b}[23A\u{1b}[J"
-            + (0..<23).map { "REDRAW row \($0)" }.joined(separator: "\r\n") + "\u{1b}[?2026l")
-        try await waitUntil("the agent's quick redraw landed") { self.screen(view).contains("REDRAW row 22") }
-        try await Task.sleep(nanoseconds: 400_000_000)
-        try await waitUntil("the resize's cover came off") { !surface.isCovered }
+        // The pane's own fit is known before the stream answers, as in the app.
+        surface.setNeedsLayout()
+        surface.layoutIfNeeded()
+        view.layoutIfNeeded()
         return (transport.pane, view, surface, coordinator, window)
     }
 

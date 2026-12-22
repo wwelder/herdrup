@@ -2712,21 +2712,23 @@ struct LiveTerminalView: UIViewRepresentable {
             if f {
                 hiddenReleaseTask?.cancel()     // back inside the grace: keep the claim
                 hiddenReleaseTask = nil
-                Task { @MainActor [weak self] in
-                    // Re-fronting a keep-mounted pane whose geometry changed while hidden can
-                    // leave the scroller and the cursor reconciled against the wrong metrics.
-                    // Committing the CURRENT stream-applied grid (a same-size commit: no core
-                    // reflow) reconciles them and queues one safe repaint - unlike the old
-                    // unconditional full repaint, it cannot paint a grid the stream has not
-                    // applied yet.
-                    guard let self, let view = self.view, self.foreground, !self.stopped else { return }
+                if !sceneBackgrounded { reclaimGeometry() }
+                // Re-fronting a keep-mounted pane whose geometry changed while hidden can
+                // leave the scroller and the cursor reconciled against the wrong metrics.
+                // Committing the CURRENT stream-applied grid (a same-size commit: no core
+                // reflow) reconciles them and queues one safe repaint - unlike a full repaint,
+                // it cannot paint a grid the stream has not applied yet. In THIS pass, the one
+                // that shows the pane: a turn later the pane was seen moving to its tail. After
+                // the re-claim, so a proposal it makes is tracked under `relockPending`.
+                if let view {
                     let terminal = view.getTerminal()
-                    let grid = self.streamAppliedGeometry ?? (cols: terminal.cols, rows: terminal.rows)
+                    let grid = streamAppliedGeometry ?? (cols: terminal.cols, rows: terminal.rows)
                     view.applyTerminalSize(cols: grid.cols, rows: grid.rows)
                 }
-                // Enqueued after the repaint, as before: a proposal that repaint makes is tracked
-                // under `relockPending` and the re-lock then drives toward it.
-                if !sceneBackgrounded { reclaimGeometry() }
+                // The agent may answer the re-claimed size with a reprint, or be in one already.
+                let now = Self.monotonicNow
+                reprint.opened(at: now)
+                if reprint.isRunning(at: now) { coverReprint() }
                 // Back inside the park grace: the stream never stopped. Past it: re-seed.
                 parkTask?.cancel()
                 parkTask = nil
@@ -3152,12 +3154,17 @@ struct LiveTerminalView: UIViewRepresentable {
                         // sim grid, is the actual proof that history survives.
                         applyScrollbackRing(Self.scrollbackCap, in: view)
                     }
+                    // The frame on screen, before this keyframe replaces it: it stays up while the
+                    // keyframe is laid out for another screen (`coverForeignGrid`).
+                    let previous = followsTail && backingDrawComplete ? surface?.captureTerminalFrame() : nil
                     // Size the grid to the reset's geometry FIRST (was previously between clear+seed),
                     // so nothing later in THIS reset can truncate freshly-fed history.
                     applyStreamGeometry(cols: cols, rows: rows, in: view)
                     // A keyframe replaces the screen: whatever a pending resize was waiting
                     // to reveal describes a screen that no longer exists.
                     discardPresentationReadiness()
+                    reprint.reset()
+                    reprint.opened(at: Self.monotonicNow)
                     // Paging restarts from this keyframe: its cursor names the row above the
                     // history it carries, and nothing else here can be paged.
                     adoptHistoryCursor(history == nil ? nil : resetCursor)
@@ -3221,19 +3228,23 @@ struct LiveTerminalView: UIViewRepresentable {
                     screenKeeper.seedFed()
                     // Only now: the history wait above can take seconds on a slow link, and
                     // the kept screen must cover the empty terminal for all of them.
-                    surface?.removeKeptScreen()   // the live screen replaces last launch's
+                    if !coverForeignGrid(cols: cols, rows: rows, previous: previous) {
+                        surface?.removeKeptScreen()   // the live screen replaces last launch's
+                    }
                     prediction.reset()   // a keyframe replaced the screen the guesses stood on
                     noteStreamData()
                     publishTopRowProbe()
                 case .data(_, _, let data):
                     // Before the bytes land, so the cover is the frame from before the wipe.
-                    if startsReprint(data) { coverReprint() }
+                    let reprintChange = reprint.read(data, at: Self.monotonicNow)
+                    if reprintChange == .began { coverReprint() }
                     noteStreamData()
                     // Typing-latency diagnostics: only the pane being typed into can echo.
                     if foreground, !data.isEmpty { TypingLatencyRecorder.shared.outputArrived() }
                     if !data.isEmpty { feedFiltered(data, into: view) }
                     // Instant typing checks its guesses against the screen this frame made.
                     if foreground, !data.isEmpty { prediction.outputArrived() }
+                    if reprintChange == .ended { reprintEnded() }
                     publishTopRowProbe()   // a repaint (after a resize, say) moves the top row too
                 case .resize(_, _, let cols, let rows):
                     applyStreamGeometry(cols: cols, rows: rows, in: view)
@@ -3320,7 +3331,7 @@ struct LiveTerminalView: UIViewRepresentable {
             if changed {
                 resizeCount += 1
                 prediction.reset()
-                lastStreamResizeAt = .now
+                reprint.opened(at: Self.monotonicNow)
             }
             // A wider grid widens every row, so the same ring costs more, and rows count
             // against the budget too: the ring is re-budgeted for the new grid IN THE SAME
@@ -3670,7 +3681,8 @@ struct LiveTerminalView: UIViewRepresentable {
                              alternate: view.getTerminal().isCurrentBufferAlternate)
         }
 
-        private func beginResizePresentation(reason: PresentationReason) {
+        /// `picture`: what to hold instead of the frame on screen now.
+        private func beginResizePresentation(reason: PresentationReason, picture: UIView? = nil) {
             // Following the stream: a local presentation would never settle.
             guard !stopped, foreground, !fitsStreamWidth || reason == .server else { return }
             if presentationActive {
@@ -3727,7 +3739,7 @@ struct LiveTerminalView: UIViewRepresentable {
             tailPublishHeld = true
             if anchorsLive {
                 surface?.beginLiveAnchor()
-            } else if let surface, let image = hostInputFrame
+            } else if let surface, let image = picture ?? hostInputFrame
                 ?? ((backingDrawComplete || reason == .keyboard)
                     ? surface.captureTerminalFrame() : nil) {
                 surface.installCover(image)
@@ -3739,6 +3751,9 @@ struct LiveTerminalView: UIViewRepresentable {
             guard presentationActive else { return }
             presentationDeadlineTask?.cancel()
             presentationDeadlineReached = false
+            // A reprint still landing is not cut short by a resize's own ceiling.
+            let delay = reprint.isRunning(at: Self.monotonicNow)
+                ? max(delay, .seconds(TerminalReprint.ceiling)) : delay
             let generation = presentationGeneration
             let target = targetGeneration
             presentationDeadlineTask = Task { @MainActor [weak self] in
@@ -3822,6 +3837,9 @@ struct LiveTerminalView: UIViewRepresentable {
             // worse than the reflow it was hiding.
             guard !keyboardSweepActive || presentationDeadlineReached else { return }
             guard presentationGeometrySettled || presentationDeadlineReached else { return }
+            // SwiftTerm ends a synchronized batch by itself after 1 s, so mid-reprint its "batch
+            // over" is not the end. `reprintEnded`, the quiet check or the ceiling reveals it.
+            guard presentationDeadlineReached || !reprint.isRunning(at: Self.monotonicNow) else { return }
             let terminal = view.getTerminal()
             guard !terminal.synchronizedOutputActive else { return }
             if !presentationDeadlineReached, presentationStartedOnNormalBuffer,
@@ -3839,6 +3857,8 @@ struct LiveTerminalView: UIViewRepresentable {
                 // in both iPhone passes. At the deadline the safer failure mode is one
                 // exposed reflow, never an unbounded freeze.
                 finishPresentation()
+            } else if view.isHidden {
+                finishPresentation()   // under Chat nothing is drawn, or seen, until it is shown
             } else if let draw = lastCompleteDraw, draw == currentDrawToken() {
                 finishPresentation()
             } else if !pendingSafeRepaint {
@@ -3861,6 +3881,10 @@ struct LiveTerminalView: UIViewRepresentable {
             presentationClosed = true
             tailPublishHeld = false
             surface?.removeCover()
+            if keptScreenCovers {
+                keptScreenCovers = false
+                surface?.removeKeptScreen()
+            }
             if !keepingAnchor { surface?.endLiveAnchor() }
             if wasActive, !stopped, let view {
                 let maxOffset = max(0, view.contentSize.height - view.bounds.height)
@@ -3868,45 +3892,83 @@ struct LiveTerminalView: UIViewRepresentable {
             }
         }
 
-        // MARK: transcript reprint after a resize
+        // MARK: opening at the tail
         //
-        // Some agents answer a SIGWINCH twice: a quick redraw at the new size, then, ~0.5 s
-        // later, `ESC[2J ESC[3J ESC[H` and their WHOLE transcript printed again from its first
-        // line (agy does). The resize's cover is long gone by then (the quick redraw ended its
-        // batch), so without one of its own the reader watches the transcript scroll from the
-        // top down to the tail every time the pane is opened at a new width.
+        // A pane that is shown must be seen at its newest output and nowhere else. Two things
+        // showed the way there: the keyframe laid out for another screen (`coverForeignGrid`),
+        // and the agent's reprint of its whole transcript once the pane has this screen's size
+        // (`coverReprint`). Both keep a still picture up until the tail is ready under it. A
+        // reader scrolled into history is neither covered nor moved.
 
-        /// How long after the stream's grid last changed an `ESC[3J` counts as that reflow.
-        /// A wipe outside it (a shell's `clear`) shows at once, as it always did.
-        static let reprintWindow: Duration = .seconds(2)
-        private var lastStreamResizeAt: ContinuousClock.Instant?
-        /// The previous chunk's last bytes, so an `ESC[3J` split across two chunks is seen.
-        private var reprintScanCarry: [UInt8] = []
-        private static let eraseScrollback: [UInt8] = [0x1B, 0x5B, 0x33, 0x4A]   // ESC [ 3 J
+        /// See `TerminalReprint`. Read for a hidden pane too: it may be shown in the middle.
+        private var reprint = TerminalReprint()
+        /// The kept screen from the last launch is this presentation's picture, and goes with it.
+        private var keptScreenCovers = false
 
-        /// Whether `data` wipes the scrollback soon after a resize: a reprint is starting.
-        private func startsReprint(_ data: Data) -> Bool {
-            let keep = Self.eraseScrollback.count - 1
-            defer { reprintScanCarry = Array((reprintScanCarry + data.suffix(keep)).suffix(keep)) }
-            guard let resized = lastStreamResizeAt,
-                  ContinuousClock.now - resized < Self.reprintWindow else { return false }
-            return (reprintScanCarry + data).firstRange(of: Self.eraseScrollback) != nil
+        private static let clockStart = ContinuousClock.now
+        private static var monotonicNow: TimeInterval {
+            let elapsed = clockStart.duration(to: .now).components
+            return TimeInterval(elapsed.seconds) + TimeInterval(elapsed.attoseconds) / 1e18
         }
 
-        /// Holds the frame on screen over the reprint, exactly like a server resize: it comes
-        /// off when the reprint's synchronized batch ends (or its output goes quiet), at the
-        /// tail, or at the presentation deadline. Only for a reader at the tail of the normal
-        /// screen; one scrolled into history is left where the agent puts them, never moved.
+        /// Whether the terminal follows its newest output: the emulator's own row, not the pixel
+        /// offset, which rests short of the end while the grid is taller than the pane.
+        private var followsTail: Bool {
+            guard let view, view.cellSize.height > 0 else { return true }
+            let terminal = view.getTerminal()
+            if terminal.isCurrentBufferAlternate { return true }
+            let lines = Int((view.contentSize.height / view.cellSize.height).rounded())
+            return terminal.buffer.yDisp >= lines - terminal.rows
+        }
+
+        /// A keyframe at another viewer's grid (a desktop's, taller and wider than this pane)
+        /// shows the TOP of that screen here until this pane's own size is applied, and only
+        /// then its newest rows. While that size is on its way, the previous frame, the last
+        /// launch's kept screen or a plain ground stays up instead, for at most the resize's own
+        /// ceiling. False when nothing covers it.
+        private func coverForeignGrid(cols: Int, rows: Int, previous: UIView?) -> Bool {
+            guard foreground, !stopped, !sceneBackgrounded, !fitsStreamWidth, followsTail, let surface,
+                  let desired = desiredTarget, desired.cols != cols || desired.rows != rows else { return false }
+            presentationClosed = false
+            keptScreenCovers = surface.isShowingKeptScreen
+            beginResizePresentation(reason: .local, picture: previous ?? UIView(frame: surface.bounds))
+            armPresentationDeadline(after: Self.resizeSettleDuration + Self.presentationDeadlineDuration)
+            evaluateGeometrySettled()
+            return true
+        }
+
+        /// Holds the frame on screen over a reprint until it has landed, at the tail, or at
+        /// `TerminalReprint.ceiling`. A touch or a key takes it off, as any cover.
         private func coverReprint() {
-            guard foreground, let view, !view.getTerminal().isCurrentBufferAlternate,
-                  view.contentOffset.y >= view.contentSize.height - view.bounds.height
-                      - CGFloat(max(cellPixels().height, 2)) / 2 else { return }
+            guard foreground, let view, let surface, !view.getTerminal().isCurrentBufferAlternate,
+                  followsTail else { return }
+            if presentationActive, surface.isCovered {
+                // The resize's picture is up still, and is the one to keep: under it is the
+                // half-finished screen.
+                presentationSyncEnded = false
+                lastCompleteDraw = nil
+                armPresentationDeadline(after: .seconds(TerminalReprint.ceiling))
+                return
+            }
             // A burst still open is the resize's, which this reprint supersedes; and a closed
             // one does not make the reprint a late marker of it, so it may retain a frame.
             if presentationActive { finishPresentation(keepingAnchor: true) }
             presentationClosed = false
-            beginResizePresentation(reason: .server)
+            // With nothing whole on screen to keep (not painted yet, or under Chat), a plain
+            // ground: the transcript must not be seen running past.
+            let ground = backingDrawComplete && !view.isHidden ? nil : UIView(frame: surface.bounds)
+            beginResizePresentation(reason: .server, picture: ground)
+            armPresentationDeadline(after: .seconds(TerminalReprint.ceiling))
             evaluateGeometrySettled()   // the grid is the stream's already; only the reprint is awaited
+        }
+
+        /// The reprint's last bytes are in the emulator: reveal with the paint that shows them.
+        private func reprintEnded() {
+            guard presentationActive else { return }
+            presentationSyncEnded = true
+            // A size still unconfirmed gets a resize's ceiling from here, not the reprint's.
+            armPresentationDeadline(after: Self.presentationDeadlineDuration)
+            evaluatePresentationReveal()
         }
 
         private func discardPresentationReadiness() {

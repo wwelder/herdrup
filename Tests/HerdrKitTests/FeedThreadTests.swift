@@ -128,6 +128,41 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertEqual(order(blocked), ["new", "old"])
     }
 
+    func testEveryCardThatAsksTakesTheOwnersWords() throws {
+        let choice = try FeedCards.entry(file("c", #"{"title":"c","actions":[{"id":"a","label":"A"},{"id":"b","label":"B"}]}"#, state: .unanswered))
+        XCTAssertNil(choice.input)
+        XCTAssertEqual(choice.replyPlaceholder, "输入回复或补充说明…")
+        XCTAssertFalse(choice.isAckOnly)
+        // A 知道了 card keeps its button and has the field too.
+        let ack = try FeedCards.entry(file("k", #"{"title":"k","actions":[{"id":"ack","label":"知道了"}]}"#, state: .unanswered))
+        XCTAssertEqual(ack.actions.map(\.label), ["知道了"])
+        XCTAssertNotNil(ack.replyPlaceholder)
+        XCTAssertTrue(ack.isAckOnly)
+        // The card's own placeholder, unless it is blank.
+        XCTAssertEqual(try FeedCards.entry(file("i", #"{"title":"i","input":"Why?"}"#)).replyPlaceholder, "Why?")
+        XCTAssertEqual(try FeedCards.entry(file("e", #"{"title":"e","input":" "}"#)).replyPlaceholder, "输入回复或补充说明…")
+        // A card that asks nothing takes no answer.
+        XCTAssertNil(try FeedCards.entry(file("n", #"{"title":"n","work":{"state":"moving"}}"#)).replyPlaceholder)
+    }
+
+    func testRealQuestionsComeBeforeCardsThatOnlyWantAnAck() throws {
+        let q = #","actions":[{"id":"ok","label":"OK"},{"id":"no","label":"No"}]"#
+        let list = try entries([
+            // The fleet's ack rounds carry an `input` too; another source may name the button only.
+            file("ack-new", #"{"title":"a","date":"2026-12-18T11:00:00Z","input":"Your answer","actions":[{"id":"ack","label":"知道了"}]}"#, state: .unanswered),
+            file("ack-old", #"{"title":"a","date":"2026-12-18T10:00:00Z","actions":[{"id":"seen","label":"知道了"}]}"#, state: .unanswered),
+            file("ask-old", #"{"title":"q","date":"2026-12-10T00:00:00Z"\#(q)}"#, state: .unanswered),
+            file("ask-new", #"{"title":"q","date":"2026-12-17T00:00:00Z"\#(q)}"#, state: .unanswered),
+            file("words", #"{"title":"q","date":"2026-12-09T00:00:00Z","input":"Why?"}"#, state: .unanswered),
+            // One button that is a decision, and work blocked on the owner, are no mere acks.
+            file("one", #"{"title":"q","date":"2026-12-08T00:00:00Z","actions":[{"id":"ship","label":"Ship"}]}"#, state: .unanswered),
+            file("you", #"{"title":"q","date":"2026-12-07T00:00:00Z","actions":[{"id":"ack","label":"知道了"}],"work":{"state":"blocked","blocked_on":"you: pick"}}"#, state: .unanswered),
+            file("moving", #"{"title":"m","work":{"state":"moving","progress_at":"2026-12-18T11:30:00Z"}}"#),
+        ])
+        XCTAssertEqual(FeedThreads.threads(list, at: now).map(\.head.cardID),
+                       ["ask-new", "ask-old", "words", "one", "you", "ack-new", "ack-old", "moving"])
+    }
+
     func testARequestShowsAsACardUntilASourceTakesItOn() throws {
         let sha = String(repeating: "c", count: 64)
         let request = FeedRequest(request: "r1", source: "fleet", title: "Redis 稳定性研究", body: "look into reconnects",
