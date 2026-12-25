@@ -55,7 +55,7 @@ final class FeedStore: ObservableObject {
         // The home-screen widget shows it too.
         didSet {
             // A tap on the activity opens the Feed, where each card that waits is listed as
-            // its machine has it: a page opened by a link takes no answer (`FeedCards.match`).
+            // its machine has it.
             // ponytail: `newest` stays in the activity's state, unused; drop it with the state's next change.
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
@@ -92,11 +92,13 @@ final class FeedStore: ObservableObject {
     @Published private(set) var outputs: [FeedAsking: String] = [:]
     @Published var confirming: Choice?
     /// What a tapped notification opens: the card by the name its herdr gives it
-    /// (`source/id`; "" is the timeline itself, the Live Activity's tap) and, from a herdr
-    /// with receipts, the asking the notification spoke of.
+    /// (`source/id`; "" is the timeline itself, the Live Activity's tap), from a herdr with
+    /// receipts the asking the notification spoke of, and the install id of the herdr that
+    /// sent it, when it says.
     struct Opening: Equatable {
         let card: String
         var generation: String? = nil
+        var machine: String? = nil
     }
     @Published var opening: Opening?
     /// A tapped link, on its way to a page: what it carried, the readings of the feed begun
@@ -104,6 +106,7 @@ final class FeedStore: ObservableObject {
     struct Link: Hashable {
         let card: String
         let generation: String?
+        let machine: String?
         let since: Int
         let tap: Int
     }
@@ -114,6 +117,11 @@ final class FeedStore: ObservableObject {
     /// The reading each machine's listing is from. Not kept across launches, unlike the
     /// listing: what the cache holds is from no reading of this run.
     private var listedIn: [String: Int] = [:]
+    /// The install id of each machine's herdr, which its notifications name, by
+    /// `SavedHost.connectionKey`. Kept across launches for a tap that starts the app, and
+    /// asked for once in each run: a herdr installed anew has another.
+    private var installs = UserDefaults.standard.dictionary(forKey: "feed.installs") as? [String: String] ?? [:]
+    private var installsAsked: Set<String> = []
     /// A reading was asked for while one was on its way: one more is begun after it.
     private var again = false
     /// An answer sent or refused on a herdr with states. What it left behind is whatever
@@ -338,14 +346,43 @@ final class FeedStore: ObservableObject {
     /// A link was tapped: what its page goes by, and a reading of the feed begun from now on.
     func link(_ opening: Opening) -> Link {
         taps += 1
-        let link = Link(card: opening.card, generation: opening.generation, since: readingsBegun, tap: taps)
+        let link = Link(card: opening.card, generation: opening.generation, machine: opening.machine,
+                        since: readingsBegun, tap: taps)
         Task { await load(fresh: true) }
         return link
     }
 
-    /// What `link` opens to read, by what the machines list now (`FeedCards.match`).
+    /// What `link` opens, by what the machines list now (`FeedCards.match`).
     func match(_ link: Link) -> FeedLinkMatch {
-        FeedCards.match(link.card, generation: link.generation, in: entries)
+        FeedCards.match(link.card, generation: link.generation, machine: link.machine, installs: knownInstalls, in: entries)
+    }
+
+    /// The install id of each saved machine that has told it, by the id its cards carry.
+    private var knownInstalls: [String: String] {
+        SavedHostsStore.shared.hosts.reduce(into: [:]) { $0[$1.id.uuidString] = installs[$1.connectionKey] }
+    }
+
+    /// The card `link`'s page is of, once that is certain: at once for an asking of the
+    /// machine the link names, else when the machines have been read since the tap. Until
+    /// then another machine may turn out to have a card of that name and generation (a
+    /// publisher picks both), or the name may be a later card's.
+    func linked(_ link: Link) -> FeedEntry? {
+        guard case .card(let entry) = match(link) else { return nil }
+        if hasRead(since: link) { return entry }
+        guard link.generation != nil, let sender = link.machine, let machine = entry.machine,
+              knownInstalls[machine] == sender else { return nil }
+        return entry
+    }
+
+    /// Asks `host`'s herdr for its install id, once in each run of the app.
+    private func learnInstall(_ host: SavedHost) async {
+        let key = host.connectionKey
+        guard !installsAsked.contains(key),
+              let id = try? await FleetClients.shared.feedClient(for: host)?.agentListing().originMachineID else { return }
+        installsAsked.insert(key)
+        guard installs[key] != id else { return }
+        installs[key] = id
+        UserDefaults.standard.set(installs, forKey: "feed.installs")
     }
 
     /// Whether a reading begun after `link` was tapped has ended.
@@ -378,6 +415,8 @@ final class FeedStore: ObservableObject {
                                                     requests: mock.requests)
             }
             merge()
+            readingsBegun += 1
+            readingsEnded = readingsBegun
             if !loaded { loaded = true }
             return
         }
@@ -500,6 +539,8 @@ final class FeedStore: ObservableObject {
         }
         merge()
         badge()
+        // After its cards are on screen, and before the reading ends (`hasRead`).
+        await learnInstall(host)
     }
 
     /// `machine` listed its feed (`cards`) in `reading`. The answers sent to it before that
@@ -2179,7 +2220,7 @@ struct FeedPage: Hashable {
     /// From a row: the asking the row showed. The page is that asking's, not whichever card
     /// has its id when the page appears.
     var asking: FeedAsking?
-    /// From a notification: what it named. Such a page is to read (`FeedCards.match`).
+    /// From a notification: what it named. The page finds its card by it (`FeedStore.linked`).
     var link: FeedStore.Link?
     /// Opened from a card's reply field: the page's own field takes the keyboard.
     var replying = false
@@ -2195,15 +2236,15 @@ struct FeedPage: Hashable {
 /// asked again, or withdrawn) it keeps what it showed, takes no answer and points to the
 /// Feed. Only the owner moves it, with the bottom bar's arrows.
 ///
-/// A page opened by a notification is no asking's and takes no answer, on any herdr: a
-/// notification names a card and no machine (`FeedCards.match`). It shows the card to read
-/// and points to the Feed. The answer bar is drawn for `pinned` alone, which only a row of
-/// the Feed sets.
+/// A page opened by a notification becomes the page of the asking it was about as soon as
+/// that card is known (`FeedStore.linked`), and is from then on like one opened from a row.
+/// Until then, and when no card or more than one fits, it takes no answer and says why: the
+/// answer bar is drawn for `pinned` alone.
 struct FeedReaderView: View {
     @ObservedObject private var store = FeedStore.shared
     @Environment(\.dismiss) private var dismiss
     /// The asking this page is of: the row's it was opened from, then whichever the owner
-    /// pages to. Nil on a notification's page, for good.
+    /// pages to. Nil on a notification's page until its card is known.
     @State private var pinned: FeedAsking?
     /// The notification that opened the page.
     private let link: FeedStore.Link?
@@ -2252,12 +2293,10 @@ struct FeedReaderView: View {
         link = page.link
     }
 
-    /// Why the page takes no answer, and whether it points to the Feed. Without a text the
-    /// page says nothing: there is nothing on it to answer.
+    /// Why the page takes no answer.
     private struct Doubt: Equatable {
-        var text = ""
+        let text: String
         var checking = false
-        var toFeed = true
     }
 
     /// What the page shows: the card, and when it must take no answer, why.
@@ -2269,18 +2308,15 @@ struct FeedReaderView: View {
             return unlisted(store.starred.first { $0.asking == pinned } ?? last.flatMap { $0.state == nil ? nil : $0 })
         }
         guard let link else { return (nil, nil) }
-        // A notification's page: whatever card is found for it is to read.
-        let match = store.match(link)
-        if match.doubt == .gone, !store.hasRead(since: link) {
-            return (nil, Doubt(text: "Checking which card this notification is about…", checking: true))
-        }
-        // Nothing to answer on it: just the card.
-        if let entry = match.entry, !entry.isPending(), match.doubt != .gone { return (entry, Doubt()) }
-        switch match.doubt {
-        case .origin:
-            return (match.entry, Doubt(text: "A notification does not say which machine it is from, so this page takes no answer. Open the Feed to answer."))
-        case .gone:
-            return (match.entry, Doubt(text: "The question this notification was about is not in the feed now: it was asked again or withdrawn, or its machine could not be read. Open the Feed to see what waits."))
+        if let entry = store.linked(link) { return (entry, nil) }
+        let checking = Doubt(text: "Checking which card this notification is about…", checking: true)
+        switch store.match(link) {
+        case .card(let entry):
+            return (entry, checking)
+        case _ where !store.hasRead(since: link):
+            return (nil, checking)
+        case .gone(let now):
+            return (now, Doubt(text: "The question this notification was about is not in the feed now: it was asked again or withdrawn, or its machine could not be read. Open the Feed to see what waits."))
         case .several:
             return (nil, Doubt(text: "More than one card fits this notification. Open the Feed to answer the one you mean."))
         }
@@ -2305,8 +2341,7 @@ struct FeedReaderView: View {
         // A question pages through the other questions, an answer its asker has yet to confirm
         // through the others like it; anything else through the timeline.
         let list = store.showsBuckets ? store.buckets.flatMap { $0.threads.map(\.head) } : store.visible
-        // A notification's page is not a place in the Feed's lists: it does not page on to
-        // cards that take answers.
+        // A notification's page has no place in the Feed's lists until its card is known.
         let index = pinned == nil ? nil : list.firstIndex { $0.asking == entry?.asking }
         Group {
             if let entry {
@@ -2320,7 +2355,7 @@ struct FeedReaderView: View {
                 .conversationColumnResizer(.feed)
                 .safeAreaInset(edge: .bottom) {
                     if let doubt {
-                        if !doubt.text.isEmpty { doubtBar(doubt) }
+                        doubtBar(doubt)
                     } else if entry.asking == pinned, entry.isPending() {
                         // Never so tall that the card is crowded out (keyboard up, landscape):
                         // past this the bar's stacked buttons give up height and scroll.
@@ -2338,14 +2373,14 @@ struct FeedReaderView: View {
                 // Measured outside the inset: inside, the bar's own height would feed back into it.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { readerHeight = $0 }
                 .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
-            } else if let doubt, !doubt.text.isEmpty {
+            } else if let doubt {
                 VStack(spacing: 14) {
                     if doubt.checking { ProgressView() }
                     Text(doubt.text)
                         .font(Typography.app(15))
                         .foregroundStyle(Palette.textDim)
                         .multilineTextAlignment(.center)
-                    if doubt.toFeed { toFeed }
+                    toFeed
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2389,6 +2424,12 @@ struct FeedReaderView: View {
         // stack does not present while a card is pushed.
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
         .onAppear { if let entry, doubt == nil { store.setRead([entry], true) } }
+        // A notification's card is known: the page is that card's from now on.
+        .onChange(of: pinned == nil ? link.flatMap { store.linked($0) }?.asking : nil, initial: true) { _, found in
+            guard let found, let entry = store.entry(found) else { return }
+            pinned = found
+            store.setRead([entry], true)
+        }
         .onChange(of: pinned.flatMap { store.entry($0) }, initial: true) { _, listed in
             if let listed {
                 last = listed
@@ -2427,7 +2468,7 @@ struct FeedReaderView: View {
                     .foregroundStyle(Palette.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if doubt.toFeed { toFeed }
+            toFeed
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)

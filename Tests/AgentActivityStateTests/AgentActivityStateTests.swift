@@ -43,6 +43,8 @@ final class AgentActivityStateTests: XCTestCase {
         XCTAssertEqual(AgentActivityDeepLink.feedCard(from: asked), "fleet/q-mini2-batch")
         XCTAssertEqual(AgentActivityDeepLink.feedGeneration(from: asked), "g-7", "a link can name the asking it means")
         XCTAssertNil(AgentActivityDeepLink.feedGeneration(from: AgentActivityDeepLink.feedURL(card: card)))
+        XCTAssertNil(AgentActivityDeepLink.feedMachine(from: asked))
+        XCTAssertEqual(AgentActivityDeepLink.feedMachine(from: URL(string: "herdrup://feed/fleet/q?generation=g-7&machine=machine_a")!), "machine_a")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"pendingCards":2}"#).pendingCards, 2,
                        "herdr's push carries the unanswered Feed cards")
         XCTAssertEqual(try decode(#"{"headline":"h","status":"idle","needsYouCount":0,"workingCount":0,"totalCount":1,"apm":4.6}"#).apm, 4.6,

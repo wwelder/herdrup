@@ -276,6 +276,12 @@ public extension PushTapTarget {
     static func feedGeneration(_ userInfo: [AnyHashable: Any]) -> String? {
         userInfo["feed_generation"] as? String
     }
+
+    /// The install id of the herdr that sent a feed notification (`feed_machine`, or
+    /// `machine_id` as a question's push names it): whose card it is. Nil from an older herdr.
+    static func feedMachine(_ userInfo: [AnyHashable: Any]) -> String? {
+        ["feed_machine", "machine_id"].lazy.compactMap { userInfo[$0] as? String }.first { !$0.isEmpty }
+    }
 }
 
 /// The guest's Gram list and the calls that change it: newest page, older pages, read marks.
