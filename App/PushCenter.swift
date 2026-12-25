@@ -32,6 +32,8 @@ final class PushCenter: ObservableObject {
     /// The asking that notification spoke of (`feed_generation`, from a herdr with receipts),
     /// set before `pendingFeed` and handed on with it. Nil for a Live Activity or widget tap.
     var pendingFeedGeneration: String?
+    /// The herdr that sent it, by its install id (`feed_machine`), set and handed on the same way.
+    var pendingFeedMachine: String?
     /// A tapped push for an agent someone shared with this phone (`herdr_guest` in the payload).
     /// The root view opens that share and its home opens the Gram tab or the terminal, then
     /// clears it. Never routed to an owner screen.

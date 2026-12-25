@@ -53,6 +53,31 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the card opened without the keyboard")
     }
 
+    /// A link that names a card goes the way of a notification's tap (`PushCenter.pendingFeed`).
+    /// The page takes an answer and a message there and then, without the Feed in between.
+    func testATappedNotificationOpensTheCardToAnswer() {
+        let app = launch()
+        for link in ["herdrup://feed/fleet/q-release?generation=g2", "herdrup://feed/fleet/q-release"] {
+            app.open(URL(string: link)!)
+            let reply = element(app, "feed-reply-field")
+            XCTAssertTrue(reply.waitForExistence(timeout: 20), "\(link): the page takes no answer")
+            XCTAssertTrue(app.buttons["批准"].firstMatch.exists, "\(link): no buttons")
+            XCTAssertTrue(element(app, "feed-mode").exists, "\(link): no Decide / Discuss")
+            XCTAssertFalse(app.buttons["Open the Feed"].exists, "\(link): still sends the owner to the Feed")
+        }
+        attach(app, "notification-card-answers")
+        // An answered card: to read, and to follow up on.
+        app.open(URL(string: "herdrup://feed/fleet/q-release?generation=g1")!)
+        XCTAssertTrue(labelled(app, "Ship HerdrUp 1.8 to TestFlight?").waitForExistence(timeout: 20))
+        XCTAssertFalse(element(app, "feed-reply-field").exists, "an answered card takes another answer")
+        XCTAssertFalse(app.buttons["Open the Feed"].exists)
+        // Asked again since: the card as it is now, to read.
+        app.open(URL(string: "herdrup://feed/fleet/q-release?generation=g0")!)
+        XCTAssertTrue(app.buttons["Open the Feed"].waitForExistence(timeout: 20), "a stale notification takes an answer")
+        XCTAssertFalse(element(app, "feed-reply-field").exists)
+        attach(app, "notification-card-gone")
+    }
+
     func testReaderShowsTheTimelineAndDiscussesWithoutDeciding() {
         let app = launch()
         element(app, "feed-ask-mock-machine|fleet/q-release").tap()

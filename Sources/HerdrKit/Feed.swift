@@ -226,21 +226,16 @@ public struct FeedAsking: Hashable, Sendable {
     }
 }
 
-/// What a tapped notification opens (`FeedCards.match`): the card the owner may read, if
-/// one stands out, and why its page takes no answer. There is no result that takes one: a
-/// notification names a card and no machine, so the phone cannot know whose card it means.
-public struct FeedLinkMatch: Equatable, Sendable {
-    public let entry: FeedEntry?
-    public let doubt: Doubt
-
-    public enum Doubt: Equatable, Sendable {
-        /// One listed card fits, and the link cannot say that it is that machine's.
-        case origin
-        /// No listed card is the one the link names.
-        case gone
-        /// More than one listed card fits.
-        case several
-    }
+/// What a tapped notification opens (`FeedCards.match`).
+public enum FeedLinkMatch: Equatable, Sendable {
+    /// The one listed card that fits: it opens as a row of the Feed does, to answer.
+    case card(FeedEntry)
+    /// No listed card is the one the link names. `now` is what its id asks by now, if one
+    /// card does: to read, since the notification was not about it.
+    case gone(now: FeedEntry?)
+    /// Cards of more than one machine (or several kept answers) fit: none is opened, so no
+    /// answer goes to the wrong one.
+    case several
 }
 
 /// One card, as the timeline and the reader show it.
@@ -493,23 +488,31 @@ public enum FeedCards {
         return entry
     }
 
-    /// What a tapped notification opens, on any herdr: a card to read, never one to answer.
-    /// `card` is the name the notification carries, `source/id` as its herdr wrote it (a
-    /// kept answer's is `source/id/answer`), and `generation` the asking a herdr with
-    /// receipts announced (`feed_generation`). Names and generations are compared byte for
-    /// byte.
+    /// What a tapped notification opens, on any herdr. `card` is the name the notification
+    /// carries, `source/id` as its herdr wrote it (a kept answer's is `source/id/answer`),
+    /// and `generation` the asking a herdr with receipts announced (`feed_generation`).
+    /// Names and generations are compared byte for byte.
     ///
-    /// A notification names no machine, so a listed card that fits may be another machine's
-    /// (two machines asked it and one withdrew, or the sender is no longer saved); the
-    /// announced asking may be gone (asked again, withdrawn); and without a generation the
-    /// name cannot tell a card from the next one written under it. The owner answers from
-    /// the Feed, where each card is the one its machine lists.
-    public static func match(_ card: String, generation: String?, in entries: [FeedEntry]) -> FeedLinkMatch {
+    /// `machine` is the install id of the herdr that sent it (`feed_machine`; nil from an
+    /// older one), and `installs` the install id of each saved machine, by the id its cards
+    /// carry (`FeedEntry.machine`), as far as the phone knows them. A named machine's cards
+    /// alone fit; when no saved machine is known to be it, those of the machines whose
+    /// install id is not known. Without a name every machine's cards may fit.
+    public static func match(_ card: String, generation: String?, machine: String? = nil,
+                             installs: [String: String] = [:], in entries: [FeedEntry]) -> FeedLinkMatch {
         let name = Array(card.utf8)
+        func install(_ entry: FeedEntry) -> String? { entry.machine.flatMap { installs[$0] } }
+        let sender = machine.flatMap { installs.values.contains($0) ? $0 : nil }
+        // One machine saved twice lists each card twice: once is enough.
+        var seen = Set<[[UInt8]]>()
+        let listed = entries.filter { entry in
+            guard machine == nil || install(entry) == sender else { return false }
+            return seen.insert([install(entry) ?? entry.machine ?? "", entry.legacyID].map { Array($0.utf8) }).inserted
+        }
         // A card's own name, a kept answer's included, and the answers kept for a question
         // of that name.
-        let live = entries.filter { Array($0.legacyID.utf8) == name }
-        let kept = entries.filter { $0.answeredQuestion.map { Array($0.utf8) == name } ?? false }
+        let live = listed.filter { Array($0.legacyID.utf8) == name }
+        let kept = listed.filter { $0.answeredQuestion.map { Array($0.utf8) == name } ?? false }
         // What fits: the announced asking, or with none announced the cards of that name
         // (the answers kept for it when none is listed).
         let fits: [FeedEntry]
@@ -520,11 +523,9 @@ public enum FeedCards {
             fits = live.isEmpty ? kept : live
         }
         switch fits.count {
-        case 1: return FeedLinkMatch(entry: fits[0], doubt: .origin)
-        // The announced asking is not listed: the one card of that name is what its id
-        // asks now.
-        case 0: return FeedLinkMatch(entry: live.count == 1 ? live[0] : nil, doubt: .gone)
-        default: return FeedLinkMatch(entry: nil, doubt: .several)
+        case 1: return .card(fits[0])
+        case 0: return .gone(now: live.count == 1 ? live[0] : nil)
+        default: return .several
         }
     }
 

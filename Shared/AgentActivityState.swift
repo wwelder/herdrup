@@ -219,6 +219,12 @@ enum AgentActivityDeepLink {
         URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "generation" }?.value
     }
 
+    /// The herdr that serves that card, by its install id (`?machine=`), when the link says:
+    /// a notification's `feed_machine`.
+    static func feedMachine(from url: URL) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "machine" }?.value
+    }
+
     /// `session` names the herdr session the pane lives in (pane ids repeat across
     /// sessions); nil is whichever session the app is on.
     static func url(agentID: String?, session: String? = nil) -> URL {

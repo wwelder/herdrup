@@ -42,9 +42,10 @@ struct HerdrApp: App {
                         return
                     }
                     // A Live Activity tap: the Feed tab. A feed link that names a card opens
-                    // it as a notification's tap does, to read.
+                    // it as a notification's tap does.
                     if let card = AgentActivityDeepLink.feedCard(from: url) {
                         PushCenter.shared.pendingFeedGeneration = AgentActivityDeepLink.feedGeneration(from: url)
+                        PushCenter.shared.pendingFeedMachine = AgentActivityDeepLink.feedMachine(from: url)
                         PushCenter.shared.pendingFeed = card
                         return
                     }
@@ -2409,9 +2410,12 @@ struct TerminalHomeView: View {
         // so reopening it later is instant).
         frontID = nil
         // "" is the Feed timeline itself (a Live Activity tap without a card).
-        FeedStore.shared.opening = push.pendingFeed.map { .init(card: $0, generation: push.pendingFeedGeneration) }
+        FeedStore.shared.opening = push.pendingFeed.map {
+            .init(card: $0, generation: push.pendingFeedGeneration, machine: push.pendingFeedMachine)
+        }
         push.pendingFeed = nil
         push.pendingFeedGeneration = nil
+        push.pendingFeedMachine = nil
         select(.feed)
     }
 
