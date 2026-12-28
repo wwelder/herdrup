@@ -22,6 +22,25 @@ final class FeedStoreChurnTests: XCTestCase {
         watch.cancel()
         XCTAssertEqual(published, 0, "a reading that changes nothing redraws nothing")
 
+        // Once a minute it does, for the ages and deadlines on screen.
+        store.clockDrawn = Date(timeIntervalSinceNow: -61)
+        let ticked = store.objectWillChange.sink { published += 1 }
+        await store.load()
+        await store.load()
+        ticked.cancel()
+        XCTAssertEqual(published, 1, "the clock redraws the Feed once a minute")
+        published = 0
+
+        // A tapped link waits for the reading after it: that one is published, once.
+        let link = store.link(.init(card: "fleet/q-release", generation: "g2"))
+        XCTAssertFalse(store.hasRead(since: link))
+        let waited = store.objectWillChange.sink { published += 1 }
+        await store.load()
+        await store.load()
+        waited.cancel()
+        XCTAssertTrue(store.hasRead(since: link))
+        XCTAssertEqual(published, 1, "the page of a tapped link is told its reading ended")
+
         let card = try XCTUnwrap(store.threads.map(\.head).first { store.takesDiscussion($0) })
         let before = store.messages(try XCTUnwrap(store.thread(card))).count
         let sent = await store.discuss(card, text: "churn test")
