@@ -137,6 +137,7 @@ struct RootView: View {
             #endif
         }
         .preferredColorScheme(.dark)
+        .environment(\.openURL, InAppBrowser.action)
         .modifier(ICloudConflictQuestion())
         .fullScreenCover(item: $invites.pending) { pending in
             inviteAccept(pending.invite)
@@ -10281,8 +10282,8 @@ struct SettingsView: View {
         .padding(.horizontal, 16).padding(.top, 10)
     }
 
-    /// A `richActionRow` that opens an external URL in the system browser, marked with
-    /// the leaving-the-app glyph.
+    /// A `richActionRow` that opens a web page (`InAppBrowser`), marked with
+    /// the external-link glyph.
     private func linkRow(_ label: String, systemImage: String, url: URL) -> some View {
         richActionRow(label, systemImage: systemImage, trailingGlyph: "arrow.up.right") {
             openURL(url)

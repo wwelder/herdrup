@@ -32,8 +32,9 @@ public enum SpeakableText {
 
     /// A block's inline Markdown as plain words.
     private static func plain(_ text: String) -> String {
-        text.replacingOccurrences(of: #"!?\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"https?://\S+"#, with: "", options: .regularExpression)
+        var text = text.replacingOccurrences(of: #"!?\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        for link in WebLink.matches(in: text).reversed() { text.removeSubrange(link.range) }
+        return text
             .replacingOccurrences(of: #"[*_`~]+"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)

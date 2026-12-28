@@ -182,6 +182,10 @@ targets:
         # this via ASSETCATALOG_COMPILER_APPICON_NAME, but this Info.plist is
         # generated (GENERATE_INFOPLIST_FILE: NO), so we set it explicitly too.
         CFBundleIconName: AppIcon
+        # The Mac's in-app browser (InAppBrowser) is a web view, which App Transport Security
+        # would keep from the http:// pages on the owner's own machines. Web views only.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoadsInWebContent: true
         # Live Activities (#90): opt the app in so ActivityKit may start the agent-session
         # activity on the lock screen / Dynamic Island. Required or Activity.request throws.
         NSSupportsLiveActivities: true
