@@ -255,6 +255,7 @@ enum ChatInline {
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible)
         var styled = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
+        styled.linkWebAddresses()
         for run in styled.runs {
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.code) {

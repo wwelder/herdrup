@@ -18,6 +18,10 @@ final class SpeakableTextTests: XCTestCase {
                        "Done\nPR #40 is merged: see the PR.\nMac 20261215185724 uploaded\n已经合并， 可以看。")
     }
 
+    func testTheTextRightAfterALinkIsRead() {
+        XCTAssertEqual(SpeakableText.from("交互页 http://box:8653/），底层也已跑通"), "交互页 ），底层也已跑通")
+    }
+
     func testTablesWithoutOuterPipesAndCodeInOtherFencesAreNotRead() {
         let reply = """
         Status | Result

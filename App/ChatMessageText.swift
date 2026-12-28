@@ -60,6 +60,9 @@ enum ChatMessageText {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3 * size / 16
         let result = NSMutableAttributedString()
+        // Code and an unrendered message too: the text view's own detector would overrun.
+        var text = text
+        text.linkWebAddresses(inCode: true)
         for run in text.runs {
             let intent = run.inlinePresentationIntent ?? []
             var attributes: [NSAttributedString.Key: Any] = [
@@ -76,7 +79,9 @@ enum ChatMessageText {
     }
 
     private static func inline(_ markdown: String) -> AttributedString {
-        (try? AttributedString(markdown: markdown, options: inlineOptions)) ?? AttributedString(markdown)
+        var text = (try? AttributedString(markdown: markdown, options: inlineOptions)) ?? AttributedString(markdown)
+        text.linkWebAddresses()
+        return text
     }
 
     private static func row(_ cells: [String]) -> AttributedString {
@@ -158,11 +163,21 @@ struct ChatSelectTextSheet: View {
 private struct ChatSelectableTextView: UIViewRepresentable {
     let text: NSAttributedString
 
+    /// A text view opens links itself, past the `openURL` environment.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+            guard case .link(let url) = textItem.content, WebLink.isWebPage(url) else { return defaultAction }
+            return UIAction { _ in _ = InAppBrowser.open(url) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.isEditable = false
         view.isSelectable = true
-        view.dataDetectorTypes = .link
+        view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 24, right: 12)
         view.linkTextAttributes = [.foregroundColor: UIColor(Palette.working)]

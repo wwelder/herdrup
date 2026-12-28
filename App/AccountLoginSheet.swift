@@ -20,7 +20,6 @@ struct AccountLoginSheet: View {
     var onFinished: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
     /// Which board is on screen. Previously every one of these was a sentence in `status`
     /// and the layout could not tell them apart, so all of them rendered as one faint line
@@ -225,17 +224,21 @@ struct AccountLoginSheet: View {
         }
     }
 
+    /// The system browser, not the in-app one: the owner is already signed in there, and
+    /// providers refuse a sign-in inside an app's own web view.
+    private func openSignIn(_ url: URL) { UIApplication.shared.open(url) }
+
     private var stepOne: some View {
         VStack(alignment: .leading, spacing: 10) {
             stepHeading("01", "Open the sign-in page")
             if let url = signInURL {
                 if linkUsed {
                     outlineControl(linkUsed ? "Open sign-in page again" : "Open sign-in page") {
-                        openURL(url)
+                        openSignIn(url)
                     }
                 } else {
                     inkControl("Open sign-in page", icon: "safari") {
-                        openURL(url)
+                        openSignIn(url)
                         linkUsed = true
                     }
                 }
@@ -617,15 +620,12 @@ struct AccountLoginSheet: View {
     }
 
     private func scrapeLoop(pane: String) async {
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
         for _ in 0..<150 {  // ~10 min at 4s
             if Task.isCancelled { return }
             if let read = try? await client.read(pane: pane, source: .recentUnwrapped, format: .text) {
                 let text = read.text
-                if signInURL == nil, let detector {
-                    let range = NSRange(text.startIndex..., in: text)
-                    if let url = detector.matches(in: text, range: range)
-                        .compactMap({ $0.url })
+                if signInURL == nil {
+                    if let url = WebLink.matches(in: text).map(\.url)
                         .first(where: { $0.scheme == "https" }) {
                         signInURL = url
                         status = "Open the link, approve, then paste the code below."

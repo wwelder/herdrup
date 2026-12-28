@@ -25,7 +25,7 @@ enum FeedMock {
             ["source": "fleet", "id": "q-release", "state": "unanswered", "read": false,
              "question": ["source": "fleet", "id": "q-release", "generation": "g2"],
              "card": card(["title": "第2轮｜Ship HerdrUp 1.9 to TestFlight?", "date": at(12), "actions": ok,
-                           "body": "**第2轮** · 接着 12/17 的决定（你回答：「好了」）\n\n### 新进展\n- Mac Catalyst build green",
+                           "body": "**第2轮** · 接着 12/17 的决定（你回答：「好了」）\n\n### 新进展\n- Mac Catalyst build green\n- 设计稿（已附 6 张图 + 交互页 http://localhost:8653/），底层也已跑通",
                            "work": ["state": "moving", "priority": 1, "progress": "iOS + Mac builds green", "progress_at": at(30),
                                     "agent": "host:main/w12"]]),
              "history": [["at": at(300), "kind": "merged", "text": "herdrup PR #80 merged", "by": "w12"],

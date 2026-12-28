@@ -53,6 +53,24 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the card opened without the keyboard")
     }
 
+    /// A link ends before full-width punctuation, and opens over the app.
+    func testALinkInACardOpensInTheApp() {
+        let app = launch()
+        app.open(URL(string: "herdrup://feed/fleet/q-release?generation=g2")!)
+        let link = app.links["http://localhost:8653/"].firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 20), "the link is not the address alone")
+        attach(app, "card-link")
+        link.tap()
+        let done = app.buttons.matching(NSPredicate(format: "label IN {'Done', 'Close'}")).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 15), "no in-app browser")
+        XCTAssertEqual(app.state, .runningForeground, "the link left the app")
+        attach(app, "in-app-browser")
+        // A touch on the screen: `done.tap()` does not reach the button of Safari's own process.
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: done.frame.midX, dy: done.frame.midY)).tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 10), "Done did not return to the card")
+    }
+
     /// A link that names a card goes the way of a notification's tap (`PushCenter.pendingFeed`).
     /// The page takes an answer and a message there and then, without the Feed in between.
     func testATappedNotificationOpensTheCardToAnswer() {
