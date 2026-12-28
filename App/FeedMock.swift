@@ -8,9 +8,23 @@ import HerdrKit
 enum FeedMock {
     static let machine = "mock-machine"
 
-    static var listing: HerdrClient.FeedListing? {
-        guard ScreenshotMock.mode == .feed else { return nil }
-        return try? JSONDecoder().decode(HerdrClient.FeedListing.self, from: Data(fixture(now: Date()).utf8))
+    /// Read once: a feed nothing happened to lists the same cards every time.
+    private static let fixed = try? JSONDecoder().decode(HerdrClient.FeedListing.self, from: Data(fixture(now: Date()).utf8))
+
+    static var listing: HerdrClient.FeedListing? { ScreenshotMock.mode == .feed ? fixed : nil }
+
+    /// `HERDR_MOCK_FEED_CARDS=150`: that many more cards, as long as a busy fleet's, to measure
+    /// typing and scrolling over a full feed.
+    private static func filler(_ count: Int, at: (Double) -> String, card: ([String: Any]) -> String) -> [[String: Any]] {
+        (0..<max(count, 0)).map { i in
+            let body = (0..<6).map { "### Part \($0)\n\nCard \(i) has **bold**, `code` and https://example.com/\(i)/\($0)，后面是中文说明。\n\n- one item\n- another item with more words in it\n" }.joined(separator: "\n")
+            let state = i % 10 == 0 ? "unanswered" : "informational"
+            var fields: [String: Any] = ["title": "Filler card \(i): a title as long as most are", "date": at(Double(i * 20 + 100)), "body": body]
+            if i % 10 == 0 { fields["actions"] = [["id": "ok", "label": "批准"], ["id": "no", "label": "不要"]] }
+            else { fields["work"] = ["state": i % 3 == 0 ? "moving" : "done", "priority": i, "progress": "step \(i)", "progress_at": at(Double(i * 20 + 90))] }
+            return ["source": "fleet", "id": "filler-\(i)", "state": state, "read": i % 2 == 0, "card": card(fields),
+                    "history": (0..<5).map { ["at": at(Double(i * 20 + 50 + $0)), "kind": "progress", "text": "Step \($0) of card \(i)", "by": "worker"] }]
+        }
     }
 
     private static func fixture(now: Date) -> String {
@@ -55,7 +69,8 @@ enum FeedMock {
              "generation": "g2"],
         ]
         // A herdr that keeps the owner's orders and requests: + New card is offered.
-        return card(["cards": cards, "messages": messages, "orders": [], "requests": []])
+        let more = filler(Int(ProcessInfo.processInfo.environment["HERDR_MOCK_FEED_CARDS"] ?? "") ?? 0, at: at, card: card)
+        return card(["cards": cards + more, "messages": messages, "orders": [], "requests": []])
     }
 }
 #endif

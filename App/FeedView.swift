@@ -67,7 +67,10 @@ final class FeedStore: ObservableObject {
     @Published private(set) var unreadable: [String] = []
     @Published private(set) var problem: Problem?
     @Published private(set) var loaded = false
-    @Published private(set) var loading = false
+    /// A reading is on its way. Not published: a reading that changes nothing redraws nothing.
+    private var loading = false
+    /// When a reading last redrew the Feed for the clock alone.
+    var clockDrawn = Date()
     @Published var filter: Filter = .all { didSet { settle() } }
     /// On (the default), what the owner has read or answered stays in the timeline, drawn as
     /// read. Off, the timeline holds what is unread, plus what was read since it last settled,
@@ -113,7 +116,13 @@ final class FeedStore: ObservableObject {
     private var taps = 0
     /// Readings of the feed begun so far, and the last of them to have ended.
     private(set) var readingsBegun = 0
-    @Published private(set) var readingsEnded = 0
+    /// Published only when a tapped link waits for it (`hasRead`): a reading ends every few
+    /// seconds, and each publish redraws the Feed and the open card.
+    private(set) var readingsEnded = 0 {
+        willSet { if let lastTapped, readingsEnded <= lastTapped { objectWillChange.send() } }
+    }
+    /// `Link.since` of the last link tapped.
+    private var lastTapped: Int?
     /// The reading each machine's listing is from. Not kept across launches, unlike the
     /// listing: what the cache holds is from no reading of this run.
     private var listedIn: [String: Int] = [:]
@@ -218,19 +227,29 @@ final class FeedStore: ObservableObject {
     }
 
     /// What each machine served last, kept on the phone between launches.
-    private struct Cached: Codable {
+    private struct Cached: Codable, Equatable {
         var entries: [FeedEntry]
         var sources: [String]
     }
     private static let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("feed-cache.json")
 
-    // ponytail: rewrites the whole cache after every load (about once a minute).
+    /// What the cache file holds, and the write that puts it there.
+    private var saved: [String: Cached]?
+    private var saving: Task<Void, Never>?
+
+    /// Off the main thread, one write after another, and only when a reading changed the cards.
+    // ponytail: rewrites the whole cache for one changed card.
     private func saveCache() {
         let cached = machines.filter { $0.value.served }
             .mapValues { Cached(entries: $0.entries, sources: $0.sources.sorted()) }
-        guard let data = try? JSONEncoder().encode(cached) else { return }
-        try? data.write(to: Self.cacheURL, options: .atomic)
+        guard cached != saved else { return }
+        saved = cached
+        saving = Task.detached(priority: .utility) { [url = Self.cacheURL, before = saving] in
+            await before?.value
+            guard let data = try? JSONEncoder().encode(cached) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     /// The cards that wait for the owner, newest first: "Needs you", above the timeline.
@@ -343,11 +362,20 @@ final class FeedStore: ObservableObject {
         return saved.contains { $0.id.uuidString == picked } ? saved.filter { $0.id.uuidString == picked } : saved
     }
 
+    private var scopeIDs: Set<String> {
+        #if DEBUG
+        // The fixture alone, whatever this device has saved.
+        if FeedMock.listing != nil { return [FeedMock.machine] }
+        #endif
+        return Set(scope.map(\.id.uuidString))
+    }
+
     /// A link was tapped: what its page goes by, and a reading of the feed begun from now on.
     func link(_ opening: Opening) -> Link {
         taps += 1
         let link = Link(card: opening.card, generation: opening.generation, machine: opening.machine,
                         since: readingsBegun, tap: taps)
+        lastTapped = link.since
         Task { await load(fresh: true) }
         return link
     }
@@ -404,23 +432,6 @@ final class FeedStore: ObservableObject {
     /// notification was tapped), so a reading begun from now on is wanted, also when one is
     /// on its way already.
     func load(fresh: Bool = false) async {
-        #if DEBUG
-        if let mock = FeedMock.listing {
-            if machines[FeedMock.machine] == nil {
-                // The fixture alone, whatever an earlier run cached, in its own order.
-                let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
-                machines = [:]
-                machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
-                                                    messages: mock.messages ?? [], orders: mock.orders,
-                                                    requests: mock.requests)
-            }
-            merge()
-            readingsBegun += 1
-            readingsEnded = readingsBegun
-            if !loaded { loaded = true }
-            return
-        }
-        #endif
         if fresh { again = true }
         guard !loading else { return }
         loading = true
@@ -429,7 +440,7 @@ final class FeedStore: ObservableObject {
             if !loaded { loaded = true }
         }
         let hosts = scope
-        let known = Set(hosts.map(\.id.uuidString))
+        let known = scopeIDs
         machines = machines.filter { known.contains($0.key) }
         // A machine that is no longer read has listed nothing in this run, as far as an
         // answer goes (`send`). What waits for its listing (`unsettled`) keeps waiting.
@@ -449,6 +460,9 @@ final class FeedStore: ObservableObject {
             tries += 1
             readingsBegun += 1
             let mine = readingsBegun
+            #if DEBUG
+            readMock()
+            #endif
             await withTaskGroup(of: Void.self) { group in
                 for host in hosts {
                     group.addTask { await self.load(host) }
@@ -457,9 +471,32 @@ final class FeedStore: ObservableObject {
             readingsEnded = mine
         } while again || (listed != generation && tries < 3)
         merge()
+        // Ages ("3 min ago") and a question past its deadline follow the clock, not the machines.
+        if Date().timeIntervalSince(clockDrawn) >= 60 {
+            clockDrawn = Date()
+            objectWillChange.send()
+        }
+        #if DEBUG
+        if FeedMock.listing != nil { return }
+        #endif
         if hosts.isEmpty { badge() }
         saveCache()
     }
+
+    #if DEBUG
+    /// The mock's machine answers a reading: with the fixture the first time, then with what it
+    /// has by now. The rest of a reading is the real one, so a test sees what it publishes.
+    private func readMock() {
+        guard let mock = FeedMock.listing else { return }
+        if machines[FeedMock.machine] == nil {
+            let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
+            machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
+                                                messages: mock.messages ?? [], orders: mock.orders,
+                                                requests: mock.requests)
+        }
+        settleMarks(FeedMock.machine, machines[FeedMock.machine]?.entries ?? [])
+    }
+    #endif
 
     private func load(_ host: SavedHost) async {
         let machine = host.id.uuidString
@@ -483,16 +520,21 @@ final class FeedStore: ObservableObject {
                 badge()
                 return
             }
-            guard generation == started else { return }
-            var cards: [FeedEntry] = []
-            var broken: [String] = []
-            for file in files {
-                do {
-                    cards.append(try FeedCards.entry(file, machine: machine))
-                } catch {
-                    broken.append("\(host.label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
+            // Off the main thread: each card is JSON of its own, a few hundred a reading.
+            let (cards, unread) = await Task.detached { [label = host.label] in
+                var cards: [FeedEntry] = []
+                var broken: [String] = []
+                for file in files {
+                    do {
+                        cards.append(try FeedCards.entry(file, machine: machine))
+                    } catch {
+                        broken.append("\(label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
+                    }
                 }
-            }
+                return (cards, broken)
+            }.value
+            guard generation == started else { return }
+            var broken = unread
             if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
             if let why = listing.ordersError { broken.append("\(host.label): orders: \(why)") }
             if let why = listing.requestsError { broken.append("\(host.label): requests: \(why)") }
@@ -581,16 +623,19 @@ final class FeedStore: ObservableObject {
     private func settleMarks(_ machine: String, _ cards: [FeedEntry]) {
         guard cards.contains(where: { $0.read != nil }) else { return }
         let settled = FeedMarks.settle(read: readIDs, unsent: unsent, cards: cards, firstMeeting: !met.contains(machine))
-        let dropped = readIDs.subtracting(settled.read)
-        readOrder.removeAll { dropped.contains($0) }
-        readOrder.append(contentsOf: settled.read.subtracting(readIDs).sorted())
-        readIDs = settled.read
         // This machine's cards only: a mark for a card it no longer serves has nowhere to go.
-        unsent = unsent.filter { !$0.key.hasPrefix(machine + "|") }.merging(settled.unsent) { _, new in new }
-        met.insert(machine)
-        saveMarks()
-        UserDefaults.standard.set(met.sorted(), forKey: "feed.read.met")
-        Task { await sendMarks() }
+        let unsent = unsent.filter { !$0.key.hasPrefix(machine + "|") }.merging(settled.unsent) { _, new in new }
+        // Written only when they changed: a write of `readIDs` publishes.
+        if settled.read != readIDs || unsent != self.unsent {
+            let dropped = readIDs.subtracting(settled.read)
+            readOrder.removeAll { dropped.contains($0) }
+            readOrder.append(contentsOf: settled.read.subtracting(readIDs).sorted())
+            if settled.read != readIDs { readIDs = settled.read }
+            self.unsent = unsent
+            saveMarks()
+        }
+        if met.insert(machine).inserted { UserDefaults.standard.set(met.sorted(), forKey: "feed.read.met") }
+        if !unsent.isEmpty { Task { await sendMarks() } }
     }
 
     private func saveMarks() {
@@ -614,6 +659,7 @@ final class FeedStore: ObservableObject {
         defer { sendingMarks = false }
         repeat {
             marksChanged = false
+            let waiting = unsent
             let served = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let marks = unsent.compactMap { id, read in served[id].map { (card: $0, read: read) } }
                 .filter { $0.card.read != nil }
@@ -629,7 +675,7 @@ final class FeedStore: ObservableObject {
                     for card in cards where unsent[card.id] == read { unsent[card.id] = nil }
                 }
             }
-            saveMarks()
+            if unsent != waiting { saveMarks() }
         } while marksChanged
     }
 
@@ -1855,11 +1901,21 @@ private func feedAgo(_ date: Date) -> String {
     min(date, Date()).formatted(.relative(presentation: .named, unitsStyle: .abbreviated))
 }
 
-/// The preview line under a card's title: its summary, or its body as plain text.
+/// The preview line under a card's title: its summary, or its body as plain text. Kept by
+/// text: making one parses the whole body's markdown and links, on every redraw of its row.
+@MainActor
 private func feedPreview(_ entry: FeedEntry) -> String {
-    (entry.summary ?? ChatMessageText.plain(entry.body))
-        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        .trimmingCharacters(in: .whitespaces)
+    FeedPreviews.byText.value(for: .init(text: entry.summary ?? entry.body, markdown: entry.summary == nil)) {
+        (entry.summary ?? ChatMessageText.plain(entry.body))
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+@MainActor
+private enum FeedPreviews {
+    struct Key: Hashable { let text: String, markdown: Bool }
+    static var byText = ChatMarkdownCache.BoundedCache<Key, String>(limit: 1000)
 }
 
 /// A card waiting for the owner, in "Needs you": its buttons sit on the card, and under them
@@ -2250,8 +2306,6 @@ struct FeedReaderView: View {
     private let link: FeedStore.Link?
     /// The card as its machine last listed it, for when it leaves the feed.
     @State private var last: FeedEntry?
-    /// The reading size the owner set for Chat applies to a card too.
-    @AppStorage(ChatTextSize.storageKey) private var fontSize = ChatTextSize.defaultPoints
     /// The agent whose page is open over the card, to ask about it.
     @State private var asking: FeedAskTarget?
     /// On an open card: deciding it (the answer bar), or discussing it with its agent.
@@ -2372,7 +2426,7 @@ struct FeedReaderView: View {
                 }
                 // Measured outside the inset: inside, the bar's own height would feed back into it.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { readerHeight = $0 }
-                .environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
+                .modifier(ChatTextScaled())
             } else if let doubt {
                 VStack(spacing: 14) {
                     if doubt.checking { ProgressView() }
@@ -2384,7 +2438,7 @@ struct FeedReaderView: View {
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.loading {
+            } else if !store.loaded {
                 // A new card's push opens it before the phone has fetched it.
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2449,7 +2503,7 @@ struct FeedReaderView: View {
             guard let answered, answered.asking == pinned else { return }
             store.answered = nil
             // The reply went: it is not offered again if the card comes back.
-            for (key, box) in drafts.boxes where key.asking == answered.asking { box.draft.answer = "" }
+            for (key, box) in drafts.boxes where key.asking == answered.asking { box.answer.text = "" }
             if let next = answered.next.flatMap({ store.entry($0) }) {
                 show(next)
             } else {
@@ -2600,8 +2654,18 @@ struct FeedReaderView: View {
     }
 }
 
-/// The decide bar's text field over the card's buttons, a view of its own: it observes the
-/// card's draft (`FeedDraftBox`), so a keystroke redraws this bar alone. Send answers with
+/// The reading size the owner set for Chat applies to a card too. Read here and not by the
+/// page: any write to the app's defaults redraws the view that holds an `@AppStorage`.
+private struct ChatTextScaled: ViewModifier {
+    @AppStorage(ChatTextSize.storageKey) private var fontSize = ChatTextSize.defaultPoints
+
+    func body(content: Content) -> some View {
+        content.environment(\.chatTextScale, CGFloat(fontSize / ChatTextSize.defaultPoints))
+    }
+}
+
+/// The decide bar's text field over the card's buttons, a view of its own: what is written is
+/// observed by its field and Send alone (`FeedDraftBox`). Send answers with
 /// the text alone, whatever buttons the card has: the owner is never made to pick a choice
 /// they do not want in order to say something else. A button sends the text along with it.
 private struct FeedDecideBar: View {
@@ -2613,7 +2677,6 @@ private struct FeedDecideBar: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        let note = box.draft.answer.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = box.draft.answerImages
         // Nothing is answered while an image is still loading.
         let sending = store.sending.contains(entry.asking) || !images.ready
@@ -2621,28 +2684,13 @@ private struct FeedDecideBar: View {
         HStack(alignment: .bottom, spacing: 8) {
             // Images go with an answer where the card's herdr keeps the owner's messages.
             if store.takesDiscussion(entry) { FeedAttachButton(attached: $box.draft.answerImages) }
-            TextField(entry.replyPlaceholder ?? "Reply", text: $box.draft.answer, axis: .vertical)
-                .lineLimit(1...6)
-                .font(Typography.app(16))
-                .foregroundStyle(Palette.text)
-                .focused($typing)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+            FeedDraftField(placeholder: entry.replyPlaceholder ?? "Reply", draft: box.answer, typing: $typing,
+                           identifier: "feed-reply-field")
                 .background(Palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .accessibilityIdentifier("feed-reply-field")
-            Button {
+            FeedSendButton(draft: box.answer, icon: "arrow.up", iconSize: 16, tint: Palette.text, disabled: sending) {
                 typing = false
-                store.choose(entry, nil, text: note, images: images.images)
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Palette.ground)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(note.isEmpty ? Palette.textFaint : Palette.text))
+                store.choose(entry, nil, text: box.answer.trimmed, images: images.images)
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: .command)
-            .disabled(note.isEmpty || sending)
             .accessibilityLabel("Send")
         }
         .task {
@@ -2657,6 +2705,7 @@ private struct FeedDecideBar: View {
         if !entry.actions.isEmpty || ask != nil {
             FeedActionButtons(entry: entry, sending: sending, onChoose: { action in
                 typing = false
+                let note = box.answer.trimmed
                 store.choose(entry, action, text: note.isEmpty ? nil : note, images: images.images)
             }, onAsk: ask.map { ask in { typing = false; ask() } }, stackCap: 220)
         } else if sending {

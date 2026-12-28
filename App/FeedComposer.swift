@@ -69,9 +69,6 @@ struct FeedAttached {
 /// that paging, switching between deciding and discussing, or a card rewritten under its id
 /// never moves it to another question.
 struct FeedDraft {
-    var text = ""
-    /// The reply to the card (the decide bar).
-    var answer = ""
     /// Images attached to a discussion message.
     var images = FeedAttached()
     /// Images attached to the answer (the decide bar).
@@ -80,10 +77,63 @@ struct FeedDraft {
     var sending = false
 }
 
-/// One card's draft, observed only by the bar that edits it: a keystroke redraws that bar,
-/// not the card above it.
+/// One card's draft, observed only by the bar that edits it. The words are apart from the rest,
+/// observed only by their field and its Send button: a keystroke redraws those two, not the
+/// bar's buttons and not the card above it.
 final class FeedDraftBox: ObservableObject {
     @Published var draft = FeedDraft()
+    /// The message to the card's agent (the discuss bar).
+    let message = FeedDraftText()
+    /// The reply to the card (the decide bar).
+    let answer = FeedDraftText()
+}
+
+final class FeedDraftText: ObservableObject {
+    @Published var text = ""
+    var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+/// The text field of a card's bar.
+struct FeedDraftField: View {
+    let placeholder: String
+    @ObservedObject var draft: FeedDraftText
+    let typing: FocusState<Bool>.Binding
+    let identifier: String
+
+    var body: some View {
+        TextField(placeholder, text: $draft.text, axis: .vertical)
+            .lineLimit(1...6)
+            .font(Typography.app(16))
+            .foregroundStyle(Palette.text)
+            .focused(typing)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .accessibilityIdentifier(identifier)
+    }
+}
+
+/// The round Send button of a card's bar: off while nothing is written.
+struct FeedSendButton: View {
+    @ObservedObject var draft: FeedDraftText
+    let icon: String
+    var iconSize: CGFloat = 15
+    let tint: Color
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let empty = draft.trimmed.isEmpty
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(Palette.ground)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(empty ? Palette.textFaint : tint))
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(empty || disabled)
+    }
 }
 
 /// The thumbnails of what is attached, each with a remove button.
@@ -227,7 +277,6 @@ struct FeedDiscussBar: View {
     private var draft: FeedDraft { box.draft }
 
     var body: some View {
-        let note = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let open = entry.isPending()
         VStack(alignment: .leading, spacing: 6) {
             Label(open ? "讨论 · 不作决定" : "继续补充 · Follow up", systemImage: "bubble.left.and.text.bubble.right")
@@ -236,18 +285,13 @@ struct FeedDiscussBar: View {
             FeedAttachmentStrip(images: $box.draft.images.images)
             HStack(alignment: .bottom, spacing: 6) {
                 FeedAttachButton(attached: $box.draft.images)
-                TextField(open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…", text: $box.draft.text, axis: .vertical)
-                    .lineLimit(1...6)
-                    .font(Typography.app(16))
-                    .foregroundStyle(Palette.text)
-                    .focused($typing)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
+                FeedDraftField(placeholder: open ? "问 agent（不会作为你的决定）" : "继续补充 / Follow up…",
+                               draft: box.message, typing: $typing, identifier: "feed-discuss-field")
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Palette.brand.opacity(0.5)))
-                    .accessibilityIdentifier("feed-discuss-field")
-                Button {
-                    let (typed, images) = (draft.text, draft.images.images)
+                FeedSendButton(draft: box.message, icon: draft.sending ? "ellipsis" : "paperplane.fill", tint: Palette.brand,
+                               disabled: draft.sending || !draft.images.ready) {
+                    let (typed, images) = (box.message.text, draft.images.images)
                     // The draft's own state, not the bar's: paging away and back, or switching
                     // to Decide and back, can't send it twice.
                     let box = box
@@ -255,22 +299,13 @@ struct FeedDiscussBar: View {
                     Task {
                         if await store.discuss(entry, text: typed.trimmingCharacters(in: .whitespacesAndNewlines), images: images) {
                             // Only what went: what was written or attached meanwhile stays.
-                            if box.draft.text == typed { box.draft.text = "" }
+                            if box.message.text == typed { box.message.text = "" }
                             let sent = Set(images.map(\.id))
                             box.draft.images.images.removeAll { sent.contains($0.id) }
                         }
                         box.draft.sending = false
                     }
-                } label: {
-                    Image(systemName: draft.sending ? "ellipsis" : "paperplane.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(Palette.ground)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(note.isEmpty ? Palette.textFaint : Palette.brand))
                 }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(note.isEmpty || draft.sending || !draft.images.ready)
                 .accessibilityLabel(open ? "Send to the agent" : "Send follow-up")
                 .accessibilityIdentifier("feed-discuss-send")
             }

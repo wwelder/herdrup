@@ -610,10 +610,27 @@ public enum FeedCards {
     }
 
     /// ISO 8601, with or without fractional seconds.
+    ///
+    /// Kept by text: a thread is ranked by every date in its history, so a feed built again
+    /// parses the same few thousand dates, and a formatter takes tens of microseconds for each.
     static func parseDate(_ text: String) -> Date? {
-        for formatter in isoFormatters { if let date = formatter.date(from: text) { return date } }
-        return nil
+        if let known = parsedDates.object(forKey: text as NSString) { return known.date }
+        let date = isoFormatters.lazy.compactMap { $0.date(from: text) }.first
+        parsedDates.setObject(ParsedDate(date), forKey: text as NSString)
+        return date
     }
+
+    private final class ParsedDate {
+        let date: Date?
+        init(_ date: Date?) { self.date = date }
+    }
+
+    /// Thread-safe, as `NSCache` is: cards are read off the main thread.
+    private static let parsedDates: NSCache<NSString, ParsedDate> = {
+        let cache = NSCache<NSString, ParsedDate>()
+        cache.countLimit = 20_000
+        return cache
+    }()
 
     private static let isoFormatters: [ISO8601DateFormatter] = {
         let plain = ISO8601DateFormatter()
