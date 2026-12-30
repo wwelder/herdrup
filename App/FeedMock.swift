@@ -58,7 +58,15 @@ enum FeedMock {
             ["source": "fleet", "id": "q-moving", "state": "informational", "read": false,
              "card": card(["title": "Welcome emails", "work": ["state": "moving", "priority": 4,
                            "progress": "187 sent, 186 delivered, 1 bounce", "progress_at": at(20), "eta": "4:25 PM PST",
-                           "next": "Extended watch through 4:25 PM PST", "agent": "host:main/w20"]])],
+                           "next": "Extended watch through 4:25 PM PST", "agent": "host:main/w20"]]),
+             "history": [["at": at(4), "kind": "reply", "text": "One bounce: a mistyped address.", "by": "side-reply", "re": "msg-2"]]],
+            ["source": "fleet", "id": "q-index", "state": "informational", "read": true,
+             "card": card(["title": "Search index rebuild", "work": ["state": "moving", "priority": 1,
+                           "progress": "3 of 8 shards", "progress_at": at(15), "agent": "host:main/w21"]])],
+            ["source": "fleet", "id": "q-notes", "state": "informational", "read": true,
+             "card": card(["title": "Release notes", "date": at(400), "work": ["state": "done", "ended_at": at(390)]]),
+             "history": [["at": at(9), "kind": "reply", "text": "Yes, both languages.", "by": "orchestrator", "re": "msg-3"],
+                         ["at": at(8), "kind": "reply", "text": "The link is on the card.", "by": "side-reply", "re": "msg-3"]]],
             ["source": "fleet", "id": "q-done", "state": "informational", "read": true,
              "card": card(["title": "Feed card images", "work": ["state": "done", "ended_at": at(90)]]),
              "history": [["at": at(200), "kind": "merged", "text": "herdr #42 merged", "by": "worker"],
@@ -67,6 +75,8 @@ enum FeedMock {
         let messages: [[String: Any]] = [
             ["source": "fleet", "id": "q-release", "message": "msg-1", "at": at(50), "text": "Why did round 1 wait a day?",
              "generation": "g2"],
+            ["source": "fleet", "id": "q-moving", "message": "msg-2", "at": at(6), "text": "Why did one bounce?"],
+            ["source": "fleet", "id": "q-notes", "message": "msg-3", "at": at(11), "text": "Are they in both languages?"],
         ]
         // A herdr that keeps the owner's orders and requests: + New card is offered.
         let more = filler(Int(ProcessInfo.processInfo.environment["HERDR_MOCK_FEED_CARDS"] ?? "") ?? 0, at: at, card: card)

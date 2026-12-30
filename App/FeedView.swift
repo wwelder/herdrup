@@ -84,6 +84,8 @@ final class FeedStore: ObservableObject {
     @Published private(set) var readIDs: Set<String>
     @Published private(set) var readSinceSettled: Set<String> = []
     @Published private(set) var starred: [FeedEntry]
+    /// The replies seen on this device: what is not lights a card's "新回复".
+    @Published private(set) var repliesSeen: FeedRepliesSeen
     // What the owner does to a question is kept by its asking (`FeedAsking`), not by the
     // card's id: a source with receipts asks again under the same id, and an answer gets an
     // id of its own. For a card without receipts the two name the same thing.
@@ -216,6 +218,7 @@ final class FeedStore: ObservableObject {
         unsent = defaults.dictionary(forKey: "feed.read.unsent") as? [String: Bool] ?? [:]
         met = Set(defaults.stringArray(forKey: "feed.read.met") ?? [])
         adopted = Set(defaults.stringArray(forKey: "feed.read.adopted") ?? [])
+        repliesSeen = Self.savedRepliesSeen()
         starred = defaults.data(forKey: "feed.starred")
             .flatMap { try? JSONDecoder().decode([FeedEntry].self, from: $0) } ?? []
         // Last launch's cards, so the Feed is full the moment the app opens; `load` refreshes.
@@ -309,7 +312,7 @@ final class FeedStore: ObservableObject {
     var visible: [FeedEntry] {
         switch filter {
         case .all, .feed:
-            return showRead ? settled : settled.filter { !isRead($0) || readSinceSettled.contains($0.id) }
+            return settled.filter(isShown).map(\.head)
         case .answered:
             return FeedCards.answered(entries)
         case .starred:
@@ -325,9 +328,15 @@ final class FeedStore: ObservableObject {
         return settled.count - visible.count
     }
 
-    /// The heads of the filter's settled threads (已读与完成), newest activity first.
-    private var settled: [FeedEntry] {
-        threads.filter { $0.bucket == .settled }.map(\.head)
+    /// The filter's settled threads (已读与完成), newest activity first.
+    private var settled: [FeedThread] {
+        threads.filter { $0.bucket == .settled }
+    }
+
+    /// Whether the timeline shows a settled thread: hidden once read, unless read cards are
+    /// shown, it was read just now, or a reply on it is new.
+    private func isShown(_ thread: FeedThread) -> Bool {
+        showRead || !isRead(thread.head) || readSinceSettled.contains(thread.head.id) || repliesSeen.new(thread) > 0
     }
 
     /// The served entries the filter picks.
@@ -952,9 +961,7 @@ final class FeedStore: ObservableObject {
                 FeedSearch.matches($0, messages: messages[$0.key] ?? [], query: query)
             }
         } else {
-            shown = threads.filter {
-                $0.bucket != .settled || showRead || !isRead($0.head) || readSinceSettled.contains($0.head.id)
-            }
+            shown = threads.filter { $0.bucket != .settled || isShown($0) }
         }
         return FeedBucket.allCases.compactMap { bucket in
             let threads = shown.filter { $0.bucket == bucket }
@@ -1213,6 +1220,51 @@ final class FeedStore: ObservableObject {
 
     /// An answered card is read, on every device, whatever was marked.
     func isRead(_ entry: FeedEntry) -> Bool { entry.reply != nil || readIDs.contains(entry.id) }
+
+    // MARK: New replies
+
+    private static let repliesSeenKey = "feed.replies.seen"
+
+    private static func savedRepliesSeen() -> FeedRepliesSeen {
+        #if DEBUG
+        // The fixture's replies are new at every launch.
+        if FeedMock.listing != nil { return FeedRepliesSeen(since: .distantPast) }
+        #endif
+        if let data = UserDefaults.standard.data(forKey: repliesSeenKey),
+           let saved = try? JSONDecoder().decode(FeedRepliesSeen.self, from: data) { return saved }
+        let fresh = FeedRepliesSeen(since: Date())
+        save(fresh)
+        return fresh
+    }
+
+    private static func save(_ seen: FeedRepliesSeen) {
+        #if DEBUG
+        if FeedMock.listing != nil { return }
+        #endif
+        UserDefaults.standard.set(try? JSONEncoder().encode(seen), forKey: repliesSeenKey)
+    }
+
+    /// How many replies on the entry's card the owner has yet to see.
+    func newReplies(_ entry: FeedEntry) -> Int { thread(entry).map(repliesSeen.new) ?? 0 }
+
+    /// The timeline's cards with a new reply, in the order it shows them.
+    var withNewReplies: [FeedThread] { threads.filter { repliesSeen.new($0) > 0 } }
+
+    /// The owner sees the entry's card as it is now.
+    func seeReplies(_ entry: FeedEntry) {
+        guard let thread = thread(entry), repliesSeen.new(thread) > 0 else { return }
+        repliesSeen.see(thread)
+        // Read only now, so it does not vanish under the reader while read cards are hidden.
+        readSinceSettled.insert(thread.head.id)
+        Self.save(repliesSeen)
+    }
+
+    /// Read, its replies included: "Mark as read".
+    func markRead(_ entries: [FeedEntry]) {
+        setRead(entries, true)
+        entries.forEach(seeReplies)
+    }
+
     func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.asking == entry.asking } }
 
     func setRead(_ entries: [FeedEntry], _ read: Bool) {
@@ -1378,9 +1430,9 @@ struct FeedView: View {
                 .accessibilityLabel("New card")
                 .accessibilityIdentifier("feed-new-card")
             }
-            let unread = store.visible.filter { !store.isRead($0) }
+            let unread = store.visible.filter { !store.isRead($0) || store.newReplies($0) > 0 }
             Button {
-                store.setRead(unread, true)
+                store.markRead(unread)
                 store.settle()
             } label: {
                 Image(systemName: "checkmark.circle")
@@ -1421,6 +1473,7 @@ struct FeedView: View {
         let buckets = store.buckets
         let entries = store.visible
         return List {
+            if store.showsBuckets, !store.searching { newRepliesRow }
             if store.showsBuckets {
                 ForEach(buckets, id: \.bucket) { group in
                     if group.bucket == .settled {
@@ -1500,6 +1553,33 @@ struct FeedView: View {
         .refreshable { store.settle(); await store.load() }
     }
 
+    /// Over the buckets while a card has a new reply, which may be far down in a lower one:
+    /// how many cards, and a tap opens the first.
+    @ViewBuilder
+    private var newRepliesRow: some View {
+        let cards = store.withNewReplies
+        if let first = cards.first {
+            Button { path.append(FeedPage(asking: first.head.asking)) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "bubble.left.fill").font(.system(size: 13, weight: .semibold))
+                    Text(verbatim: "\(cards.count) 张卡片有新回复").font(Typography.app(15, .semibold))
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(Palette.brand)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Palette.brand.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            .listRowBackground(Palette.ground)
+            .listRowSeparator(.hidden)
+            .accessibilityIdentifier("feed-new-replies")
+        }
+    }
+
     private func tint(_ bucket: FeedBucket) -> Color {
         switch bucket {
         case .needsYou: return Palette.waiting
@@ -1516,14 +1596,14 @@ struct FeedView: View {
         let open = { path.append(FeedPage(asking: entry.asking)) }
         Group {
             if entry.isPending() {
-                FeedAskCard(entry: entry, thread: thread, sending: store.sending.contains(entry.asking),
+                FeedAskCard(entry: entry, thread: thread, newReplies: store.newReplies(entry), sending: store.sending.contains(entry.asking),
                             onOpen: open, onReply: { path.append(FeedPage(asking: entry.asking, replying: true)) },
                             onChoose: { store.choose(entry, $0, text: nil) })
                     .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     .listRowSeparator(.hidden)
             } else {
                 Button(action: open) {
-                    FeedWorkRow(thread: thread, read: store.isRead(entry), longest: thread.id == longestBlock(shown))
+                    FeedWorkRow(thread: thread, read: store.isRead(entry), newReplies: store.newReplies(entry), longest: thread.id == longestBlock(shown))
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
@@ -1580,10 +1660,11 @@ struct FeedView: View {
     }
 
     private func row(_ entry: FeedEntry, summary: String? = nil) -> some View {
-        let read = store.isRead(entry)
+        let newReplies = store.newReplies(entry)
+        let read = store.isRead(entry) && newReplies == 0
         let starred = store.isStarred(entry)
         return Button { path.append(FeedPage(asking: entry.asking)) } label: {
-            FeedRow(entry: entry, read: read, starred: starred, output: store.outputs[entry.asking], summary: summary)
+            FeedRow(entry: entry, read: read, starred: starred, newReplies: newReplies, output: store.outputs[entry.asking], summary: summary)
         }
         .buttonStyle(.plain)
         .listRowBackground(Palette.ground)
@@ -1591,8 +1672,8 @@ struct FeedView: View {
         .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
         .swipeActions(edge: .leading) {
             // An answered card stays read.
-            if entry.reply == nil {
-                Button { store.setRead([entry], !read) } label: {
+            if entry.reply == nil || newReplies > 0 {
+                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
                     Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
                 }
                 .tint(Palette.brand)
@@ -1605,8 +1686,8 @@ struct FeedView: View {
             .tint(Palette.waiting)
         }
         .contextMenu {
-            if entry.reply == nil {
-                Button { store.setRead([entry], !read) } label: {
+            if entry.reply == nil || newReplies > 0 {
+                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
                     Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
                 }
             }
@@ -1720,6 +1801,7 @@ private struct NoTopScrollEdgeEffect: ViewModifier {
 private struct FeedMeta: View {
     let entry: FeedEntry
     var starred = false
+    var newReplies = 0
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1738,6 +1820,7 @@ private struct FeedMeta: View {
                     .font(Typography.app(12))
                     .foregroundStyle(Palette.waiting)
             }
+            if newReplies > 0 { FeedNewReplyBadge(count: newReplies) }
             if starred {
                 Image(systemName: "star.fill")
                     .font(.system(size: 11))
@@ -1745,6 +1828,27 @@ private struct FeedMeta: View {
             }
         }
         .foregroundStyle(Palette.textFaint)
+    }
+}
+
+/// "新回复": replies on the card this device has yet to show.
+private struct FeedNewReplyBadge: View {
+    let count: Int
+
+    var body: some View {
+        // Not a Label: a List gives its icon a wide column.
+        HStack(spacing: 4) {
+            Image(systemName: "bubble.left.fill").font(.system(size: 10, weight: .bold)).accessibilityHidden(true)
+            Text(verbatim: count > 1 ? "\(count) 条新回复" : "新回复")
+        }
+        .font(Typography.app(12, .bold))
+        .foregroundStyle(Palette.ground)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Palette.brand))
+        .accessibilityIdentifier("feed-new-reply")
     }
 }
 
@@ -1812,6 +1916,7 @@ private struct FeedChip: View {
 private struct FeedWorkRow: View {
     let thread: FeedThread
     let read: Bool
+    let newReplies: Int
     let longest: Bool
 
     var body: some View {
@@ -1819,11 +1924,11 @@ private struct FeedWorkRow: View {
         let work = thread.work
         HStack(alignment: .top, spacing: 8) {
             Circle()
-                .fill(read ? Color.clear : Palette.brand)
+                .fill(read && newReplies == 0 ? Color.clear : Palette.brand)
                 .frame(width: 8, height: 8)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 4) {
-                FeedMeta(entry: entry)
+                FeedMeta(entry: entry, newReplies: newReplies)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     FeedPriorityBadge(priority: thread.priority)
                     Text(verbatim: entry.title)
@@ -1925,6 +2030,7 @@ private enum FeedPreviews {
 private struct FeedAskCard: View {
     let entry: FeedEntry
     var thread: FeedThread? = nil
+    var newReplies = 0
     let sending: Bool
     let onOpen: () -> Void
     let onReply: () -> Void
@@ -1932,7 +2038,7 @@ private struct FeedAskCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            FeedMeta(entry: entry)
+            FeedMeta(entry: entry, newReplies: newReplies)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 FeedPriorityBadge(priority: thread?.priority)
                 if let round = thread?.round, round > 1 { FeedChip(text: "第\(round)轮", tint: Palette.waiting) }
@@ -2229,6 +2335,7 @@ private struct FeedRow: View {
     let entry: FeedEntry
     let read: Bool
     let starred: Bool
+    var newReplies = 0
     let output: String?
     var summary: String? = nil
 
@@ -2239,7 +2346,7 @@ private struct FeedRow: View {
                 .frame(width: 8, height: 8)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 4) {
-                FeedMeta(entry: entry, starred: starred)
+                FeedMeta(entry: entry, starred: starred, newReplies: newReplies)
                 // An answer still with its asker is read, and not yet behind the owner.
                 let dim = read && !entry.isWaitingForAsker
                 Text(verbatim: entry.title)
@@ -2299,6 +2406,9 @@ struct FeedPage: Hashable {
 struct FeedReaderView: View {
     @ObservedObject private var store = FeedStore.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    /// The page is on screen: not under another tab.
+    @State private var onScreen = false
     /// The asking this page is of: the row's it was opened from, then whichever the owner
     /// pages to. Nil on a notification's page until its card is known.
     @State private var pinned: FeedAsking?
@@ -2477,7 +2587,16 @@ struct FeedReaderView: View {
         // On the page, not on the Feed's stack: in the split layout what is attached to the
         // stack does not present while a card is pushed.
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
-        .onAppear { if let entry, doubt == nil { store.setRead([entry], true) } }
+        .onAppear {
+            onScreen = true
+            if let entry, doubt == nil { store.setRead([entry], true) }
+        }
+        .onDisappear { onScreen = false }
+        // The card's replies are seen while the page is in front of the owner, those that
+        // arrive meanwhile too; one that comes in the background stays new until they return.
+        .onChange(of: onScreen && scenePhase == .active && doubt == nil ? entry.map(store.newReplies) : nil, initial: true) { _, new in
+            if let entry, (new ?? 0) > 0 { store.seeReplies(entry) }
+        }
         // A notification's card is known: the page is that card's from now on.
         .onChange(of: pinned == nil ? link.flatMap { store.linked($0) }?.asking : nil, initial: true) { _, found in
             guard let found, let entry = store.entry(found) else { return }
