@@ -141,6 +141,30 @@ final class UnifiedFeedTests: XCTestCase {
         attach(app, "unified-feed-discussed")
     }
 
+    /// A reply lights its card and the row over the buckets, until the card is opened.
+    func testANewReplyLightsItsCardUntilOpened() {
+        let app = launch()
+        let row = element(app, "feed-new-replies")
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "no row over the buckets")
+        XCTAssertTrue(row.label.contains("3 张卡片有新回复"), row.label)
+        attach(app, "new-reply-badges-top")
+        let moving = element(app, "feed-work-q-moving"), index = element(app, "feed-work-q-index")
+        for _ in 0..<4 where !(index.exists && index.isHittable) { app.swipeUp() }
+        XCTAssertTrue(moving.label.contains("新回复"), moving.label)
+        XCTAssertFalse(index.label.contains("新回复"), index.label)
+        XCTAssertLessThan(moving.frame.minY, index.frame.minY, "the card just replied on is not first in its bucket")
+        attach(app, "new-reply-badges-lower")
+        moving.tap()
+        XCTAssertTrue(labelled(app, "One bounce: a mistyped address.").waitForExistence(timeout: 10), "the reply is not on the card")
+        attach(app, "new-reply-opened")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(moving.waitForExistence(timeout: 5))
+        XCTAssertFalse(moving.label.contains("新回复"), "opening the card did not clear it: \(moving.label)")
+        attach(app, "new-reply-cleared")
+        for _ in 0..<4 where !(row.exists && row.isHittable) { app.swipeDown() }
+        XCTAssertTrue(row.label.contains("2 张卡片有新回复"), row.label)
+    }
+
     func testEveryBucketGoesByItsNewestEvent() {
         let app = launch()
         let vendor = element(app, "feed-work-q-vendor")
@@ -161,9 +185,10 @@ final class UnifiedFeedTests: XCTestCase {
         search.typeText("vendor")
         XCTAssertTrue(element(app, "feed-work-q-vendor").waitForExistence(timeout: 5), "the match is not shown")
         XCTAssertFalse(element(app, "feed-work-q-moving").exists, "a card that does not match is shown")
+        XCTAssertFalse(element(app, "feed-ask-mock-machine|fleet/q-release").exists, "a card that does not match is shown")
         attach(app, "unified-feed-search")
         element(app, "feed-search-clear").tap()
-        XCTAssertTrue(element(app, "feed-work-q-moving").waitForExistence(timeout: 5), "clearing the search did not bring the feed back")
+        XCTAssertTrue(element(app, "feed-ask-mock-machine|fleet/q-release").waitForExistence(timeout: 5), "clearing the search did not bring the feed back")
     }
 
     func testANewCardGoesToASourceOfTheMachine() {
@@ -182,6 +207,7 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
         send.tap()
         XCTAssertTrue(title.waitForNonExistence(timeout: 5), "the sheet stayed open after the card was sent")
+        if !labelled(app, "Rotate the staging certificates").waitForExistence(timeout: 3) { app.swipeUp() }
         XCTAssertTrue(labelled(app, "Rotate the staging certificates").waitForExistence(timeout: 5),
                       "the new card is not in the Feed")
         XCTAssertTrue(labelled(app, "等待接入").exists, "the new card does not say it waits to be taken on")
