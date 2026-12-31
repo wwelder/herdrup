@@ -1044,9 +1044,10 @@ final class FeedStore: ObservableObject {
     /// Whether the card's machine keeps the owner's messages (`feed.discuss`).
     /// Only the card its machine lists now, as shown: a starred or kept copy may name an id
     /// asked again since. A kept round without a generation names its question by id alone,
-    /// which may be a newer asking, so it takes none.
+    /// which may be a newer asking, so it takes none. A request no card has taken on yet takes
+    /// them too, and the card that takes it on shows them (`FeedThreads.followingRequests`).
     func takesDiscussion(_ entry: FeedEntry) -> Bool {
-        guard entry.request == nil, current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
+        guard current(entry.machine), machines[entry.machine ?? ""]?.messages != nil,
               let listed = self.entry(entry.asking), listed.shown == entry.shown else { return false }
         return entry.question?.generation != nil || !entry.isKept
     }
@@ -1069,7 +1070,7 @@ final class FeedStore: ObservableObject {
             let tokens = Set((all[key] ?? []).map { FeedThreads.exact($0.message) })
             all[key, default: []] += sent.filter { !tokens.contains(FeedThreads.exact($0.message)) }
         }
-        return all
+        return FeedThreads.followingRequests(all, cards: entries)
     }
 
 
@@ -1108,7 +1109,11 @@ final class FeedStore: ObservableObject {
             await FeedImageLoader.keep(images.map(\.data))
         } catch {
             for image in uploads { await client.feedDiscardUpload(image.uploadID) }
-            failure = Failure(message: Self.describe(error))
+            // An older herdr knows no card by a request's token.
+            let old = entry.request != nil && (error as? APIError)?.code == "feed_card_not_found"
+            failure = Failure(title: "Not sent", message: old
+                ? "The herdr on this machine takes a follow-up only once a card is picked up. Update herdr there from Settings."
+                : Self.describe(error))
             return false
         }
         await load(fresh: true)
@@ -2608,7 +2613,13 @@ struct FeedReaderView: View {
                 last = listed
             } else if let request = last?.request,
                       let taken = store.entries.first(where: { $0.machine == last?.machine && $0.from == request.reference }) {
-                // The request the page shows was taken on: the page goes on to its card.
+                // The request the page shows was taken on: the page goes on to its card, with
+                // the follow-up being written.
+                let written = last.flatMap { drafts.boxes[DraftKey(asking: $0.asking, shown: $0.shown)] }
+                if let written, !written.message.trimmed.isEmpty || !written.draft.images.images.isEmpty {
+                    drafts.boxes[DraftKey(asking: taken.asking, shown: taken.shown)] = written
+                    discussing = true
+                }
                 pinned = taken.asking
             }
         }
@@ -3116,7 +3127,8 @@ private struct FeedEventRow: View {
             .accessibilityIdentifier("feed-event")
             // Apart from the line read as one: each image opens on its own.
             if let images = event.images, !images.isEmpty {
-                FeedImagesRow(entry: card, height: 64, opensFullSize: true, owned: images, token: event.imageToken)
+                FeedImagesRow(entry: card, height: 64, opensFullSize: true, owned: images, token: event.imageToken,
+                              message: event.message)
                     .padding(.leading, 26)
             }
         }
