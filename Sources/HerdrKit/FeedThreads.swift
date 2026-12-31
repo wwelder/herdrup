@@ -472,6 +472,27 @@ public enum FeedThreads {
                 && FeedCards.parseDate(request.at).map { now.timeIntervalSince($0) < requestWindow } ?? true
         }.map { $0.card(machine: machine) }
     }
+
+    /// `messages` (by thread `key`) with those the owner sent on a request moved to the card of
+    /// `cards` published for it, oldest first with that card's own. herdr keeps them under the
+    /// request's token, whichever card, of whichever source, takes it on.
+    public static func followingRequests(_ messages: [String: [FeedMessage]], cards: [FeedEntry]) -> [String: [FeedMessage]] {
+        var result = messages
+        for card in cards {
+            guard let from = card.from, from.hasPrefix("owner/") else { continue }
+            let machine = card.machine.map { exact($0) + "|" } ?? "", request = "/" + exact(String(from.dropFirst("owner/".count)))
+            let own = key(card)
+            // A card's rounds all name the request: the first one moves its messages.
+            for sent in result.keys where sent != own && sent.hasPrefix(machine) && sent.hasSuffix(request) {
+                let moved = (result[own] ?? []) + (result.removeValue(forKey: sent) ?? [])
+                result[own] = moved.enumerated().sorted {
+                    let (a, b) = ($0.element.date ?? .distantPast, $1.element.date ?? .distantPast)
+                    return a != b ? a < b : $0.offset < $1.offset
+                }.map(\.element)
+            }
+        }
+        return result
+    }
 }
 
 /// One line of a card's "历史与进展": asked, answered, a receipt, a publisher's step, or

@@ -211,5 +211,19 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(labelled(app, "Rotate the staging certificates").waitForExistence(timeout: 5),
                       "the new card is not in the Feed")
         XCTAssertTrue(labelled(app, "等待接入").exists, "the new card does not say it waits to be taken on")
+        // It takes a follow-up before any source takes it on.
+        labelled(app, "Rotate the staging certificates").tap()
+        let field = element(app, "feed-discuss-field")
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "no follow-up on a card that waits to be taken on")
+        XCTAssertTrue(labelled(app, "等待接入").exists, "the opened card is not the one that waits")
+        attach(app, "waiting-card-follow-up")
+        field.tap()
+        field.typeText("Include the wildcard one too")
+        attach(app, "waiting-card-follow-up-typed")
+        element(app, "feed-discuss-send").tap()
+        XCTAssertTrue(labelled(app, "已送达").waitForExistence(timeout: 5), "the follow-up is not on the card")
+        XCTAssertTrue(labelled(app, "Include the wildcard one too").exists)
+        XCTAssertTrue(field.exists, "a second follow-up is not offered")
+        attach(app, "waiting-card-follow-up-sent")
     }
 }

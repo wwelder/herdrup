@@ -184,6 +184,18 @@ final class FeedThreadTests: XCTestCase {
         let taken = try entries([file("redis", #"{"title":"Redis","from":"owner/r1","work":{"state":"moving"}}"#)])
         XCTAssertEqual(taken[0].from, "owner/r1")
         XCTAssertTrue(FeedThreads.waitingRequests([request], cards: taken, machine: "m1", at: now).isEmpty)
+        // A follow-up sent on the request stays on it while it waits, then goes with the card
+        // that took it on, before that card's own, even one of another source.
+        let early = FeedMessage(source: "fleet", id: "r1", message: "m1", at: "2026-12-18T11:50:00Z", text: "and the replicas")
+        let own = FeedMessage(source: "fleet", id: "redis", message: "m2", at: "2026-12-18T11:55:00Z", text: "later")
+        let key = { (id: String) in FeedThreads.key(machine: "m1", source: "fleet", id: id) }
+        let sent = [key("r1"): [early], key("redis"): [own]]
+        XCTAssertEqual(FeedThreads.followingRequests(sent, cards: waiting), sent)
+        XCTAssertEqual(FeedThreads.threads(waiting, messages: sent, at: now)[0].updatedAt, max(early.date!, card.date!))
+        XCTAssertEqual(FeedThreads.followingRequests(sent, cards: taken + taken), [key("redis"): [early, own]])
+        // The same token on another machine is another request.
+        let elsewhere = [FeedThreads.key(machine: "m2", source: "fleet", id: "r1"): [early]]
+        XCTAssertEqual(FeedThreads.followingRequests(elsewhere, cards: taken), elsewhere)
         // A `from` of the wrong type is dropped alone.
         XCTAssertNil(try FeedCards.entry(file("x", #"{"title":"x","from":7}"#)).from)
         // The request card survives the cache.

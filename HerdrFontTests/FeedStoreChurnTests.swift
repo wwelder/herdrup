@@ -49,5 +49,18 @@ final class FeedStoreChurnTests: XCTestCase {
         XCTAssertEqual(store.messages(thread).count, before + 1, "a message sent drops the kept threads")
         XCTAssertEqual(store.messages(thread).last?.text, "churn test")
         XCTAssertEqual(store.threads.first { $0.key == thread.key }?.updatedAt, thread.updatedAt)
+
+        // A new card no source has taken on takes a follow-up too; so does an answered card
+        // whose receipt is still to come.
+        let created = await store.create(on: FeedMock.machine, source: "fleet", title: "New", body: "")
+        XCTAssertTrue(created)
+        let request = try XCTUnwrap(store.entries.first { $0.request != nil })
+        XCTAssertTrue(store.takesDiscussion(request))
+        let followed = await store.discuss(request, text: "one more thing")
+        XCTAssertTrue(followed)
+        XCTAssertEqual(store.messages(try XCTUnwrap(store.thread(request))).map(\.text), ["one more thing"])
+        let answered = store.entries.filter { $0.state == .answeredWaiting && $0.question?.generation != nil }
+        XCTAssertFalse(answered.isEmpty, "the fixture has no answered card that waits for its receipt")
+        for card in answered { XCTAssertTrue(store.takesDiscussion(card), card.id) }
     }
 }
