@@ -1425,7 +1425,7 @@ struct FeedView: View {
         .sheet(isPresented: $open.creating) { FeedCreateSheet() }
         .task {
             await store.load()
-            await FeedRehearsal.run()
+            await FeedRehearsal.run { open.pages.isEmpty }
         }
         // Live while on screen: `feed.changed`, with a light poll on a herdr without it.
         .task(id: scenePhase == .active) {
@@ -1461,7 +1461,8 @@ private struct FeedBarButton: ButtonStyle {
 enum FeedRehearsal {
     private static var done = false
 
-    static func run() async {
+    /// `wanted`: no card is open yet, which would have set all this up itself.
+    static func run(wanted: @escaping @MainActor () -> Bool) async {
         // The timeline is drawn first.
         try? await Task.sleep(for: .milliseconds(700))
         guard !done, !Task.isCancelled else { return }
@@ -1473,7 +1474,7 @@ enum FeedRehearsal {
         done = true
         // In the default mode: never in the middle of a scroll.
         RunLoop.main.perform(inModes: [.default]) {
-            MainActor.assumeIsolated { draw(entry, in: scene) }
+            MainActor.assumeIsolated { if wanted() { draw(entry, in: scene) } }
         }
     }
 
@@ -2898,7 +2899,7 @@ struct FeedReaderView: View {
             }
         }
         .onChange(of: store.answered) { _, answered in
-            guard let answered, answered.asking == pinned else { return }
+            guard !rehearsal, let answered, answered.asking == pinned else { return }
             store.answered = nil
             // The reply went: it is not offered again if the card comes back.
             for (key, box) in drafts.boxes where key.asking == answered.asking { box.answer.text = "" }
