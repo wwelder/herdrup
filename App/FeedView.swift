@@ -59,7 +59,7 @@ final class FeedStore: ObservableObject {
             // ponytail: `newest` stays in the activity's state, unused; drop it with the state's next change.
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
-            threadCache = nil
+            contentChanged()
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -195,7 +195,12 @@ final class FeedStore: ObservableObject {
         /// kept. A machine edited in place keeps its id, not its feed.
         var endpoint: String? = nil
     }
-    private var machines: [String: Served] = [:] { didSet { threadCache = nil } }
+    private var machines: [String: Served] = [:] { didSet { contentChanged() } }
+
+    /// Each machine's cards as last listed, by source and id, each by its exact bytes. A card listed again unchanged stays
+    /// the value it was: not parsed again, and equal at a glance wherever the feed is compared.
+    private struct ListedCard { let file: FeedCardFile, entry: FeedEntry }
+    private var listedCards: [String: [String: ListedCard]] = [:]
 
     /// Whether what `machine` lists was read over the connection it is saved with now, so an
     /// answer or a message for one of its cards goes where the card came from.
@@ -234,8 +239,12 @@ final class FeedStore: ObservableObject {
         var entries: [FeedEntry]
         var sources: [String]
     }
-    private static let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("feed-cache.json")
+    private static var cacheURL: URL {
+        #if DEBUG
+        if FeedMock.served != nil { return FileManager.default.temporaryDirectory.appendingPathComponent("feed-mock-cache.json") }
+        #endif
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("feed-cache.json")
+    }
 
     /// What the cache file holds, and the write that puts it there.
     private var saved: [String: Cached]?
@@ -470,7 +479,7 @@ final class FeedStore: ObservableObject {
             readingsBegun += 1
             let mine = readingsBegun
             #if DEBUG
-            readMock()
+            await readMock()
             #endif
             await withTaskGroup(of: Void.self) { group in
                 for host in hosts {
@@ -486,6 +495,7 @@ final class FeedStore: ObservableObject {
             objectWillChange.send()
         }
         #if DEBUG
+        if FeedMock.served != nil { saveCache() }
         if FeedMock.listing != nil { return }
         #endif
         if hosts.isEmpty { badge() }
@@ -493,10 +503,28 @@ final class FeedStore: ObservableObject {
     }
 
     #if DEBUG
+    /// Drops what the mock machine listed and the search, for the next test in this process.
+    func forgetMock() {
+        find("")
+        machines[FeedMock.machine] = nil
+        listedCards[FeedMock.machine] = nil
+        sentMessages = [:]
+        merge()
+    }
+
     /// The mock's machine answers a reading: with the fixture the first time, then with what it
     /// has by now. The rest of a reading is the real one, so a test sees what it publishes.
-    private func readMock() {
+    private func readMock() async {
         guard let mock = FeedMock.listing else { return }
+        if let bytes = FeedMock.served {
+            // As a machine's answer arrives: decoded anew each time, off the main thread.
+            guard let listing = await Task.detached(operation: { try? JSONDecoder().decode(HerdrClient.FeedListing.self, from: bytes) }).value
+            else { return }
+            _ = await take(listing, listing.cards ?? [], machine: FeedMock.machine, label: "Mock", endpoint: nil,
+                           reading: readingsBegun, started: generation, asked: Date())
+            merge()
+            return
+        }
         if machines[FeedMock.machine] == nil {
             let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
             machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
@@ -529,43 +557,8 @@ final class FeedStore: ObservableObject {
                 badge()
                 return
             }
-            // Off the main thread: each card is JSON of its own, a few hundred a reading.
-            let (cards, unread) = await Task.detached { [label = host.label] in
-                var cards: [FeedEntry] = []
-                var broken: [String] = []
-                for file in files {
-                    do {
-                        cards.append(try FeedCards.entry(file, machine: machine))
-                    } catch {
-                        broken.append("\(label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
-                    }
-                }
-                return (cards, broken)
-            }.value
-            guard generation == started else { return }
-            var broken = unread
-            if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
-            if let why = listing.ordersError { broken.append("\(host.label): orders: \(why)") }
-            if let why = listing.requestsError { broken.append("\(host.label): requests: \(why)") }
-            machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
-                                       messages: listing.messages, orders: listing.orders, requests: listing.requests,
-                                       readAt: asked, endpoint: host.connectionKey)
-            for card in cards where card.outcome != nil && outputs[card.asking] != nil { outputs[card.asking] = nil }
-            // Only this machine's listing settles what was sent to it, card by card.
-            let listedTokens = Set((listing.messages ?? []).map {
-                FeedThreads.key(machine: machine, source: $0.source, id: $0.id) + "#" + FeedThreads.exact($0.message)
-            })
-            // Written only when something was listed: a write publishes, and redraws the Feed.
-            for key in sentMessages.keys where key.hasPrefix(FeedThreads.exact(machine) + "|")
-                && sentMessages[key]?.contains(where: { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }) == true {
-                sentMessages[key]?.removeAll { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }
-                if sentMessages[key]?.isEmpty == true { sentMessages[key] = nil }
-            }
-            settle(machine, reading: reading, cards: cards)
-            // Before the machine's marks are settled, so what an old mark carries over is
-            // sent up with the rest the first time.
-            adoptLegacyReadMarks(machine, cards)
-            settleMarks(machine, cards)
+            guard await take(listing, files, machine: machine, label: host.label, endpoint: host.connectionKey,
+                             reading: reading, started: started, asked: asked) else { return }
         } catch {
             // Leaving the Feed cancels a reading: that says nothing about the machine.
             if error is CancellationError || Task.isCancelled { return }
@@ -592,6 +585,55 @@ final class FeedStore: ObservableObject {
         badge()
         // After its cards are on screen, and before the reading ends (`hasRead`).
         await learnInstall(host)
+    }
+
+    /// What a machine just listed, put in place. False when an answer overtook the listing.
+    private func take(_ listing: HerdrClient.FeedListing, _ files: [FeedCardFile], machine: String, label: String,
+                      endpoint: String?, reading: Int, started: Int, asked: Date) async -> Bool {
+        // Off the main thread: each card is JSON of its own, a few hundred a reading.
+        let (cards, unread, now) = await Task.detached { [before = listedCards[machine] ?? [:]] in
+            var cards: [FeedEntry] = []
+            var broken: [String] = []
+            var now: [String: ListedCard] = [:]
+            for file in files {
+                let name = FeedThreads.exact(file.source) + "/" + FeedThreads.exact(file.id)
+                do {
+                    let known = before[name].flatMap { $0.file == file ? $0 : nil }
+                    let card = try known ?? ListedCard(file: file, entry: FeedCards.entry(file, machine: machine))
+                    now[name] = card
+                    cards.append(card.entry)
+                } catch {
+                    broken.append("\(label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
+                }
+            }
+            return (cards, broken, now)
+        }.value
+        guard generation == started else { return false }
+        listedCards[machine] = now
+        var broken = unread
+        if let why = listing.messagesError { broken.append("\(label): messages: \(why)") }
+        if let why = listing.ordersError { broken.append("\(label): orders: \(why)") }
+        if let why = listing.requestsError { broken.append("\(label): requests: \(why)") }
+        machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
+                                   messages: listing.messages, orders: listing.orders, requests: listing.requests,
+                                   readAt: asked, endpoint: endpoint)
+        for card in cards where card.outcome != nil && outputs[card.asking] != nil { outputs[card.asking] = nil }
+        // Only this machine's listing settles what was sent to it, card by card.
+        let listedTokens = Set((listing.messages ?? []).map {
+            FeedThreads.key(machine: machine, source: $0.source, id: $0.id) + "#" + FeedThreads.exact($0.message)
+        })
+        // Written only when something was listed: a write publishes, and redraws the Feed.
+        for key in sentMessages.keys where key.hasPrefix(FeedThreads.exact(machine) + "|")
+            && sentMessages[key]?.contains(where: { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }) == true {
+            sentMessages[key]?.removeAll { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }
+            if sentMessages[key]?.isEmpty == true { sentMessages[key] = nil }
+        }
+        settle(machine, reading: reading, cards: cards)
+        // Before the machine's marks are settled, so what an old mark carries over is
+        // sent up with the rest the first time.
+        adoptLegacyReadMarks(machine, cards)
+        settleMarks(machine, cards)
+        return true
     }
 
     /// `machine` listed its feed (`cards`) in `reading`. The answers sent to it before that
@@ -698,7 +740,9 @@ final class FeedStore: ObservableObject {
         // Each is written only when it changed: every write publishes, and redraws the Feed
         // and an open card, which a reading every 2 s (`FeedAwaiting`) mostly does not change.
         let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
-        if entries != self.entries { self.entries = entries }
+        if entries != self.entries {
+            self.entries = entries
+        }
         let sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         if sources != self.sources { self.sources = sources }
         let unreadable = all.flatMap(\.unreadable).sorted()
@@ -903,7 +947,7 @@ final class FeedStore: ObservableObject {
     // MARK: - Unified Feed (#106)
 
     /// Messages sent from here that their machine has yet to list, by `FeedThread.key`.
-    @Published private(set) var sentMessages: [String: [FeedMessage]] = [:] { didSet { threadCache = nil } }
+    @Published private(set) var sentMessages: [String: [FeedMessage]] = [:] { didSet { contentChanged() } }
     /// Messages sent from here that wait for their reply: the Feed reads every 2 s meanwhile.
     @Published private(set) var awaiting = FeedAwaiting()
 
@@ -932,21 +976,58 @@ final class FeedStore: ObservableObject {
     }
     /// Dropped when `entries`, `machines` or `sentMessages` change.
     private var threadCache: ThreadCache?
+    private let threadMemory = FeedThreadMemory()
+
+    /// `entries`, `machines` or `sentMessages` changed: what was built from them is built again,
+    /// and a search still running or already answered is made again.
+    private func contentChanged() {
+        threadCache = nil
+        if !FeedSearch.words(query).isEmpty { find(query) }
+    }
 
     // ponytail: a card's bucket also moves with the clock (a question past its deadline), so a
     // cache older than 10 s is built again at the next read; a timer per deadline if that lags.
     private func cachedThreads() -> ThreadCache {
         if let cache = threadCache, Date().timeIntervalSince(cache.builtAt) < 10 { return cache }
         let messages = buildMessages()
-        let cache = ThreadCache(messages: messages, all: FeedThreads.threads(entries, messages: messages, orders: orders))
+        let cache = ThreadCache(messages: messages, all: FeedThreads.threads(entries, messages: messages, orders: orders, memory: threadMemory))
         threadCache = cache
         return cache
     }
 
-    /// What the owner searches for: while it holds a word, the timeline shows every card that
-    /// matches, in any bucket and source, read or not (`FeedSearch`).
-    @Published var query = ""
-    var searching: Bool { !FeedSearch.words(query).isEmpty }
+    /// What the owner searches for. Not published: what is typed redraws its field alone.
+    private(set) var query = ""
+    /// The cards that match it, by thread `key`: while set, the timeline shows those, in any
+    /// bucket and source, read or not. Nil without a search, and until the first answer.
+    @Published private(set) var found: Set<String>?
+    var searching: Bool { found != nil }
+    private let searcher = FeedSearcher()
+    private var search: Task<Void, Never>?
+
+    /// Searches every card for `query` off the main thread, once the typing rests.
+    func find(_ query: String) {
+        self.query = query
+        search?.cancel()
+        guard !FeedSearch.words(query).isEmpty else {
+            if found != nil { found = nil }
+            return
+        }
+        search = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await searchNow()
+        }
+    }
+
+    private func searchNow() async {
+        let cards = cachedThreads().all.map {
+            FeedSearcher.Card(thread: $0, messages: allMessages[$0.key] ?? [], version: threadMemory.version($0.key))
+        }
+        let keys = await searcher.search(query, in: cards)
+        // Cancelled by another letter, or by a change to what it searched.
+        if !Task.isCancelled, keys != found { found = keys }
+    }
+
     /// The timeline shows buckets: for All, one source, or a search.
     var showsBuckets: Bool { searching || filter.isTimeline }
 
@@ -955,11 +1036,8 @@ final class FeedStore: ObservableObject {
     var buckets: [(bucket: FeedBucket, threads: [FeedThread])] {
         guard showsBuckets else { return [] }
         let shown: [FeedThread]
-        if searching {
-            let messages = allMessages
-            shown = cachedThreads().all.filter {
-                FeedSearch.matches($0, messages: messages[$0.key] ?? [], query: query)
-            }
+        if let found {
+            shown = cachedThreads().all.filter { found.contains($0.key) }
         } else {
             shown = threads.filter { $0.bucket != .settled || isShown($0) }
         }
@@ -1306,18 +1384,12 @@ final class FeedStore: ObservableObject {
 /// the timeline picker (all, starred, one source).
 struct FeedView: View {
     @ObservedObject private var store = FeedStore.shared
-    @State private var path: [FeedPage] = []
+    @StateObject private var open = FeedOpen()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var creating = false
 
     var body: some View {
-        NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                header
-                content
-            }
-            .background(Palette.ground)
-            .toolbar(.hidden, for: .navigationBar)
+        NavigationStack(path: $open.pages) {
+            FeedTimeline(open: open)
             .navigationDestination(for: FeedPage.self) { page in
                 // Keyed by the page: a notification tapped while another card is being read,
                 // or tapped again, replaces the path's one element with a page of its own,
@@ -1326,25 +1398,31 @@ struct FeedView: View {
                 FeedReaderView(page: page).id(page)
             }
         }
+        #if DEBUG
+        // What a tap on a row does, for the frame test (`FeedFrameTests`); nil goes back.
+        .onReceive(NotificationCenter.default.publisher(for: FeedMock.tap)) { tap in
+            open.pages = (tap.object as? FeedEntry).map { [FeedPage(asking: $0.asking)] } ?? []
+        }
+        #endif
         .onChange(of: store.opening, initial: true) { _, opening in
             guard let opening else { return }
             store.opening = nil
             if opening.card.isEmpty {
                 // A Live Activity tap that names no card closes any open reader, so the
                 // unanswered cards on top of the timeline show rather than an old card.
-                path = []
+                open.pages = []
                 if !store.filter.isTimeline { store.filter = .all }
             } else {
                 // The page is opened by what the notification carries, not by whichever card
                 // the phone holds under that name now: it finds its card itself, by what the
                 // machines list from now on (`FeedReaderView`).
-                path = [FeedPage(link: store.link(opening))]
+                open.pages = [FeedPage(link: store.link(opening))]
                 return
             }
             Task { await store.load() }
         }
-        .modifier(FeedAnswerPrompts(shown: path.isEmpty && !creating))
-        .sheet(isPresented: $creating) { FeedCreateSheet() }
+        .modifier(FeedAnswerPrompts(shown: open.pages.isEmpty && !open.creating))
+        .sheet(isPresented: $open.creating) { FeedCreateSheet() }
         .task { await store.load() }
         // Live while on screen: `feed.changed`, with a light poll on a herdr without it.
         .task(id: scenePhase == .active) {
@@ -1354,46 +1432,55 @@ struct FeedView: View {
             Task { await store.load() }
         }
     }
+}
+
+#if targetEnvironment(macCatalyst)
+/// A button of the page's bottom bar on the Mac, as the system's bar draws it.
+private struct FeedBarButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .labelStyle(.iconOnly)
+            .font(.system(size: 17))
+            .foregroundStyle(Palette.text.opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.3))
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
+    }
+}
+#endif
+
+/// The pages open over the timeline. The timeline opens them and does not observe them: opening
+/// or closing a card does not redraw the list under it.
+@MainActor
+final class FeedOpen: ObservableObject {
+    @Published var pages: [FeedPage] = []
+    @Published var creating = false
+}
+
+private struct FeedTimeline: View {
+    @ObservedObject private var store = FeedStore.shared
+    let open: FeedOpen
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            content
+        }
+        .background(Palette.ground)
+        .toolbar(.hidden, for: .navigationBar)
+    }
 
     // MARK: - Header
 
     private var header: some View {
         VStack(spacing: 6) {
             titleBar
-            searchField
+            FeedSearchField()
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .padding(.bottom, 6)
-    }
-
-    /// Search across every card, whatever the timeline shows (`FeedStore.query`).
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Palette.textFaint)
-            TextField("搜索卡片", text: $store.query)
-                .font(Typography.app(15))
-                .foregroundStyle(Palette.text)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .accessibilityIdentifier("feed-search")
-            if !store.query.isEmpty {
-                Button { store.query = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Palette.textFaint)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-                .accessibilityIdentifier("feed-search-clear")
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var titleBar: some View {
@@ -1422,7 +1509,7 @@ struct FeedView: View {
             .accessibilityIdentifier("feed-timeline")
             Spacer(minLength: 8)
             if !store.createHosts.isEmpty {
-                Button { creating = true } label: {
+                Button { open.creating = true } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Palette.text)
@@ -1474,10 +1561,31 @@ struct FeedView: View {
         }
     }
 
+    /// A lazy stack where its rows can be swiped (iOS 27), which puts a row on screen in well
+    /// under the time a `List` needs: a `List` drops a frame for nearly every row it makes,
+    /// however simple the row.
     private var timeline: some View {
+        Group {
+            if #available(iOS 27.0, *) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) { rows }
+                }
+                .swipeActionsContainer()
+            } else {
+                List { rows }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .modifier(NoTopScrollEdgeEffect())
+        .refreshable { store.settle(); await store.load() }
+    }
+
+    @ViewBuilder private var rows: some View {
         let buckets = store.buckets
         let entries = store.visible
-        return List {
+        Group {
             if store.showsBuckets, !store.searching { newRepliesRow }
             if store.showsBuckets {
                 ForEach(buckets, id: \.bucket) { group in
@@ -1494,9 +1602,10 @@ struct FeedView: View {
                             }
                         }
                     } else {
+                        let longest = longestBlock(group.threads)
                         Section {
                             ForEach(group.threads) { thread in
-                                activeRow(thread, in: group.threads)
+                                activeRow(thread, longest: thread.id == longest)
                             }
                         } header: {
                             sectionHeader("\(group.bucket.title) (\(group.threads.count))", tint: tint(group.bucket))
@@ -1522,8 +1631,7 @@ struct FeedView: View {
                      : "Nothing here yet.")
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
-                    .listRowBackground(Palette.ground)
-                    .listRowSeparator(.hidden)
+                    .feedRow(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
             }
             if !store.searching, store.filter.isTimeline, store.hiddenReadCount > 0 || (store.showRead && entries.contains(where: store.isRead)) {
                 Button { store.showRead.toggle() } label: {
@@ -1535,8 +1643,7 @@ struct FeedView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .listRowBackground(Palette.ground)
-                .listRowSeparator(.hidden)
+                .feedRow(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
                 .accessibilityIdentifier("feed-show-read")
             }
             ForEach(store.unreadable, id: \.self) { problem in
@@ -1547,15 +1654,9 @@ struct FeedView: View {
                 }
                 .font(Typography.app(13))
                 .foregroundStyle(Palette.textFaint)
-                .listRowBackground(Palette.ground)
-                .listRowSeparator(.hidden)
+                .feedRow(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
             }
         }
-        .listStyle(.plain)
-        .scrollDismissesKeyboard(.immediately)
-        .scrollContentBackground(.hidden)
-        .modifier(NoTopScrollEdgeEffect())
-        .refreshable { store.settle(); await store.load() }
     }
 
     /// Over the buckets while a card has a new reply, which may be far down in a lower one:
@@ -1564,7 +1665,7 @@ struct FeedView: View {
     private var newRepliesRow: some View {
         let cards = store.withNewReplies
         if let first = cards.first {
-            Button { path.append(FeedPage(asking: first.head.asking)) } label: {
+            Button { open.pages.append(FeedPage(asking: first.head.asking)) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "bubble.left.fill").font(.system(size: 13, weight: .semibold))
                     Text(verbatim: "\(cards.count) 张卡片有新回复").font(Typography.app(15, .semibold))
@@ -1578,9 +1679,7 @@ struct FeedView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-            .listRowBackground(Palette.ground)
-            .listRowSeparator(.hidden)
+            .feedRow(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
             .accessibilityIdentifier("feed-new-replies")
         }
     }
@@ -1595,32 +1694,11 @@ struct FeedView: View {
     }
 
     /// A row of buckets 1–3: the question card with its buttons, or the workstream's line.
-    @ViewBuilder
-    private func activeRow(_ thread: FeedThread, in shown: [FeedThread]) -> some View {
+    private func activeRow(_ thread: FeedThread, longest: Bool) -> some View {
         let entry = thread.head
-        let open = { path.append(FeedPage(asking: entry.asking)) }
-        Group {
-            if entry.isPending() {
-                FeedAskCard(entry: entry, thread: thread, newReplies: store.newReplies(entry), sending: store.sending.contains(entry.asking),
-                            onOpen: open, onReply: { path.append(FeedPage(asking: entry.asking, replying: true)) },
-                            onChoose: { store.choose(entry, $0, text: nil) })
-                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                    .listRowSeparator(.hidden)
-            } else {
-                Button(action: open) {
-                    FeedWorkRow(thread: thread, read: store.isRead(entry), newReplies: store.newReplies(entry), longest: thread.id == longestBlock(shown))
-                }
-                .buttonStyle(.plain)
-                .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
-                .listRowSeparatorTint(Palette.hairlineQuiet)
-            }
-        }
-        .listRowBackground(Palette.ground)
-        .contextMenu {
-            Button { store.toggleStar(entry) } label: {
-                Label(store.isStarred(entry) ? "Unstar" : "Star", systemImage: store.isStarred(entry) ? "star.slash" : "star")
-            }
-        }
+        return FeedActiveRow(thread: thread, pending: entry.isPending(), read: store.isRead(entry),
+                             newReplies: store.repliesSeen.new(thread), sending: store.sending.contains(entry.asking),
+                             longest: longest, starred: store.isStarred(entry), minute: store.clockDrawn, open: open)
     }
 
     /// The thread blocked longest, when more than one is really blocked (not a scheduled wait).
@@ -1632,17 +1710,17 @@ struct FeedView: View {
 
     /// A settled thread: the card's row and one line about its thread.
     private func settledRow(_ thread: FeedThread) -> some View {
-        row(thread.head, summary: feedThreadSummary(thread))
+        row(thread.head, thread: thread)
     }
 
-    private struct ThreadDay { let day: String; let threads: [FeedThread] }
+    private struct ThreadDay { let day: String; var threads: [FeedThread] }
 
     private func threadDays(_ threads: [FeedThread]) -> [ThreadDay] {
-        var result: [ThreadDay] = []
+        var result: [ThreadDay] = [], names = FeedDayNames()
         for thread in threads {
-            let day = thread.updatedAt.map { GramDates.separator(for: $0).day } ?? "Undated"
+            let day = names.day(thread.updatedAt)
             if result.last?.day == day {
-                result[result.count - 1] = ThreadDay(day: day, threads: result[result.count - 1].threads + [thread])
+                result[result.count - 1].threads.append(thread)
             } else {
                 result.append(ThreadDay(day: day, threads: [thread]))
             }
@@ -1664,56 +1742,22 @@ struct FeedView: View {
             .listRowInsets(EdgeInsets())
     }
 
-    private func row(_ entry: FeedEntry, summary: String? = nil) -> some View {
-        let newReplies = store.newReplies(entry)
-        let read = store.isRead(entry) && newReplies == 0
-        let starred = store.isStarred(entry)
-        return Button { path.append(FeedPage(asking: entry.asking)) } label: {
-            FeedRow(entry: entry, read: read, starred: starred, newReplies: newReplies, output: store.outputs[entry.asking], summary: summary)
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(Palette.ground)
-        .listRowSeparatorTint(Palette.hairlineQuiet)
-        .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16))
-        .swipeActions(edge: .leading) {
-            // An answered card stays read.
-            if entry.reply == nil || newReplies > 0 {
-                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
-                    Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
-                }
-                .tint(Palette.brand)
-            }
-        }
-        .swipeActions(edge: .trailing) {
-            Button { store.toggleStar(entry) } label: {
-                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star.fill")
-            }
-            .tint(Palette.waiting)
-        }
-        .contextMenu {
-            if entry.reply == nil || newReplies > 0 {
-                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
-                    Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
-                }
-            }
-            Button { store.toggleStar(entry) } label: {
-                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star")
-            }
-            if let link = entry.link {
-                ShareLink(item: link)
-            }
-        }
+    private func row(_ entry: FeedEntry, thread: FeedThread? = nil) -> some View {
+        let newReplies = thread.map(store.repliesSeen.new) ?? store.newReplies(entry)
+        return FeedSettledRow(entry: entry, thread: thread, read: store.isRead(entry) && newReplies == 0,
+                              starred: store.isStarred(entry), newReplies: newReplies, output: store.outputs[entry.asking],
+                              minute: store.clockDrawn, open: open)
     }
 
-    private struct Day { let day: String; let entries: [FeedEntry] }
+    private struct Day { let day: String; var entries: [FeedEntry] }
 
     /// Consecutive entries under their day ("Today", "Yesterday", a weekday, a date).
     private func days(_ entries: [FeedEntry], by date: (FeedEntry) -> Date?) -> [Day] {
-        var result: [Day] = []
+        var result: [Day] = [], names = FeedDayNames()
         for entry in entries {
-            let day = date(entry).map { GramDates.separator(for: $0).day } ?? "Undated"
+            let day = names.day(date(entry))
             if result.last?.day == day {
-                result[result.count - 1] = Day(day: day, entries: result[result.count - 1].entries + [entry])
+                result[result.count - 1].entries.append(entry)
             } else {
                 result.append(Day(day: day, entries: [entry]))
             }
@@ -1754,6 +1798,157 @@ struct FeedView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity)
+    }
+}
+
+private extension View {
+    /// A row of the timeline: its insets, and the hairline under it. In the lazy stack they are
+    /// drawn here, in a `List` (before iOS 27) by the list.
+    @ViewBuilder func feedRow(_ insets: EdgeInsets, line: Bool = false) -> some View {
+        if #available(iOS 27.0, *) {
+            padding(insets)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .bottom) {
+                    if line {
+                        // From where the text starts, past the unread dot.
+                        Palette.hairlineQuiet.frame(height: 0.5).padding(.leading, 26).padding(.trailing, 16)
+                    }
+                }
+        } else {
+            listRowInsets(insets)
+                .listRowBackground(Palette.ground)
+                .listRowSeparator(line ? .automatic : .hidden)
+                .listRowSeparatorTint(Palette.hairlineQuiet)
+        }
+    }
+}
+
+/// A row of buckets 1–3. Compared by what it shows, so that a reading redraws the rows it
+/// changed and not every row on screen. `minute` redraws the ages on it.
+private struct FeedActiveRow: View, Equatable {
+    let thread: FeedThread
+    let pending, read: Bool
+    let newReplies: Int
+    let sending, longest, starred: Bool
+    let minute: Date
+    let open: FeedOpen
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.pending == b.pending && a.read == b.read && a.newReplies == b.newReplies && a.sending == b.sending
+            && a.longest == b.longest && a.starred == b.starred && a.minute == b.minute && a.thread == b.thread
+    }
+
+    var body: some View {
+        let entry = thread.head
+        let store = FeedStore.shared
+        let openCard = { open.pages.append(FeedPage(asking: entry.asking)) }
+        Group {
+            if pending {
+                FeedAskCard(entry: entry, thread: thread, newReplies: newReplies, sending: sending,
+                            onOpen: openCard, onReply: { open.pages.append(FeedPage(asking: entry.asking, replying: true)) },
+                            onChoose: { store.choose(entry, $0, text: nil) })
+                    .feedRow(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+            } else {
+                Button(action: openCard) {
+                    FeedWorkRow(thread: thread, read: read, newReplies: newReplies, longest: longest)
+                }
+                .buttonStyle(.plain)
+                .feedRow(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16), line: true)
+            }
+        }
+        .contextMenu {
+            Button { store.toggleStar(entry) } label: {
+                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star")
+            }
+        }
+    }
+}
+
+/// A row of 已读与完成, Starred or Answered: the card, and of a settled thread one line about it.
+/// Compared as `FeedActiveRow` is.
+private struct FeedSettledRow: View, Equatable {
+    let entry: FeedEntry
+    let thread: FeedThread?
+    let read, starred: Bool
+    let newReplies: Int
+    let output: String?
+    let minute: Date
+    let open: FeedOpen
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.read == b.read && a.starred == b.starred && a.newReplies == b.newReplies && a.output == b.output
+            && a.minute == b.minute && a.entry == b.entry && a.thread == b.thread
+    }
+
+    var body: some View {
+        let store = FeedStore.shared
+        Button { open.pages.append(FeedPage(asking: entry.asking)) } label: {
+            FeedRow(entry: entry, read: read, starred: starred, newReplies: newReplies, output: output, summary: thread.flatMap(feedThreadSummary))
+        }
+        .buttonStyle(.plain)
+        .feedRow(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16), line: true)
+        .swipeActions(edge: .leading) {
+            // An answered card stays read.
+            if entry.reply == nil || newReplies > 0 {
+                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
+                    Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
+                }
+                .tint(Palette.brand)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button { store.toggleStar(entry) } label: {
+                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star.fill")
+            }
+            .tint(Palette.waiting)
+        }
+        .contextMenu {
+            if entry.reply == nil || newReplies > 0 {
+                Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
+                    Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
+                }
+            }
+            Button { store.toggleStar(entry) } label: {
+                Label(starred ? "Unstar" : "Star", systemImage: starred ? "star.slash" : "star")
+            }
+            if let link = entry.link {
+                ShareLink(item: link)
+            }
+        }
+    }
+}
+
+/// Search across every card, whatever the timeline shows (`FeedStore.find`).
+private struct FeedSearchField: View {
+    @State private var query = FeedStore.shared.query
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Palette.textFaint)
+            TextField("搜索卡片", text: $query)
+                .font(Typography.app(15))
+                .foregroundStyle(Palette.text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .accessibilityIdentifier("feed-search")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Palette.textFaint)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("feed-search-clear")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onChange(of: query) { _, query in FeedStore.shared.find(query) }
     }
 }
 
@@ -1799,6 +1994,20 @@ private struct NoTopScrollEdgeEffect: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Names of the days of a list in time order ("Today", a weekday, a date): one is worked out
+/// for each day, not for each card.
+private struct FeedDayNames {
+    private var last: (interval: DateInterval, name: String)?
+
+    mutating func day(_ date: Date?) -> String {
+        guard let date else { return "Undated" }
+        if let last, date >= last.interval.start, date < last.interval.end { return last.name }
+        let name = GramDates.separator(for: date).day
+        last = Calendar.current.dateInterval(of: .day, for: date).map { ($0, name) }
+        return name
     }
 }
 
@@ -2016,7 +2225,8 @@ private func feedAgo(_ date: Date) -> String {
 @MainActor
 private func feedPreview(_ entry: FeedEntry) -> String {
     FeedPreviews.byText.value(for: .init(text: entry.summary ?? entry.body, markdown: entry.summary == nil)) {
-        (entry.summary ?? ChatMessageText.plain(entry.body))
+        // The start alone: the rows show three lines of it, and a digest's body is 80 kB.
+        (entry.summary ?? ChatMessageText.plain(String(entry.body.prefix(1500))))
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
     }
@@ -2325,7 +2535,8 @@ private struct FeedStatusLine: View {
 
     private func line(_ icon: String, _ text: String, _ tint: Color) -> some View {
         Label {
-            Text(verbatim: text).lineLimit(lines)
+            // Selectable on the card's own page, where it is whole.
+            Text(verbatim: text).lineLimit(lines).selectableAtRest(lines == nil)
         } icon: {
             Image(systemName: icon).font(.system(size: 12))
         }
@@ -2518,6 +2729,7 @@ struct FeedReaderView: View {
                     article(entry)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                 .id(entry.id)
                 // On a wide window the card takes the width the owner chose for Chat and Gram
                 // (one width for all three), and its edges drag the same way.
@@ -2567,27 +2779,32 @@ struct FeedReaderView: View {
         .background(Palette.ground)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        #if targetEnvironment(macCatalyst)
+        // The system's bar took the Mac over 100 ms to set up, more than the rest of the page.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack(spacing: 0) {
+                starButton(entry).background(Palette.surfaceRaised, in: Circle())
+                Spacer()
+                HStack(spacing: 0) { stepButtons(list, index) }.background(Palette.surfaceRaised, in: Capsule())
+                Spacer()
+                shareButton(entry).background(Palette.surfaceRaised, in: Circle())
+            }
+            .buttonStyle(FeedBarButton())
+            .padding(.horizontal, 10)
+            .frame(height: 56)
+            .background(Palette.ground)
+        }
+        #else
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
-                if let entry {
-                    Button { store.toggleStar(entry) } label: {
-                        Image(systemName: store.isStarred(entry) ? "star.fill" : "star")
-                    }
-                    .accessibilityLabel(store.isStarred(entry) ? "Unstar" : "Star")
-                }
+                starButton(entry)
                 Spacer()
-                Button { move(list, index, -1) } label: { Image(systemName: "chevron.up") }
-                    .disabled(index.map { $0 == 0 } ?? true)
-                    .accessibilityLabel("Previous")
-                Button { move(list, index, 1) } label: { Image(systemName: "chevron.down") }
-                    .disabled(index.map { $0 == list.count - 1 } ?? true)
-                    .accessibilityLabel("Next")
+                stepButtons(list, index)
                 Spacer()
-                if let link = entry?.link {
-                    ShareLink(item: link)
-                }
+                shareButton(entry)
             }
         }
+        #endif
         .modifier(FeedAnswerPrompts(shown: true))
         // On the page, not on the Feed's stack: in the split layout what is attached to the
         // stack does not present while a card is pushed.
@@ -2642,6 +2859,31 @@ struct FeedReaderView: View {
         }
     }
 
+    @ViewBuilder private func starButton(_ entry: FeedEntry?) -> some View {
+        if let entry {
+            Button { store.toggleStar(entry) } label: {
+                Image(systemName: store.isStarred(entry) ? "star.fill" : "star")
+            }
+            .accessibilityLabel(store.isStarred(entry) ? "Unstar" : "Star")
+        }
+    }
+
+    /// The cards before and after this one.
+    @ViewBuilder private func stepButtons(_ list: [FeedEntry], _ index: Int?) -> some View {
+        Button { move(list, index, -1) } label: { Image(systemName: "chevron.up") }
+            .disabled(index.map { $0 == 0 } ?? true)
+            .accessibilityLabel("Previous")
+        Button { move(list, index, 1) } label: { Image(systemName: "chevron.down") }
+            .disabled(index.map { $0 == list.count - 1 } ?? true)
+            .accessibilityLabel("Next")
+    }
+
+    @ViewBuilder private func shareButton(_ entry: FeedEntry?) -> some View {
+        if let link = entry?.link {
+            ShareLink(item: link)
+        }
+    }
+
     /// In the answer bar's place on a page that takes no answer: why, and the way to the Feed.
     private func doubtBar(_ doubt: Doubt) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2661,7 +2903,9 @@ struct FeedReaderView: View {
     }
 
     private func article(_ entry: FeedEntry) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        // Lazy, down to each paragraph and each line of the history: every text here can be
+        // selected, which costs UIKit some milliseconds apiece to set up and again to take down.
+        LazyVStack(alignment: .leading, spacing: 0) {
             FeedMeta(entry: entry)
             Group {
                 if let link = entry.link {
@@ -2672,6 +2916,7 @@ struct FeedReaderView: View {
             }
             .font(Self.titleFont(entry.title))
             .foregroundStyle(Palette.text)
+            .selectableAtRest()
             .padding(.top, 6)
             let thread = store.thread(entry)
             if let thread {
@@ -2695,8 +2940,7 @@ struct FeedReaderView: View {
                     .padding(.top, 14)
             }
             if !entry.body.isEmpty {
-                ChatMarkdownView(markdown: entry.body, tone: .article)
-                    .padding(.top, 18)
+                ChatMarkdownRows(markdown: entry.body, tone: .article, top: 18)
             }
             // A request's images are served under its token.
             FeedImagesRow(entry: entry, height: 180, opensFullSize: true, token: entry.request?.request)
@@ -2705,10 +2949,8 @@ struct FeedReaderView: View {
                 .padding(.top, 18)
             if let thread {
                 FeedHistorySection(thread: thread, messages: store.messages(thread), awaiting: store.awaiting)
-                    .padding(.top, 22)
             }
         }
-        .textSelection(.enabled)
         .padding(.horizontal, 20)
         .padding(.top, 8)
         .padding(.bottom, 32)
@@ -3035,6 +3277,7 @@ private struct FeedWorkPanel: View {
             Text(verbatim: value)
                 .font(Typography.app(14))
                 .foregroundStyle(Palette.text)
+                .selectableAtRest()
         }
     }
 }
@@ -3058,7 +3301,8 @@ private struct FeedHistorySection: View {
     var body: some View {
         let events = thread.timeline(messages: messages)
         if !events.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
+            // Rows of the page's own lazy stack, not a stack of their own.
+            Group {
                 Button { withAnimation { expanded.toggle() } } label: {
                     HStack {
                         Text(verbatim: "历史与进展 · \(events.count)")
@@ -3072,15 +3316,20 @@ private struct FeedHistorySection: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("feed-history")
+                .padding(.top, 22)
                 ForEach(expanded ? events : Array(events.suffix(3))) { event in
-                    if event.kind == .asked, thread.round > 1, let round = event.round {
-                        Text(verbatim: "第\(round)轮 · " + (event.at.map(feedClock) ?? "") + " — " + event.text)
-                            .font(Typography.app(13, .bold))
-                            .foregroundStyle(Palette.textDim)
-                            .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if event.kind == .asked, thread.round > 1, let round = event.round {
+                            Text(verbatim: "第\(round)轮 · " + (event.at.map(feedClock) ?? "") + " — " + event.text)
+                                .font(Typography.app(13, .bold))
+                                .foregroundStyle(Palette.textDim)
+                                .selectableAtRest()
+                                .padding(.top, 4)
+                        }
+                        FeedEventRow(event: event, card: thread.head,
+                                     waiting: !event.answered && event.message.map { awaiting.waits($0.message) } == true)
                     }
-                    FeedEventRow(event: event, card: thread.head,
-                                 waiting: !event.answered && event.message.map { awaiting.waits($0.message) } == true)
+                    .padding(.top, 10)
                 }
             }
         }
@@ -3111,6 +3360,7 @@ private struct FeedEventRow: View {
                         .font(Typography.app(15))
                         .foregroundStyle(Palette.text)
                         .lineLimit(whole ? nil : 3)
+                        .selectableAtRest()
                         .onTapGesture { whole.toggle() }
                     if event.message != nil {
                         HStack(spacing: 6) {

@@ -11,6 +11,10 @@ enum FeedMock {
     /// Read once: a feed nothing happened to lists the same cards every time.
     private static let fixed = try? JSONDecoder().decode(HerdrClient.FeedListing.self, from: Data(fixture(now: Date()).utf8))
 
+    /// A whole `feed.list` answer to read instead, as JSON (`FeedFrameTests`).
+    static var served: Data?
+    static let tap = Notification.Name("feed.mock.tap")
+
     static var listing: HerdrClient.FeedListing? { ScreenshotMock.mode == .feed ? fixed : nil }
 
     /// `HERDR_MOCK_FEED_CARDS=150`: that many more cards, as long as a busy fleet's, to measure

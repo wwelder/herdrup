@@ -53,6 +53,22 @@ final class UnifiedFeedTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the card opened without the keyboard")
     }
 
+    /// A settled card's row swipes: to the left for its star, to the right for read or unread.
+    func testASettledCardsRowSwipes() {
+        let app = launch()
+        let header = element(app, "feed-bucket-settled")
+        for _ in 0..<4 where !(header.exists && header.frame.minY < app.frame.height * 0.6) { app.swipeUp() }
+        let row = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.width * 0.8, dy: header.frame.maxY + 50))
+        row.press(forDuration: 0.05, thenDragTo: row.withOffset(CGVector(dx: -120, dy: 0)))
+        // A star is kept between runs, so the row may offer to take it back.
+        let star = app.buttons.matching(NSPredicate(format: "label IN {'Star', 'Unstar'}")).firstMatch
+        XCTAssertTrue(star.waitForExistence(timeout: 5), "no star under the row")
+        attach(app, "feed-row-swiped")
+        star.tap()
+        XCTAssertTrue(star.waitForNonExistence(timeout: 5), "the row did not close")
+    }
+
     /// A link ends before full-width punctuation, and opens over the app.
     func testALinkInACardOpensInTheApp() {
         let app = launch()

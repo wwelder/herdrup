@@ -50,6 +50,39 @@ final class FeedThreadTests: XCTestCase {
         XCTAssertNil(old.messages)
     }
 
+    /// What is kept from one reading to the next never shows an older card: with it the threads
+    /// are those built from nothing, and only the thread that changed has a new version.
+    func testThreadsKeptBetweenReadingsAreThoseBuiltAnew() async throws {
+        func reading(_ step: String) throws -> [FeedEntry] {
+            try entries([
+                file("a", #"{"title":"a"}"#, steps: [FeedStep(at: "2026-12-17T21:00:00Z", kind: "note", text: step, by: "w1")]),
+                file("b", #"{"title":"b"}"#),
+            ])
+        }
+        let memory = FeedThreadMemory()
+        let first = try reading("zebra"), second = try reading("giraffe")
+        let before = FeedThreads.threads(first, at: now, memory: memory)
+        let (a, b) = (FeedThreads.key(first[0]), FeedThreads.key(first[1]))
+        let (versionA, versionB) = (memory.version(a), memory.version(b))
+        let after = FeedThreads.threads(second, at: now, memory: memory)
+        XCTAssertEqual(after, FeedThreads.threads(second, at: now))
+        XCTAssertNotEqual(after, before)
+        XCTAssertNotEqual(memory.version(a), versionA)
+        XCTAssertEqual(memory.version(b), versionB)
+
+        let searcher = FeedSearcher()
+        func cards(_ threads: [FeedThread], _ version: Int) -> [FeedSearcher.Card] {
+            threads.map { .init(thread: $0, messages: [], version: $0.key == a ? version : 0) }
+        }
+        let old = await searcher.search("ZEBRA", in: cards(before, 1))
+        XCTAssertEqual(old, [a])
+        let gone = await searcher.search("zebra", in: cards(after, 2)), new = await searcher.search("girafe", in: cards(after, 2))
+        XCTAssertEqual(gone, [])
+        XCTAssertEqual(new, [])
+        let found = await searcher.search("giraffe", in: cards(after, 2))
+        XCTAssertEqual(found, [a])
+    }
+
     func testEachRuleOfTheFourBucketsAndItsPrecedence() throws {
         let q = #","actions":[{"id":"ok","label":"OK"}]"#
         let list = try entries([

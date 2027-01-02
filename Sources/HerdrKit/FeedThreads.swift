@@ -264,14 +264,16 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
     public let updatedAt: Date?
     /// When each reply to the owner on the thread was written (`FeedStep.isReply`), once each.
     public let replies: [Date]
+    /// The publisher's steps, the newest list (the head's) first in line.
+    public let steps: [FeedStep]
+    /// `machine|source/id` of the card itself: what its messages and order go by.
+    public let key: String
 
     /// Waits for no more than the owner's 知道了: after every real question in 需要你.
     public var onlyAck: Bool { bucket == .needsYou && head.isAckOnly && work?.waitsForOwner != true }
 
     /// The thread by the bytes of its machine, source and id (`key`), for lists and moves.
     public var id: String { key }
-    /// `machine|source/id` of the card itself: what its messages and order go by.
-    public var key: String { FeedThreads.key(head) }
     /// How many questions the card has asked (rounds), each under its own generation.
     public var round: Int {
         max(1, Set(members.compactMap { $0.question.map { Array($0.generation.utf8) } }).count)
@@ -282,11 +284,26 @@ public struct FeedThread: Identifiable, Sendable, Hashable {
         let before = members.prefix { $0.asking != head.asking }
         return before.filter { $0.reply != nil }.max { ($0.reply?.at ?? .distantPast) < ($1.reply?.at ?? .distantPast) }
     }
-    /// The publisher's steps, the newest list (the head's) first in line.
-    public var steps: [FeedStep] {
-        var seen = Set<String>()
-        return ([head] + members).flatMap { $0.history ?? [] }.filter { seen.insert($0.exact).inserted }
+}
+
+/// What each thread took longest to work out (its rounds in order, steps and dates), kept from
+/// one build of the feed to the next: a reading changes a card or two of some hundreds, and only
+/// those are worked out again.
+public final class FeedThreadMemory {
+    struct Kept {
+        let entries: [FeedEntry], messages: [FeedMessage]
+        let members: [FeedEntry], steps: [FeedStep], replies: [Date], updatedAt: Date?
+        let version: Int
     }
+    fileprivate(set) var kept: [String: Kept] = [:]
+    private var versions = 0
+    public init() {}
+
+    /// Another number whenever the thread `key` or its messages changed: what `FeedSearcher`
+    /// keeps its text by.
+    public func version(_ key: String) -> Int { kept[key]?.version ?? 0 }
+
+    fileprivate func nextVersion() -> Int { versions += 1; return versions }
 }
 
 public enum FeedThreads {
@@ -303,8 +320,15 @@ public enum FeedThreads {
     /// A name as its UTF-8 bytes in hex. herdr tells names apart by their bytes; Swift's `==`
     /// takes "café" composed and decomposed for one.
     public static func exact(_ name: String) -> String {
-        let digits = Array("0123456789abcdef".utf8)
-        return String(decoding: name.utf8.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 15)]] }, as: UTF8.self)
+        func digit(_ value: UInt8) -> UInt8 { value < 10 ? 48 + value : 87 + value }
+        return String(unsafeUninitializedCapacity: name.utf8.count * 2) { buffer in
+            var at = 0
+            for byte in name.utf8 {
+                (buffer[at], buffer[at + 1]) = (digit(byte >> 4), digit(byte & 15))
+                at += 2
+            }
+            return at
+        }
     }
 
     /// One entry's bucket on its own (§3.3), the first rule that holds.
@@ -322,9 +346,11 @@ public enum FeedThreads {
     /// bucket, whatever its priority. In 需要你 the cards that only want a 知道了 come after
     /// every real question (`FeedThread.onlyAck`), however new. Equal times go by priority (none last), then as listed.
     /// `messages` holds the owner's messages by thread `key`; `orders` the owner's orders by
-    /// `orderKey`, used where newer than what the source applied.
+    /// `orderKey`, used where newer than what the source applied. `memory` keeps what an
+    /// unchanged thread costs to work out for the next build.
     public static func threads(_ entries: [FeedEntry], messages: [String: [FeedMessage]] = [:],
-                               orders: [String: FeedOrder] = [:], at now: Date = Date()) -> [FeedThread] {
+                               orders: [String: FeedOrder] = [:], at now: Date = Date(),
+                               memory: FeedThreadMemory = FeedThreadMemory()) -> [FeedThread] {
         var groups: [String: [FeedEntry]] = [:]
         var firstSeen: [String] = []
         for entry in entries {
@@ -332,8 +358,22 @@ public enum FeedThreads {
             if groups[key] == nil { firstSeen.append(key) }
             groups[key, default: []].append(entry)
         }
+        let before = memory.kept
+        memory.kept = [:]
         let threads = firstSeen.map { key -> FeedThread in
-            let members = groups[key]!.sorted(by: roundOrder)
+            let (listed, said) = (groups[key]!, messages[key] ?? [])
+            let kept: FeedThreadMemory.Kept
+            if let old = before[key], old.entries == listed, old.messages == said {
+                kept = old
+            } else {
+                let members = listed.sorted(by: roundOrder)
+                let steps = steps((members.last { !$0.isKept } ?? members.last!), members)
+                kept = .init(entries: listed, messages: said, members: members, steps: steps,
+                             replies: steps.filter(\.isReply).compactMap(\.date), updatedAt: latest(members, messages: said),
+                             version: memory.nextVersion())
+            }
+            memory.kept[key] = kept
+            let members = kept.members
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
             let head = members.last { !$0.isKept } ?? members.last!
@@ -351,8 +391,8 @@ public enum FeedThreads {
             current.work = work
             let bucket = ([bucket(current, at: now)] + rounds).min()!
             return FeedThread(head: head, members: members, bucket: bucket, work: work,
-                              priority: work?.priority, updatedAt: latest(members, messages: messages[key] ?? []),
-                              replies: replies(members))
+                              priority: work?.priority, updatedAt: kept.updatedAt,
+                              replies: kept.replies, steps: kept.steps, key: key)
         }
         return withOwnerOrder(threads, orders: orders, applied: applied(entries)).enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
@@ -388,10 +428,10 @@ public enum FeedThreads {
         return dates.compactMap { $0 }.max()
     }
 
-    /// The replies on a thread's entries, each once (rounds repeat the card's history).
-    private static func replies(_ members: [FeedEntry]) -> [Date] {
+    /// The publisher's steps, each once: the rounds repeat the card's history.
+    private static func steps(_ head: FeedEntry, _ members: [FeedEntry]) -> [FeedStep] {
         var seen = Set<String>()
-        return members.flatMap { $0.history ?? [] }.filter { $0.isReply && seen.insert($0.exact).inserted }.compactMap(\.date)
+        return ([head] + members).flatMap { $0.history ?? [] }.filter { seen.insert($0.exact).inserted }
     }
 
     /// The source an order is for: `machine|source`, by their bytes.
@@ -426,7 +466,7 @@ public enum FeedThreads {
             for (rank, index) in ranked.enumerated() {
                 let t = result[index]
                 result[index] = FeedThread(head: t.head, members: t.members, bucket: t.bucket, work: t.work,
-                                           priority: Double(rank + 1), updatedAt: t.updatedAt, replies: t.replies)
+                                           priority: Double(rank + 1), updatedAt: t.updatedAt, replies: t.replies, steps: t.steps, key: t.key)
             }
         }
         return result

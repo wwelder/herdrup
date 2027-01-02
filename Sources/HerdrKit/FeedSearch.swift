@@ -9,10 +9,24 @@ public enum FeedSearch {
     }
 
     public static func matches(_ thread: FeedThread, messages: [FeedMessage] = [], query: String) -> Bool {
-        let words = words(query)
-        guard !words.isEmpty else { return true }
-        let text = self.text(thread, messages: messages)
-        return words.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil }
+        matches(folded: folded(text(thread, messages: messages)), words: words(query).map(folded))
+    }
+
+    /// Without case, diacritics and width, so that searching it is a plain comparison of bytes.
+    static func folded(_ text: String) -> String {
+        var text = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .precomposedStringWithCanonicalMapping
+        text.makeContiguousUTF8()
+        return text
+    }
+
+    static func matches(folded text: String, words: [String]) -> Bool {
+        words.allSatisfy { word in
+            word.isEmpty || text.utf8.withContiguousStorageIfAvailable { text in
+                var word = word
+                return word.withUTF8 { memmem(text.baseAddress!, text.count, $0.baseAddress!, $0.count) != nil }
+            } ?? text.contains(word)
+        }
     }
 
     /// Everything the owner may search a thread by, one field a line.
@@ -26,5 +40,34 @@ public enum FeedSearch {
         }
         for step in thread.steps { fields += [step.text, step.by, step.kind] }
         return fields.compactMap { $0 }.joined(separator: "\n")
+    }
+}
+
+/// Searches the feed off the main thread, and keeps each thread's folded text from one search to
+/// the next: folding every card's words takes a few hundred milliseconds, searching them a few.
+public actor FeedSearcher {
+    public struct Card: Sendable {
+        let thread: FeedThread, messages: [FeedMessage], version: Int
+        public init(thread: FeedThread, messages: [FeedMessage], version: Int) {
+            (self.thread, self.messages, self.version) = (thread, messages, version)
+        }
+    }
+    private var texts: [String: (version: Int, text: String)] = [:]
+    public init() {}
+
+    /// The keys of the threads that match.
+    public func search(_ query: String, in cards: [Card]) -> Set<String> {
+        var kept: [String: (version: Int, text: String)] = [:]
+        let words = FeedSearch.words(query).map(FeedSearch.folded)
+        var found = Set<String>()
+        for card in cards {
+            let key = card.thread.key
+            let text = texts[key].flatMap { $0.version == card.version ? $0.text : nil }
+                ?? FeedSearch.folded(FeedSearch.text(card.thread, messages: card.messages))
+            kept[key] = (card.version, text)
+            if FeedSearch.matches(folded: text, words: words) { found.insert(key) }
+        }
+        texts = kept
+        return found
     }
 }
