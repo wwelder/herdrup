@@ -43,6 +43,7 @@ final class FeedReaderTests: XCTestCase {
         XCTAssertEqual(first?.cards?.count, 3)
         let changed = try await reader.read(client)
         XCTAssertEqual(cards(changed), ["a": #"{"title":"A"}"#, "b": #"{"title":"B2"}"#, "d": #"{"title":"D"}"#])
+        XCTAssertEqual(changed?.cards?.map(\.id), ["d", "a", "b"], "a changed card keeps its place")
         XCTAssertNotNil(changed?.requests, "the rest is whole in every answer")
         // A machine that no longer knows the revision sends all there is.
         let restarted = try await reader.read(client)
@@ -58,6 +59,11 @@ final class FeedReaderTests: XCTestCase {
         let whole = try await reader.read(HerdrClient(transport: transport))
         XCTAssertEqual(cards(whole).keys.sorted(), ["a", "b"])
         XCTAssertEqual(transport.asked.last, "feed.list_since")
+        // And when that is no whole listing either, the reading fails and nothing is lost.
+        transport.answers = [answer("r5", since: "r4", []), answer("r5", since: "r4", []), answer("r3", since: "r3", [])]
+        do { _ = try await reader.read(HerdrClient(transport: transport)); XCTFail("no error") } catch {}
+        let after = try await reader.read(HerdrClient(transport: transport))
+        XCTAssertEqual(after?.cards, whole?.cards)
     }
 
     func testAnOlderHerdrServesItsList() async throws {
