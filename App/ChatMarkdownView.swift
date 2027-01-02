@@ -10,9 +10,6 @@ struct ChatMarkdownView: View {
     /// `.thought` draws an expanded thought: the same blocks, a step smaller and dimmer.
     var tone: ChatMarkdownTone = .reply
 
-    @Environment(\.chatTextScale) private var chatTextScale
-    private var textScale: CGFloat { chatTextScale * tone.scale }
-    private var dim: Bool { tone == .thought }
     /// Parsed once per text (`ChatMarkdownCache`): a redraw of the same reply, or the same
     /// reply drawn again after it scrolled out of the drawn window, does not parse it again.
     private var blocks: [ChatMarkdownBlock] { ChatMarkdownCache.blocks(markdown) }
@@ -20,11 +17,38 @@ struct ChatMarkdownView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: tone.blockSpacing) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                blockView(block)
+                ChatMarkdownBlockView(block: block, tone: tone)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+/// The same blocks as rows of the lazy stack around them, so that a long text builds the ones on
+/// screen alone. `top` is the gap above the first.
+struct ChatMarkdownRows: View {
+    let markdown: String
+    let tone: ChatMarkdownTone
+    let top: CGFloat
+
+    var body: some View {
+        ForEach(Array(ChatMarkdownCache.blocks(markdown).enumerated()), id: \.offset) { index, block in
+            ChatMarkdownBlockView(block: block, tone: tone)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, index == 0 ? top : tone.blockSpacing)
+        }
+    }
+}
+
+private struct ChatMarkdownBlockView: View {
+    let block: ChatMarkdownBlock
+    let tone: ChatMarkdownTone
+
+    @Environment(\.chatTextScale) private var chatTextScale
+    private var textScale: CGFloat { chatTextScale * tone.scale }
+    private var dim: Bool { tone == .thought }
+
+    var body: some View { blockView(block) }
 
     @ViewBuilder
     private func blockView(_ block: ChatMarkdownBlock) -> some View {
@@ -34,12 +58,14 @@ struct ChatMarkdownView: View {
                 .foregroundStyle(tone.ink)
                 .lineSpacing(3 * textScale)
                 .fixedSize(horizontal: false, vertical: true)
+                .selectableAtRest(tone == .article)
         case .heading(let level, let text):
             Text(ChatInline.styled(text, size: tone.headingSize(level) * textScale, weight: .semibold, dim: dim))
                 .foregroundStyle(dim ? tone.ink : Color(hex: ChatPalette.current.heading))
                 .lineSpacing(2)
                 .padding(.top, tone.headingGap)
                 .fixedSize(horizontal: false, vertical: true)
+                .selectableAtRest(tone == .article)
         case .list(let ordered, let start, let items):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -49,6 +75,7 @@ struct ChatMarkdownView: View {
             .padding(.top, 2)
         case .code(let language, let code):
             GramCodeBlock(code: code, language: language, textScale: textScale, syntax: .current)
+                .selectableAtRest(tone == .article)
         case .diagram(let kind, let source):
             ChatMermaidView(source: source, kind: kind)
         case .table(let header, let rows):
@@ -58,6 +85,7 @@ struct ChatMarkdownView: View {
                 .foregroundStyle(Palette.textDim)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+                .selectableAtRest(tone == .article)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) {
                     Rectangle().fill(Palette.hairline).frame(width: 2)
@@ -83,8 +111,37 @@ struct ChatMarkdownView: View {
                 .foregroundStyle(tone.ink)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+                .selectableAtRest(tone == .article)
         }
         .padding(.leading, CGFloat(item.depth) * 18 + 20)
+    }
+}
+
+/// Text that can be selected once it has stood on screen for a moment. Making a text selectable
+/// costs UIKit some 5 ms, which a page being opened or scrolled does not have for each of its
+/// lines: they get it after that, one a frame.
+private struct SelectableAtRest: ViewModifier {
+    @State private var selectable = false
+    /// When the next text may take its turn.
+    @MainActor private static var next = ContinuousClock.now
+
+    func body(content: Content) -> some View {
+        Group {
+            if selectable { content.textSelection(.enabled) } else { content }
+        }
+        .task {
+            guard !selectable else { return }
+            let turn = max(Self.next, .now + .milliseconds(600))
+            Self.next = turn + .milliseconds(17)
+            try? await Task.sleep(until: turn)
+            if !Task.isCancelled { selectable = true }
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func selectableAtRest(_ active: Bool = true) -> some View {
+        if active { modifier(SelectableAtRest()) } else { self }
     }
 }
 
@@ -154,6 +211,7 @@ private struct ChatMarkdownTable: View {
                                                size: 13 * textScale, weight: .semibold, dim: tone == .thought))
                             .foregroundStyle(Palette.textDim)
                             .fixedSize(horizontal: false, vertical: true)
+                            .selectableAtRest(tone == .article)
                             .frame(width: cellWidth - 24, alignment: .leading)
                             .padding(.horizontal, 12).padding(.vertical, 7)
                     }
@@ -191,6 +249,7 @@ private struct ChatMarkdownTable: View {
         }
         .multilineTextAlignment(numeric ? .trailing : .leading)
         .fixedSize(horizontal: false, vertical: true)
+        .selectableAtRest(tone == .article)
         .frame(width: width - 24, alignment: numeric ? .trailing : .leading)
         .padding(.horizontal, 12).padding(.vertical, 7)
     }

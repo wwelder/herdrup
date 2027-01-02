@@ -5,7 +5,9 @@ import XCTest
 @testable import Herdr
 
 /// Scrolling the Feed, opening a card and typing, each alone and while the feed is read, over a
-/// feed of a busy machine's size and shape (`FeedFixture`). Prints one `PERF` line per phase.
+/// feed of a busy machine's size and shape (`FeedFixture`). Prints one `PERF` line per phase, and
+/// fails where the Feed is back to what made it stutter: the limits are some three times what
+/// an optimised build takes, so that a debug build on a busy machine stays under them.
 /// Numbers worth comparing need `SWIFT_OPTIMIZATION_LEVEL=-O`. `PERF_FEED_FILE` measures a saved
 /// `feed.list` answer instead (never commit one: it is private).
 @MainActor
@@ -84,8 +86,15 @@ final class FeedFrameTests: XCTestCase {
         return window.rootViewController.map(count) ?? 0
     }
 
+    /// `PERF_SHOTS=<folder>` keeps a picture of what each step showed.
+    private func shot(_ name: String) {
+        guard let folder = ProcessInfo.processInfo.environment["PERF_SHOTS"] else { return }
+        let picture = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        try? picture.pngData()?.write(to: URL(fileURLWithPath: folder + "/\(name).png"))
+    }
+
     private func scroll(_ name: String, seconds: Double = 5, reading: Bool?) throws -> Result {
-        let list = try XCTUnwrap(views(UICollectionView.self, in: window).max { $0.contentSize.height < $1.contentSize.height })
+        let list = try XCTUnwrap(views(UIScrollView.self, in: window).max { $0.contentSize.height < $1.contentSize.height })
         list.setContentOffset(.zero, animated: false)
         spin(0.5)
         var velocity = 3000.0
@@ -97,13 +106,24 @@ final class FeedFrameTests: XCTestCase {
             list.contentOffset.y = y
         }
         meter.reset()
+        // `PERF_STALLS=1` says where in the list each long turn was.
+        var stalls: [String] = []
+        if ProcessInfo.processInfo.environment["PERF_STALLS"] != nil {
+            let start = CACurrentMediaTime()
+            meter.onTurn = { [unowned self] in
+                if let ms = self.meter.turns.last, ms > 12 { stalls.append(String(format: "%.0fms@%.1fs/y%.0f", ms, CACurrentMediaTime() - start, list.contentOffset.y)) }
+            }
+        }
         let end = CACurrentMediaTime() + seconds
         while CACurrentMediaTime() < end {
             if let reading { read(changed: reading) }
             spin(min(1, end - CACurrentMediaTime()))
         }
         let result = meter.finish()
-        meter.onFrame = nil
+        (meter.onFrame, meter.onTurn) = (nil, nil)
+        XCTAssertGreaterThan(list.contentOffset.y, 0)
+        shot("scroll " + name)
+        if !stalls.isEmpty { say("stalls " + stalls.joined(separator: " ")) }
         say(String(format: "scroll %@: hitch=%.1f ms/s stalls>16ms=%d longest=%.0f ms busy=%.0f%% fps=%.0f", name,
                    result.hitch, result.stalls, result.longest, result.busy / seconds / 10, result.fps))
         return result
@@ -125,6 +145,7 @@ final class FeedFrameTests: XCTestCase {
         spin(0.7)
         meter.onTurn = nil
         let result = meter.finish()
+        shot(name)
         say(String(format: "tap %@: shown=%.0f ms longest=%.0f ms busy=%.0f ms", name, shown ?? -1, result.longest, result.busy))
         XCTAssertNotNil(shown, "\(name): no page opened")
         return (shown ?? .infinity, result)
@@ -188,7 +209,8 @@ final class FeedFrameTests: XCTestCase {
 
     private func measureReadings() {
         meter.reset(); spin(2)
-        say(String(format: "idle: fps=%.0f busy=%.0f ms", meter.finish().fps, meter.finish().busy))
+        let idle = meter.finish()
+        say(String(format: "idle: hitch=%.1f ms/s fps=%.0f busy=%.0f ms", idle.hitch, idle.fps, idle.busy))
         for changed in [false, true] {
             var longest: [Double] = [], busy: [Double] = []
             for _ in 0..<6 {
@@ -203,10 +225,11 @@ final class FeedFrameTests: XCTestCase {
 
     private func measureScrolling() throws {
         _ = try scroll("first pass", reading: nil)
-        _ = try scroll("alone", reading: nil)
+        let alone = try scroll("alone", reading: nil)
         _ = try scroll("while read, unchanged", reading: false)
-        _ = try scroll("while read, changed", reading: true)
-
+        let read = try scroll("while read, changed", reading: true)
+        XCTAssertLessThan(alone.hitch, 25, "the Feed drops frames as it scrolls")
+        XCTAssertLessThan(read.hitch, 50, "the Feed drops frames as it scrolls while it is read")
     }
 
     private func steps(_ entry: FeedEntry) -> Int { store.thread(entry)?.steps.count ?? 0 }
@@ -221,13 +244,14 @@ final class FeedFrameTests: XCTestCase {
         let digest = try XCTUnwrap(heads.max { $0.body.utf8.count < $1.body.utf8.count })
         let longest = try XCTUnwrap(heads.max { steps($0) < steps($1) })
         let short = try XCTUnwrap(heads.first { !$0.isPending() && steps($0) < 3 && $0.body.utf8.count < 4000 })
+        var shown: [Double] = []
         for reading in [false, true] {
             for (name, entry) in [("short", short), ("waiting", waiting), ("history of \(steps(longest))", longest), ("body of \(digest.body.utf8.count / 1000) kB", digest)] {
-                _ = open(name + (reading ? " while read" : ""), entry, reading: reading)
+                shown.append(open(name + (reading ? " while read" : ""), entry, reading: reading).shown)
                 say(String(format: "back: longest=%.0f ms", back()))
             }
         }
-
+        XCTAssertLessThan(median(shown), 250, "a card opens slowly")
     }
 
     private func measureTyping() throws {
@@ -236,15 +260,14 @@ final class FeedFrameTests: XCTestCase {
         XCTAssertTrue(reply.becomeFirstResponder())
         spin(1)
         _ = type("reply", into: reply, reading: false)
-        _ = type("reply while read", into: reply, reading: true)
+        XCTAssertLessThan(median(type("reply while read", into: reply, reading: true)), 50, "typing a reply waits for the Feed")
         reply.resignFirstResponder()
         back()
 
         let search = try XCTUnwrap(views(UITextField.self, in: window).first, "no search field on screen")
         XCTAssertTrue(search.becomeFirstResponder())
         spin(1)
-        _ = type("search", into: search, keys: 12, reading: false)
-        store.query = ""
+        XCTAssertLessThan(median(type("search", into: search, keys: 12, reading: false)), 50, "typing in the search field waits for the search")
         search.resignFirstResponder()
         spin(0.5)
     }

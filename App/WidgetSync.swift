@@ -127,18 +127,26 @@ enum WidgetSync {
         return saved
     }
 
+    /// Opened once a run: the roster poll writes every few seconds on the main thread, and
+    /// opening a file in the app group was measured at up to 80 ms on the Mac.
+    private static let lockFile: Int32 = {
+        guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: WidgetSnapshot.appGroup)
+        else { return -1 }
+        return open(dir.appendingPathComponent("widget-snapshot.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    }()
+
     /// `flock` on a file in the app group, shared by the app and the widget extension. Waits at most
     /// half a second (the holder only loads and saves), so neither side can hang on the other.
     // ponytail: UserDefaults reaches the other process through cfprefsd, not synchronously under
     // this lock; a file read and written under it would close that window if it ever matters.
     private static func locked<T>(_ body: () -> T) -> T? {
-        guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: WidgetSnapshot.appGroup)
-        else { return body() }
-        let fd = open(dir.appendingPathComponent("widget-snapshot.lock").path, O_CREAT | O_RDWR, 0o600)
+        let fd = lockFile
         guard fd >= 0 else { return body() }
-        defer { close(fd) }   // closing releases the lock
         for _ in 0..<20 {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return body() }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                defer { flock(fd, LOCK_UN) }
+                return body()
+            }
             usleep(25_000)
         }
         return nil
