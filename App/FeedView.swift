@@ -234,8 +234,12 @@ final class FeedStore: ObservableObject {
         var entries: [FeedEntry]
         var sources: [String]
     }
-    private static let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("feed-cache.json")
+    private static var cacheURL: URL {
+        #if DEBUG
+        if FeedMock.served != nil { return FileManager.default.temporaryDirectory.appendingPathComponent("feed-mock-cache.json") }
+        #endif
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("feed-cache.json")
+    }
 
     /// What the cache file holds, and the write that puts it there.
     private var saved: [String: Cached]?
@@ -470,7 +474,7 @@ final class FeedStore: ObservableObject {
             readingsBegun += 1
             let mine = readingsBegun
             #if DEBUG
-            readMock()
+            await readMock()
             #endif
             await withTaskGroup(of: Void.self) { group in
                 for host in hosts {
@@ -486,6 +490,7 @@ final class FeedStore: ObservableObject {
             objectWillChange.send()
         }
         #if DEBUG
+        if FeedMock.served != nil { saveCache() }
         if FeedMock.listing != nil { return }
         #endif
         if hosts.isEmpty { badge() }
@@ -495,8 +500,17 @@ final class FeedStore: ObservableObject {
     #if DEBUG
     /// The mock's machine answers a reading: with the fixture the first time, then with what it
     /// has by now. The rest of a reading is the real one, so a test sees what it publishes.
-    private func readMock() {
+    private func readMock() async {
         guard let mock = FeedMock.listing else { return }
+        if let bytes = FeedMock.served {
+            // As a machine's answer arrives: decoded anew each time, off the main thread.
+            guard let listing = await Task.detached(operation: { try? JSONDecoder().decode(HerdrClient.FeedListing.self, from: bytes) }).value
+            else { return }
+            _ = await take(listing, listing.cards ?? [], machine: FeedMock.machine, label: "Mock", endpoint: nil,
+                           reading: readingsBegun, started: generation, asked: Date())
+            merge()
+            return
+        }
         if machines[FeedMock.machine] == nil {
             let cards = (mock.cards ?? []).compactMap { try? FeedCards.entry($0, machine: FeedMock.machine) }
             machines[FeedMock.machine] = Served(entries: cards, sources: Set(cards.map(\.source)), served: true,
@@ -529,43 +543,8 @@ final class FeedStore: ObservableObject {
                 badge()
                 return
             }
-            // Off the main thread: each card is JSON of its own, a few hundred a reading.
-            let (cards, unread) = await Task.detached { [label = host.label] in
-                var cards: [FeedEntry] = []
-                var broken: [String] = []
-                for file in files {
-                    do {
-                        cards.append(try FeedCards.entry(file, machine: machine))
-                    } catch {
-                        broken.append("\(label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
-                    }
-                }
-                return (cards, broken)
-            }.value
-            guard generation == started else { return }
-            var broken = unread
-            if let why = listing.messagesError { broken.append("\(host.label): messages: \(why)") }
-            if let why = listing.ordersError { broken.append("\(host.label): orders: \(why)") }
-            if let why = listing.requestsError { broken.append("\(host.label): requests: \(why)") }
-            machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
-                                       messages: listing.messages, orders: listing.orders, requests: listing.requests,
-                                       readAt: asked, endpoint: host.connectionKey)
-            for card in cards where card.outcome != nil && outputs[card.asking] != nil { outputs[card.asking] = nil }
-            // Only this machine's listing settles what was sent to it, card by card.
-            let listedTokens = Set((listing.messages ?? []).map {
-                FeedThreads.key(machine: machine, source: $0.source, id: $0.id) + "#" + FeedThreads.exact($0.message)
-            })
-            // Written only when something was listed: a write publishes, and redraws the Feed.
-            for key in sentMessages.keys where key.hasPrefix(FeedThreads.exact(machine) + "|")
-                && sentMessages[key]?.contains(where: { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }) == true {
-                sentMessages[key]?.removeAll { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }
-                if sentMessages[key]?.isEmpty == true { sentMessages[key] = nil }
-            }
-            settle(machine, reading: reading, cards: cards)
-            // Before the machine's marks are settled, so what an old mark carries over is
-            // sent up with the rest the first time.
-            adoptLegacyReadMarks(machine, cards)
-            settleMarks(machine, cards)
+            guard await take(listing, files, machine: machine, label: host.label, endpoint: host.connectionKey,
+                             reading: reading, started: started, asked: asked) else { return }
         } catch {
             // Leaving the Feed cancels a reading: that says nothing about the machine.
             if error is CancellationError || Task.isCancelled { return }
@@ -592,6 +571,49 @@ final class FeedStore: ObservableObject {
         badge()
         // After its cards are on screen, and before the reading ends (`hasRead`).
         await learnInstall(host)
+    }
+
+    /// What a machine just listed, put in place. False when an answer overtook the listing.
+    private func take(_ listing: HerdrClient.FeedListing, _ files: [FeedCardFile], machine: String, label: String,
+                      endpoint: String?, reading: Int, started: Int, asked: Date) async -> Bool {
+        // Off the main thread: each card is JSON of its own, a few hundred a reading.
+        let (cards, unread) = await Task.detached {
+            var cards: [FeedEntry] = []
+            var broken: [String] = []
+            for file in files {
+                do {
+                    cards.append(try FeedCards.entry(file, machine: machine))
+                } catch {
+                    broken.append("\(label): \(file.source)/\(file.id): \(file.error ?? "not a JSON card")")
+                }
+            }
+            return (cards, broken)
+        }.value
+        guard generation == started else { return false }
+        var broken = unread
+        if let why = listing.messagesError { broken.append("\(label): messages: \(why)") }
+        if let why = listing.ordersError { broken.append("\(label): orders: \(why)") }
+        if let why = listing.requestsError { broken.append("\(label): requests: \(why)") }
+        machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
+                                   messages: listing.messages, orders: listing.orders, requests: listing.requests,
+                                   readAt: asked, endpoint: endpoint)
+        for card in cards where card.outcome != nil && outputs[card.asking] != nil { outputs[card.asking] = nil }
+        // Only this machine's listing settles what was sent to it, card by card.
+        let listedTokens = Set((listing.messages ?? []).map {
+            FeedThreads.key(machine: machine, source: $0.source, id: $0.id) + "#" + FeedThreads.exact($0.message)
+        })
+        // Written only when something was listed: a write publishes, and redraws the Feed.
+        for key in sentMessages.keys where key.hasPrefix(FeedThreads.exact(machine) + "|")
+            && sentMessages[key]?.contains(where: { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }) == true {
+            sentMessages[key]?.removeAll { listedTokens.contains(key + "#" + FeedThreads.exact($0.message)) }
+            if sentMessages[key]?.isEmpty == true { sentMessages[key] = nil }
+        }
+        settle(machine, reading: reading, cards: cards)
+        // Before the machine's marks are settled, so what an old mark carries over is
+        // sent up with the rest the first time.
+        adoptLegacyReadMarks(machine, cards)
+        settleMarks(machine, cards)
+        return true
     }
 
     /// `machine` listed its feed (`cards`) in `reading`. The answers sent to it before that
@@ -1326,6 +1348,12 @@ struct FeedView: View {
                 FeedReaderView(page: page).id(page)
             }
         }
+        #if DEBUG
+        // What a tap on a row does, for the frame test (`FeedFrameTests`); nil goes back.
+        .onReceive(NotificationCenter.default.publisher(for: FeedMock.tap)) { tap in
+            path = (tap.object as? FeedEntry).map { [FeedPage(asking: $0.asking)] } ?? []
+        }
+        #endif
         .onChange(of: store.opening, initial: true) { _, opening in
             guard let opening else { return }
             store.opening = nil
