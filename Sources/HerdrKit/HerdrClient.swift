@@ -403,7 +403,7 @@ public actor HerdrClient {
     /// messages about them (`feed.discuss`).
     public struct FeedListing: Decodable, Sendable {
         /// Absent from a herdr that served RSS files (`feeds`) instead of cards.
-        public let cards: [FeedCardFile]?
+        public internal(set) var cards: [FeedCardFile]?
         /// Each listed card's newest messages, oldest first. Nil from a herdr that predates
         /// `feed.discuss`: the app offers no discussion there.
         public let messages: [FeedMessage]?
@@ -417,6 +417,14 @@ public actor HerdrClient {
         /// app offers no new card there.
         public let requests: [FeedRequest]?
         public let requestsError: String?
+        /// The listing's name, from a herdr with `feed.list_since`.
+        var revision: String?
+        /// What an answer to `feed.list_since` changes: the listing it builds on (nil when
+        /// `cards` are all there are) and the cards no longer listed.
+        var since: String?
+        var gone: [FeedCardKey]?
+
+        struct FeedCardKey: Decodable, Sendable, Equatable { let source: String, id: String }
 
         public init(cards: [FeedCardFile]?, messages: [FeedMessage]? = nil, messagesError: String? = nil,
                     orders: [FeedOrder]? = nil, requests: [FeedRequest]? = nil) {
@@ -425,7 +433,7 @@ public actor HerdrClient {
         }
 
         enum CodingKeys: String, CodingKey {
-            case cards, messages, orders, requests
+            case cards, messages, orders, requests, revision, since, gone
             case messagesError = "messages_error", ordersError = "orders_error", requestsError = "requests_error"
         }
 
@@ -439,6 +447,9 @@ public actor HerdrClient {
             ordersError = try? fields.decodeIfPresent(String.self, forKey: .ordersError)
             requests = (try? fields.decodeIfPresent(LenientList<FeedRequest>.self, forKey: .requests))?.map(\.items)
             requestsError = try? fields.decodeIfPresent(String.self, forKey: .requestsError)
+            revision = try fields.decodeIfPresent(String.self, forKey: .revision)
+            since = try fields.decodeIfPresent(String.self, forKey: .since)
+            gone = try fields.decodeIfPresent([FeedCardKey].self, forKey: .gone)
         }
     }
 
@@ -453,6 +464,17 @@ public actor HerdrClient {
             return nil
         }
     }
+
+    /// What changed since the listing named `revision` (`feed.list_since`); nil when the
+    /// machine's herdr has no such method.
+    func feedChanges(since revision: String?) async throws -> FeedListing? {
+        do {
+            return try await call("feed.list_since", FeedListSinceParams(revision: revision), as: FeedListing.self)
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.list_since") {
+            return nil
+        }
+    }
+    private struct FeedListSinceParams: Encodable { let revision: String? }
 
     /// The cards alone (`feedListing`).
     public func feedList() async throws -> [FeedCardFile]? {
