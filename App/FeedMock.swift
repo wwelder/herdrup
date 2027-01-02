@@ -13,6 +13,8 @@ enum FeedMock {
 
     /// A whole `feed.list` answer to read instead, as JSON (`FeedFrameTests`).
     static var served: Data?
+    /// What `feed.older` answers, by where the page starts.
+    static var older: ((String?) -> Data)?
     static let tap = Notification.Name("feed.mock.tap")
 
     static var listing: HerdrClient.FeedListing? { ScreenshotMock.mode == .feed ? fixed : nil }

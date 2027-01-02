@@ -365,6 +365,9 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// An owner's request no card has taken on yet, shown as a card of its own
     /// (`FeedRequest.card`). Nil for every card a machine serves.
     public var request: FeedRequest? = nil
+    /// Read by `feed.older`: history, whatever its state or its work said last.
+    public var older: Bool? = nil
+    public var isOlder: Bool { older == true }
 
     /// The id the card had when the feed came from one machine: what older read and starred
     /// marks, and a question push, name it by.
@@ -393,13 +396,13 @@ public struct FeedEntry: Identifiable, Codable, Sendable, Hashable {
     /// by its script, nor expired. An answer just sent from here, or an expiry passed since
     /// the listing, ends the wait before the machine says so.
     public func isPending(at now: Date = Date()) -> Bool {
-        guard reply == nil, problem == nil, !isExpired(at: now) else { return false }
+        guard !isOlder, reply == nil, problem == nil, !isExpired(at: now) else { return false }
         if let state { return state == .unanswered }
         return asks && outcome == nil
     }
 
     /// Answered, and the asker has yet to report that it is done.
-    public var isWaitingForAsker: Bool { state?.isWaitingForAsker ?? false }
+    public var isWaitingForAsker: Bool { !isOlder && state?.isWaitingForAsker ?? false }
 
     /// The card as its source wrote it and the owner reads and answers it, as bytes:
     /// everything but what happened to it since (reply, outcome, marks, state, receipt). An

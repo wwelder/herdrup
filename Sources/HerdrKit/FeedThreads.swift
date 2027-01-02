@@ -333,6 +333,7 @@ public enum FeedThreads {
 
     /// One entry's bucket on its own (§3.3), the first rule that holds.
     public static func bucket(_ entry: FeedEntry, at now: Date = Date()) -> FeedBucket {
+        if entry.isOlder { return .settled }
         if entry.isPending(at: now) || entry.work?.waitsForOwner == true { return .needsYou }
         if entry.state == .overdue || entry.state == .failed || entry.work?.state == .blocked || entry.problem != nil {
             return .blocked
@@ -367,26 +368,30 @@ public enum FeedThreads {
                 kept = old
             } else {
                 let members = listed.sorted(by: roundOrder)
-                let steps = steps((members.last { !$0.isKept } ?? members.last!), members)
+                let steps = steps(head(members), members)
+                // What was replied on an older card is history: neither new nor seen.
+                let live = members.filter { !$0.isOlder }
+                let replied = live.count == members.count ? steps : live.isEmpty ? [] : Self.steps(head(live), live)
                 kept = .init(entries: listed, messages: said, members: members, steps: steps,
-                             replies: steps.filter(\.isReply).compactMap(\.date), updatedAt: latest(members, messages: said),
+                             replies: replied.filter(\.isReply).compactMap(\.date), updatedAt: latest(members, messages: said),
                              version: memory.nextVersion())
             }
             memory.kept[key] = kept
             let members = kept.members
             // The card it asks now; with none, the round asked last (not the one a late
             // receipt touched last).
-            let head = members.last { !$0.isKept } ?? members.last!
+            let head = head(members)
             // Every round's own state counts, whatever later rounds did and whether or not its
             // reply could be read: an answer still with its asker keeps the workstream moving,
             // an overdue or failed one blocks it, until that asker reports.
             let rounds = members.map { round in
-                round.state == .overdue || round.state == .failed ? FeedBucket.blocked
+                round.isOlder ? FeedBucket.settled
+                    : round.state == .overdue || round.state == .failed ? .blocked
                     : round.state == .answeredWaiting ? .moving : .settled
             }
             // The work is the live card's. A kept answer's work block is what the card said when
             // it was asked, not what the work is now.
-            let work = head.isKept ? nil : head.work
+            let work = head.isKept || head.isOlder ? nil : head.work
             var current = head
             current.work = work
             let bucket = ([bucket(current, at: now)] + rounds).min()!
@@ -394,7 +399,7 @@ public enum FeedThreads {
                               priority: work?.priority, updatedAt: kept.updatedAt,
                               replies: kept.replies, steps: kept.steps, key: key)
         }
-        return withOwnerOrder(threads, orders: orders, applied: applied(entries)).enumerated().sorted { a, b in
+        return withOwnerOrder(threads, orders: orders, applied: applied(entries.filter { !$0.isOlder })).enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
             if x.bucket != y.bucket { return x.bucket < y.bucket }
             if x.onlyAck != y.onlyAck { return y.onlyAck }
@@ -429,6 +434,13 @@ public enum FeedThreads {
     }
 
     /// The publisher's steps, each once: the rounds repeat the card's history.
+    /// The card that stands for the thread: what its machine lists before what is older, the
+    /// live card before the kept answers, and the newest.
+    private static func head(_ members: [FeedEntry]) -> FeedEntry {
+        let listed = members.filter { !$0.isOlder }, from = listed.isEmpty ? members : listed
+        return from.last { !$0.isKept } ?? from.last!
+    }
+
     private static func steps(_ head: FeedEntry, _ members: [FeedEntry]) -> [FeedStep] {
         var seen = Set<String>()
         return ([head] + members).flatMap { $0.history ?? [] }.filter { seen.insert($0.exact).inserted }
