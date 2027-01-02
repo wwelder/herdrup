@@ -16,6 +16,8 @@ final class FleetClients {
     /// with the client it was made from: a machine edited in place gets a new client, and a
     /// pick made for the old one must not be used with it.
     private var feedMoved: [UUID: (from: HerdrClient, to: HerdrClient)] = [:]
+    /// What keeps a machine's last listing, with the client it was read over (as `feedMoved`).
+    private var feedReaders: [UUID: (from: HerdrClient, reader: FeedReader)] = [:]
 
     /// A client for the machine's default herdr session, or nil when this phone holds no key
     /// or password for it.
@@ -40,8 +42,10 @@ final class FleetClients {
     // one `session list` a listing. Remember the pick across listings if that ever matters.
     func feedList(for host: SavedHost) async throws -> HerdrClient.FeedListing? {
         guard let client = client(for: host) else { return nil }
+        let reader = feedReaders[host.id].flatMap { $0.from === client ? $0.reader : nil } ?? FeedReader()
+        feedReaders[host.id] = (client, reader)
         do {
-            let cards = try await client.feedListing()
+            let cards = try await reader.read(client)
             feedMoved[host.id] = nil
             return cards
         } catch TransportError.daemonUnavailable {
@@ -60,11 +64,11 @@ final class FleetClients {
             }
             // The default one came up meanwhile, or the machine cannot address another.
             guard !running.default, let other = client.forSession(running.name) else {
-                let cards = try await client.feedListing()
+                let cards = try await reader.read(client)
                 feedMoved[host.id] = nil
                 return cards
             }
-            let cards = try await other.feedListing()
+            let cards = try await reader.read(other)
             // The machine may have been edited while this was out: the pick belongs to the
             // client it was made from.
             if live[host.id]?.client === client { feedMoved[host.id] = (client, other) }
