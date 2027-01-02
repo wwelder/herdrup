@@ -61,11 +61,12 @@ final class UnifiedFeedTests: XCTestCase {
         let row = app.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: app.frame.width * 0.8, dy: header.frame.maxY + 50))
         row.press(forDuration: 0.05, thenDragTo: row.withOffset(CGVector(dx: -120, dy: 0)))
-        let star = app.buttons["Star"].firstMatch
+        // A star is kept between runs, so the row may offer to take it back.
+        let star = app.buttons.matching(NSPredicate(format: "label IN {'Star', 'Unstar'}")).firstMatch
         XCTAssertTrue(star.waitForExistence(timeout: 5), "no star under the row")
         attach(app, "feed-row-swiped")
         star.tap()
-        XCTAssertFalse(app.buttons["Star"].waitForExistence(timeout: 1), "the row did not close")
+        XCTAssertTrue(star.waitForNonExistence(timeout: 5), "the row did not close")
     }
 
     /// A link ends before full-width punctuation, and opens over the app.

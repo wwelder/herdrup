@@ -59,7 +59,7 @@ final class FeedStore: ObservableObject {
             // ponytail: `newest` stays in the activity's state, unused; drop it with the state's next change.
             LiveActivityController.shared.setPendingCards(pendingCount, newest: nil)
             WidgetSync.update(pendingCards: pendingCount, byMachine: pendingByMachine)
-            threadCache = nil
+            contentChanged()
         }
     }
     @Published private(set) var sources: [Source] = []
@@ -195,9 +195,9 @@ final class FeedStore: ObservableObject {
         /// kept. A machine edited in place keeps its id, not its feed.
         var endpoint: String? = nil
     }
-    private var machines: [String: Served] = [:] { didSet { threadCache = nil } }
+    private var machines: [String: Served] = [:] { didSet { contentChanged() } }
 
-    /// Each machine's cards as last listed, by `source/id`. A card listed again unchanged stays
+    /// Each machine's cards as last listed, by source and id, each by its exact bytes. A card listed again unchanged stays
     /// the value it was: not parsed again, and equal at a glance wherever the feed is compared.
     private struct ListedCard { let file: FeedCardFile, entry: FeedEntry }
     private var listedCards: [String: [String: ListedCard]] = [:]
@@ -503,6 +503,15 @@ final class FeedStore: ObservableObject {
     }
 
     #if DEBUG
+    /// Drops what the mock machine listed and the search, for the next test in this process.
+    func forgetMock() {
+        find("")
+        machines[FeedMock.machine] = nil
+        listedCards[FeedMock.machine] = nil
+        sentMessages = [:]
+        merge()
+    }
+
     /// The mock's machine answers a reading: with the fixture the first time, then with what it
     /// has by now. The rest of a reading is the real one, so a test sees what it publishes.
     private func readMock() async {
@@ -587,7 +596,7 @@ final class FeedStore: ObservableObject {
             var broken: [String] = []
             var now: [String: ListedCard] = [:]
             for file in files {
-                let name = file.source + "/" + file.id
+                let name = FeedThreads.exact(file.source) + "/" + FeedThreads.exact(file.id)
                 do {
                     let known = before[name].flatMap { $0.file == file ? $0 : nil }
                     let card = try known ?? ListedCard(file: file, entry: FeedCards.entry(file, machine: machine))
@@ -733,7 +742,6 @@ final class FeedStore: ObservableObject {
         let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
         if entries != self.entries {
             self.entries = entries
-            if searching { Task { await searchNow() } }
         }
         let sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
         if sources != self.sources { self.sources = sources }
@@ -939,7 +947,7 @@ final class FeedStore: ObservableObject {
     // MARK: - Unified Feed (#106)
 
     /// Messages sent from here that their machine has yet to list, by `FeedThread.key`.
-    @Published private(set) var sentMessages: [String: [FeedMessage]] = [:] { didSet { threadCache = nil } }
+    @Published private(set) var sentMessages: [String: [FeedMessage]] = [:] { didSet { contentChanged() } }
     /// Messages sent from here that wait for their reply: the Feed reads every 2 s meanwhile.
     @Published private(set) var awaiting = FeedAwaiting()
 
@@ -969,6 +977,13 @@ final class FeedStore: ObservableObject {
     /// Dropped when `entries`, `machines` or `sentMessages` change.
     private var threadCache: ThreadCache?
     private let threadMemory = FeedThreadMemory()
+
+    /// `entries`, `machines` or `sentMessages` changed: what was built from them is built again,
+    /// and a search still running or already answered is made again.
+    private func contentChanged() {
+        threadCache = nil
+        if !FeedSearch.words(query).isEmpty { find(query) }
+    }
 
     // ponytail: a card's bucket also moves with the clock (a question past its deadline), so a
     // cache older than 10 s is built again at the next read; a timer per deadline if that lags.
@@ -1005,12 +1020,12 @@ final class FeedStore: ObservableObject {
     }
 
     private func searchNow() async {
-        let asked = query
         let cards = cachedThreads().all.map {
             FeedSearcher.Card(thread: $0, messages: allMessages[$0.key] ?? [], version: threadMemory.version($0.key))
         }
-        let keys = await searcher.search(asked, in: cards)
-        if asked == query, keys != found { found = keys }
+        let keys = await searcher.search(query, in: cards)
+        // Cancelled by another letter, or by a change to what it searched.
+        if !Task.isCancelled, keys != found { found = keys }
     }
 
     /// The timeline shows buckets: for All, one source, or a search.

@@ -49,7 +49,7 @@ struct FeedImageThumb: View {
          onOpen: ((URL) -> Void)?) {
         (self.entry, self.image, self.height, self.token, self.message, self.onOpen) = (entry, image, height, token, message, onOpen)
         // Shown before in this run: at once, when its row scrolls back into view.
-        _state = State(initialValue: FeedImageLoader.thumbnails.object(forKey: image.sha256 as NSString).map(Loading.shown) ?? .loading)
+        _state = State(initialValue: FeedImageLoader.thumbnails.object(forKey: FeedImageLoader.thumbnailKey(image)).map(Loading.shown) ?? .loading)
     }
     /// Bumped by a tap on a failed image: loads it again.
     @State private var attempt = 0
@@ -69,7 +69,8 @@ struct FeedImageThumb: View {
             .accessibilityLabel(Text(verbatim: image.name.isEmpty ? "Image" : image.name))
             .accessibilityIdentifier("feed-image-\(image.sha256.prefix(12))")
             .task(id: "\(image.sha256)#\(image.size)#\(attempt)") {
-                if case .shown = state { return }
+                // A tap asks for the whole image again (`attempt`), whatever its thumbnail shows.
+                if attempt == 0, case .shown = state { return }
                 state = .loading
                 state = await FeedImageLoader.load(image, for: entry, token: token, message: message)
             }
@@ -114,12 +115,14 @@ struct FeedImageThumb: View {
 }
 
 enum FeedImageLoader {
-    /// Thumbnails made in this run, by sha256: a few screens of them, some 1 MB each.
+    /// Thumbnails made in this run, by sha256 and size: a few screens of them, some 1 MB each.
     static let thumbnails: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 60
         return cache
     }()
+
+    static func thumbnailKey(_ image: FeedImage) -> NSString { "\(image.sha256)#\(image.size)" as NSString }
 
     /// Content-addressed and checked against the hash on every read: the avatar cache's rules.
     static let cache = AgentAvatarImageCache(
@@ -167,7 +170,7 @@ enum FeedImageLoader {
         guard let picture = await full.byPreparingThumbnail(ofSize: size) else {
             return .failed("Couldn't show the image")
         }
-        thumbnails.setObject(picture, forKey: image.sha256 as NSString)
+        thumbnails.setObject(picture, forKey: thumbnailKey(image))
         return .shown(picture)
     }
 

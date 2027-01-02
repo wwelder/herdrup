@@ -189,7 +189,11 @@ final class FeedFrameTests: XCTestCase {
         defer {
             meter.stop()
             window.isHidden = true
+            window.rootViewController = nil
+            // The last reading ends first: one on its way would stand in for the next test's.
+            spin(1)
             FeedMock.served = nil
+            store.forgetMock()
             try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("feed-mock-cache.json"))
             unsetenv("HERDR_SCREENSHOT_MOCK")
         }

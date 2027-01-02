@@ -48,6 +48,16 @@ final class FeedStoreChurnTests: XCTestCase {
         let thread = try XCTUnwrap(store.thread(card))
         XCTAssertEqual(store.messages(thread).count, before + 1, "a message sent drops the kept threads")
         XCTAssertEqual(store.messages(thread).last?.text, "churn test")
+
+        // A search already answered follows what is said after it.
+        store.find("afterwards")
+        for _ in 0..<50 where store.found == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(store.found, [])
+        let said = await store.discuss(card, text: "said afterwards")
+        XCTAssertTrue(said)
+        for _ in 0..<50 where store.found?.isEmpty != false { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(store.found, [thread.key])
+        store.find("")
         XCTAssertEqual(store.threads.first { $0.key == thread.key }?.updatedAt, thread.updatedAt)
 
         // A new card no source has taken on takes a follow-up too; so does an answered card

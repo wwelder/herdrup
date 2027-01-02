@@ -131,10 +131,12 @@ private struct SelectableAtRest: ViewModifier {
         }
         .task {
             guard !selectable else { return }
-            let turn = max(Self.next, .now + .milliseconds(600))
-            Self.next = turn + .milliseconds(17)
-            try? await Task.sleep(until: turn)
-            if !Task.isCancelled { selectable = true }
+            try? await Task.sleep(for: .milliseconds(600))
+            // Waits its turn a frame at a time: a text that leaves the screen takes none.
+            while !Task.isCancelled, Self.next > .now { try? await Task.sleep(until: Self.next) }
+            guard !Task.isCancelled else { return }
+            Self.next = .now + .milliseconds(17)
+            selectable = true
         }
     }
 }
