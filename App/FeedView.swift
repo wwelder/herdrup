@@ -1423,7 +1423,10 @@ struct FeedView: View {
         }
         .modifier(FeedAnswerPrompts(shown: open.pages.isEmpty && !open.creating))
         .sheet(isPresented: $open.creating) { FeedCreateSheet() }
-        .task { await store.load() }
+        .task {
+            await store.load()
+            await FeedRehearsal.run()
+        }
         // Live while on screen: `feed.changed`, with a light poll on a herdr without it.
         .task(id: scenePhase == .active) {
             if scenePhase == .active { await store.watch() }
@@ -1449,6 +1452,49 @@ private struct FeedBarButton: ButtonStyle {
     }
 }
 #endif
+
+/// Draws one card's page behind the Feed, once a launch, so the first card the owner opens
+/// does not wait for what iOS sets up once (fonts, symbols, the picker, the text field).
+// ponytail: one pause of 0.15-0.25 s right after launch instead of at the first tap; drawn in
+// parts if it is ever felt.
+@MainActor
+enum FeedRehearsal {
+    private static var done = false
+
+    static func run() async {
+        // The timeline is drawn first.
+        try? await Task.sleep(for: .milliseconds(700))
+        guard !done, !Task.isCancelled else { return }
+        let heads = FeedStore.shared.threads.map(\.head)
+        // One that waits has the most to set up: the answer bar.
+        guard let entry = heads.first(where: { $0.isPending() }) ?? heads.first,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.keyWindow != nil })
+        else { return }
+        done = true
+        // In the default mode: never in the middle of a scroll.
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated { draw(entry, in: scene) }
+        }
+    }
+
+    /// In a window of its own under the app's: only a page in a window is set up whole.
+    static func draw(_ entry: FeedEntry, in scene: UIWindowScene) {
+        let under = UIWindow(windowScene: scene)
+        under.windowLevel = .normal - 1
+        under.isUserInteractionEnabled = false
+        under.accessibilityElementsHidden = true
+        under.rootViewController = UIHostingController(
+            rootView: NavigationStack { FeedReaderView(page: FeedPage(asking: entry.asking), rehearsal: true) })
+        under.isHidden = false
+        under.layoutIfNeeded()
+        CATransaction.flush()
+        DispatchQueue.main.async {
+            under.isHidden = true
+            under.rootViewController = nil
+            under.windowScene = nil
+        }
+    }
+}
 
 /// The pages open over the timeline. The timeline opens them and does not observe them: opening
 /// or closing a card does not redraw the list under it.
@@ -2667,7 +2713,11 @@ struct FeedReaderView: View {
     /// The page's reply field takes the keyboard once, on the card it was opened to answer.
     @State private var startsTyping: Bool
 
-    init(page: FeedPage) {
+    /// Laid out once where nobody sees it (`FeedRehearsal`): nothing is read or asked.
+    private let rehearsal: Bool
+
+    init(page: FeedPage, rehearsal: Bool = false) {
+        self.rehearsal = rehearsal
         _pinned = State(initialValue: page.asking)
         _startsTyping = State(initialValue: page.replying)
         link = page.link
@@ -2805,11 +2855,12 @@ struct FeedReaderView: View {
             }
         }
         #endif
-        .modifier(FeedAnswerPrompts(shown: true))
+        .modifier(FeedAnswerPrompts(shown: !rehearsal))
         // On the page, not on the Feed's stack: in the split layout what is attached to the
         // stack does not present while a card is pushed.
         .fullScreenCover(item: $asking) { FeedAgentPage(target: $0) }
         .onAppear {
+            if rehearsal { return }
             onScreen = true
             if let entry, doubt == nil { store.setRead([entry], true) }
         }
