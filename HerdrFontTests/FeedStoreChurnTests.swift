@@ -15,6 +15,17 @@ final class FeedStoreChurnTests: XCTestCase {
         await store.load()
         XCTAssertFalse(store.threads.isEmpty)
 
+        // A page drawn ahead (`FeedRehearsal`) is no card read.
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let unread = try XCTUnwrap(store.threads.map(\.head).first { !store.isRead($0) })
+        let (read, seen, windows) = (store.readIDs, store.repliesSeen, scene.windows.count)
+        FeedRehearsal.draw(unread, in: scene)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(store.readIDs, read)
+        XCTAssertEqual(store.repliesSeen, seen)
+        XCTAssertFalse(store.isRead(unread))
+        XCTAssertEqual(scene.windows.count, windows, "its window is gone")
+
         var published = 0
         let watch = store.objectWillChange.sink { published += 1 }
         await store.load()
