@@ -211,6 +211,95 @@ final class FeedFrameTests: XCTestCase {
         say("end")
     }
 
+    /// "Show 50 older": a page more each time it is asked for, at the end of the read cards, in no
+    /// count, and still there after the feed is read again.
+    func testOlderCardsComeWhenAskedFor() throws {
+        setenv("HERDR_SCREENSHOT_MOCK", "feed", 1)
+        readings = (0..<2).map { FeedFixture(cards: 40).reading($0) }
+        FeedMock.served = readings[0]
+        var asked: [String?] = []
+        FeedMock.older = { before in
+            asked.append(before)
+            let page = before == nil ? 0 : 1
+            let cards: [[String: Any]] = (0..<(page == 0 ? 50 : 7)).map { n in
+                let card = #"{"title":"Old \#(page)-\#(n)","date":"2026-0\#(5 - page)-01T00:00:\#(10 + n)Z","work":{"state":"moving"}}"#
+                return ["source": "fleet", "id": "old-\(page)-\(n)", "state": "informational", "read": false, "card": card]
+            }
+            var answer: [String: Any] = ["cards": cards, "messages": [[String: Any]]()]
+            if page == 0 { answer["before"] = "next" }
+            return try! JSONSerialization.data(withJSONObject: answer)
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: FeedView())
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            spin(1)
+            (FeedMock.served, FeedMock.older) = (nil, nil)
+            store.forgetMock()
+            try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("feed-mock-cache.json"))
+            unsetenv("HERDR_SCREENSHOT_MOCK")
+        }
+        spin(2)
+        let first = store.entries.count, unread = store.visible.filter { !store.isRead($0) }.count
+        let above = store.buckets.filter { $0.bucket != .settled }.map(\.threads.count)
+        XCTAssertEqual(asked.count, 0, "older cards are read only when asked for")
+        XCTAssertTrue(store.hasOlder)
+        for (count, more) in [(50, true), (57, false)] {
+            try glideToEnd()
+            shot("older, before \(count)")
+            Task { await store.loadOlder() }
+            spin(1)
+            shot("older, after \(count)")
+            XCTAssertEqual(store.entries.count, first + count)
+            XCTAssertEqual(store.hasOlder, more)
+            XCTAssertEqual(store.visible.last?.cardID.hasPrefix("old-"), true, "at the end of the read cards")
+            XCTAssertEqual(store.visible.filter { !store.isRead($0) }.count, unread)
+            XCTAssertEqual(store.buckets.filter { $0.bucket != .settled }.map(\.threads.count), above)
+        }
+        XCTAssertEqual(asked, [nil, "next"])
+        try glideToEnd()
+        shot("older, all")
+        FeedMock.served = readings[1]
+        Task { await store.load() }
+        spin(1)
+        XCTAssertEqual(store.entries.count, first + 57, "another reading keeps them")
+        // An older card is read as it is: opening it writes no mark.
+        let old = try XCTUnwrap(store.visible.last)
+        store.setRead([old], true)
+        XCTAssertFalse(store.readIDs.contains(old.id))
+        // A card leaves the listing: nothing is read by itself, the older ones are offered
+        // again, and a tap reads them anew, as far as they went.
+        var fewer = try XCTUnwrap(JSONSerialization.jsonObject(with: readings[1]) as? [String: Any])
+        fewer["cards"] = Array(try XCTUnwrap(fewer["cards"] as? [Any]).dropLast())
+        let listed = store.entries.count
+        FeedMock.served = try JSONSerialization.data(withJSONObject: fewer)
+        Task { await store.load() }
+        spin(1)
+        XCTAssertEqual(store.entries.count, listed - 1)
+        XCTAssertEqual(asked.count, 2)
+        XCTAssertTrue(store.hasOlder)
+        Task { await store.loadOlder() }
+        spin(1)
+        XCTAssertEqual(asked, [nil, "next", nil, "next"])
+        XCTAssertEqual(store.entries.count, listed - 1)
+        XCTAssertFalse(store.hasOlder)
+    }
+
+    /// To the end of the list as a finger gets there: a lazy list knows its height only by passing.
+    private func glideToEnd() throws {
+        let list = try XCTUnwrap(views(UIScrollView.self, in: window).max { $0.contentSize.height < $1.contentSize.height })
+        func end() -> CGFloat { max(0, list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom) }
+        while list.contentOffset.y < end() - 1 {
+            list.contentOffset.y = min(list.contentOffset.y + 60, end())
+            spin(0.016)
+        }
+        spin(0.5)
+        say("end of the list: y=\(Int(list.contentOffset.y)) of \(Int(list.contentSize.height)), window \(Int(list.bounds.height))")
+    }
+
     private func measureReadings() {
         meter.reset(); spin(2)
         let idle = meter.finish()

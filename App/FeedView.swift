@@ -197,6 +197,104 @@ final class FeedStore: ObservableObject {
     }
     private var machines: [String: Served] = [:] { didSet { contentChanged() } }
 
+    /// The older cards the owner asked for, by machine. Not in the cache nor in any count.
+    private var older: [String: FeedOlder] = [:]
+    /// How often each machine's listing lost cards: those may be older ones now, so older cards
+    /// read before (`FeedOlder.asOf`) are offered again.
+    private var lost: [String: Int] = [:]
+    /// The names (`FeedOlder.name`) of all each machine listed last, readable or not, and of all
+    /// it listed since a reading of its older cards began: none of those comes back as older.
+    private var listedNames: [String: Set<String>] = [:], listedMeanwhile: [String: Set<String>] = [:]
+    @Published private(set) var loadingOlder = false
+
+    /// Whether `machine` may have older cards than those read.
+    private func mayHaveOlder(_ machine: String) -> Bool {
+        guard machines[machine]?.served == true else { return false }
+        return older[machine].map { $0.more || $0.asOf != lost[machine] ?? 0 } ?? true
+    }
+
+    /// Whether there may be older cards to ask for, at the end of the read ones while those show.
+    var hasOlder: Bool {
+        !searching && (filter == .answered || (filter.isTimeline && (showRead || hiddenReadCount == 0)))
+            && machines.keys.contains(where: mayHaveOlder)
+    }
+
+    /// Reads the next older cards, on until the filter shows one more.
+    // ponytail: a page from each machine that has more, so 50 for each of several machines; and
+    // ten pages at most for one tap on a source with few cards, the next tap goes on from there.
+    func loadOlder() async {
+        guard !loadingOlder else { return }
+        loadingOlder = true
+        defer { loadingOlder = false }
+        if filter.isTimeline, !showRead { showRead = true }
+        let shown = visible.count
+        // Not read, and why: each stays offered, so a later tap asks again.
+        var failed: [String: String] = [:], old: Set<String> = []
+        for _ in 0..<10 where hasOlder && visible.count == shown {
+            for machine in machines.keys where mayHaveOlder(machine) && failed[machine] == nil && !old.contains(machine) {
+                do {
+                    if try await !readOlder(machine) { old.insert(machine) }
+                } catch {
+                    if error is CancellationError || Task.isCancelled { merge(); return }
+                    failed[machine] = (error as? TransportError)?.description ?? error.localizedDescription
+                }
+            }
+            merge()
+        }
+        func named(_ machine: String) -> String { savedLabel(machine) ?? "This machine" }
+        let predates = old.map(named).sorted().joined(separator: ", ") + ": update herdr there to read its older cards."
+        if !failed.isEmpty {
+            failure = Failure(title: "Couldn't load older cards",
+                              message: (failed.map { "\(named($0.key)): \($0.value)" }.sorted() + (old.isEmpty ? [] : [predates])).joined(separator: "\n"))
+        } else if !old.isEmpty {
+            failure = Failure(title: "Update herdr to read older cards", message: predates)
+        }
+    }
+
+    private struct NotReachable: LocalizedError {
+        var errorDescription: String? { "can't be reached from this device now" }
+    }
+
+    /// The next page of `machine`'s older cards; when its listing lost cards since they were
+    /// read, all of them again from the newest on, as far as they went and a page more. False
+    /// from a herdr without older cards.
+    private func readOlder(_ machine: String) async throws -> Bool {
+        // What is read belongs to the connection it was asked over, from before the first request.
+        guard current(machine) else { throw NotReachable() }
+        let endpoint = machines[machine]?.endpoint, asOf = lost[machine] ?? 0
+        var now = older[machine] ?? FeedOlder(asOf: asOf, endpoint: endpoint), depth = 0
+        if now.asOf != asOf || now.endpoint != endpoint {
+            (depth, now) = (now.endpoint == endpoint ? now.count : 0, FeedOlder(asOf: asOf, endpoint: endpoint))
+        }
+        listedMeanwhile[machine] = listedNames[machine]
+        while true {
+            let start = now.before
+            // Edited to another host meanwhile: these are not its cards, nor is their place.
+            guard current(machine), machines[machine]?.endpoint == endpoint else { return true }
+            guard let page = try await olderPage(machine, before: start) else { return false }
+            // Off the main thread, as a listing's cards are.
+            now = await Task.detached { [now] in
+                var next = now
+                next.add(page, machine: machine)
+                return next
+            }.value
+            if !now.more || now.count > depth || now.before == start { break }
+        }
+        guard current(machine), machines[machine]?.endpoint == endpoint else { return true }
+        now.drop(listedMeanwhile[machine] ?? [])
+        older[machine] = now
+        return true
+    }
+
+    /// A page of `machine`'s older cards; nil from a herdr without them.
+    private func olderPage(_ machine: String, before: String?) async throws -> HerdrClient.FeedListing? {
+        #if DEBUG
+        if let mock = FeedMock.older { return try JSONDecoder().decode(HerdrClient.FeedListing.self, from: mock(before)) }
+        #endif
+        guard let client = FleetClients.shared.feedClient(forMachine: machine) else { throw NotReachable() }
+        return try await client.feedOlder(before: before)
+    }
+
     /// Each machine's cards as last listed, by source and id, each by its exact bytes. A card listed again unchanged stays
     /// the value it was: not parsed again, and equal at a glance wherever the feed is compared.
     private struct ListedCard { let file: FeedCardFile, entry: FeedEntry }
@@ -345,7 +443,7 @@ final class FeedStore: ObservableObject {
     /// Whether the timeline shows a settled thread: hidden once read, unless read cards are
     /// shown, it was read just now, or a reply on it is new.
     private func isShown(_ thread: FeedThread) -> Bool {
-        showRead || !isRead(thread.head) || readSinceSettled.contains(thread.head.id) || repliesSeen.new(thread) > 0
+        showRead || !isRead(thread.head) || readSinceSettled.contains(thread.head.id) || newReplies(thread) > 0
     }
 
     /// The served entries the filter picks.
@@ -438,7 +536,10 @@ final class FeedStore: ObservableObject {
     /// whole feed, where the name would say nothing.
     func machineLabel(_ entry: FeedEntry) -> String? {
         guard machines.values.filter({ $0.served }).count > 1, let id = entry.machine else { return nil }
-        return SavedHostsStore.shared.hosts.first { $0.id.uuidString == id }?.label
+        return savedLabel(id)
+    }
+    private func savedLabel(_ machine: String) -> String? {
+        SavedHostsStore.shared.hosts.first { $0.id.uuidString == machine }?.label
     }
 
     /// Reads the feed's machine, or every saved machine at once when none is picked. Each
@@ -460,6 +561,7 @@ final class FeedStore: ObservableObject {
         let hosts = scope
         let known = scopeIDs
         machines = machines.filter { known.contains($0.key) }
+        older = older.filter { known.contains($0.key) }
         // A machine that is no longer read has listed nothing in this run, as far as an
         // answer goes (`send`). What waits for its listing (`unsettled`) keeps waiting.
         listedIn = listedIn.filter { known.contains($0.key) }
@@ -508,6 +610,7 @@ final class FeedStore: ObservableObject {
         find("")
         machines[FeedMock.machine] = nil
         listedCards[FeedMock.machine] = nil
+        older[FeedMock.machine] = nil
         sentMessages = [:]
         merge()
     }
@@ -543,6 +646,7 @@ final class FeedStore: ObservableObject {
         if let endpoint = machines[machine]?.endpoint, endpoint != host.connectionKey {
             machines[machine] = nil
             listedIn[machine] = nil
+            older[machine] = nil
             sentMessages = sentMessages.filter { !$0.key.hasPrefix(FeedThreads.exact(machine) + "|") }
             merge()
         }
@@ -552,6 +656,7 @@ final class FeedStore: ObservableObject {
         do {
             guard let listing = try await FleetClients.shared.feedList(for: host), let files = listing.cards else {
                 machines[machine] = Served(problem: .unsupported)
+                older[machine] = nil
                 settle(machine, reading: reading, cards: [])
                 merge()
                 badge()
@@ -614,6 +719,13 @@ final class FeedStore: ObservableObject {
         if let why = listing.messagesError { broken.append("\(label): messages: \(why)") }
         if let why = listing.ordersError { broken.append("\(label): orders: \(why)") }
         if let why = listing.requestsError { broken.append("\(label): requests: \(why)") }
+        // ponytail: a question that became its answer counts as lost too; that only offers the
+        // older cards again.
+        let names = Set(files.map(FeedOlder.name))
+        if listedNames[machine]?.isSubset(of: names) == false { lost[machine, default: 0] += 1 }
+        listedNames[machine] = names
+        listedMeanwhile[machine]?.formUnion(names)
+        older[machine]?.drop(names)
         machines[machine] = Served(entries: cards, sources: Set(files.map(\.source)), unreadable: broken, served: true,
                                    messages: listing.messages, orders: listing.orders, requests: listing.requests,
                                    readAt: asked, endpoint: endpoint)
@@ -711,7 +823,7 @@ final class FeedStore: ObservableObject {
         repeat {
             marksChanged = false
             let waiting = unsent
-            let served = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let served = Dictionary(entries.filter { !$0.isOlder }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let marks = unsent.compactMap { id, read in served[id].map { (card: $0, read: read) } }
                 .filter { $0.card.read != nil }
             for (machine, marks) in Dictionary(grouping: marks, by: { $0.card.machine ?? "" }) {
@@ -734,18 +846,21 @@ final class FeedStore: ObservableObject {
     private func merge() {
         let all = machines.values
         // The owner's requests no card was published for yet show as cards of their own.
+        let older = self.older.values.flatMap(\.entries)
         let requests = machines.flatMap { machine, served in
-            FeedThreads.waitingRequests(served.requests ?? [], cards: served.entries, machine: machine)
+            FeedThreads.waitingRequests(served.requests ?? [], cards: served.entries + older.filter { $0.machine == machine }, machine: machine)
         }
         // Each is written only when it changed: every write publishes, and redraws the Feed
         // and an open card, which a reading every 2 s (`FeedAwaiting`) mostly does not change.
-        let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests)
+        let entries = FeedCards.newestFirst(all.flatMap(\.entries) + requests + older)
         if entries != self.entries {
             self.entries = entries
         }
-        let sources = Set(all.flatMap(\.sources)).sorted().map { Source(id: $0) }
+        let sources = Set(all.flatMap(\.sources) + older.map(\.source)).sorted().map { Source(id: $0) }
         if sources != self.sources { self.sources = sources }
-        let unreadable = all.flatMap(\.unreadable).sorted()
+        let unreadable = Set(all.flatMap(\.unreadable) + self.older.flatMap { machine, older in
+            older.unreadable.map { "\(savedLabel(machine) ?? "Older cards"): \($0)" }
+        }).sorted()
         if unreadable != self.unreadable { self.unreadable = unreadable }
         // The feed as a whole has a problem only when no machine served one: an old herdr on
         // every machine, or none reachable.
@@ -768,7 +883,7 @@ final class FeedStore: ObservableObject {
             if now?.shown != asked.shown || now?.isPending() != true { confirming = nil }
         }
         adoptLegacyStars()
-        let stars = FeedCards.stars(starred, servedAs: entries)
+        let stars = FeedCards.stars(starred, servedAs: entries.filter { !$0.isOlder })
         if stars != starred {
             starred = stars
             UserDefaults.standard.set(try? JSONEncoder().encode(starred), forKey: "feed.starred")
@@ -1140,7 +1255,10 @@ final class FeedStore: ObservableObject {
     private func buildMessages() -> [String: [FeedMessage]] {
         var all: [String: [FeedMessage]] = [:]
         for (machine, served) in machines {
-            for message in served.messages ?? [] {
+            let listed = served.messages ?? []
+            let old = older[machine]?.messages ?? []
+            let known = old.isEmpty ? [] : Set(listed.map(FeedOlder.name))
+            for message in old.filter({ !known.contains(FeedOlder.name($0)) }) + listed {
                 all[FeedThreads.key(machine: machine, source: message.source, id: message.id), default: []].append(message)
             }
         }
@@ -1302,7 +1420,10 @@ final class FeedStore: ObservableObject {
     }
 
     /// An answered card is read, on every device, whatever was marked.
-    func isRead(_ entry: FeedEntry) -> Bool { entry.reply != nil || readIDs.contains(entry.id) }
+    /// So is an older one: it is asked for, and never counted as new.
+    func isRead(_ entry: FeedEntry) -> Bool {
+        entry.reply != nil || readIDs.contains(entry.id) || entry.isOlder
+    }
 
     // MARK: New replies
 
@@ -1328,14 +1449,15 @@ final class FeedStore: ObservableObject {
     }
 
     /// How many replies on the entry's card the owner has yet to see.
-    func newReplies(_ entry: FeedEntry) -> Int { thread(entry).map(repliesSeen.new) ?? 0 }
+    func newReplies(_ entry: FeedEntry) -> Int { entry.isOlder ? 0 : thread(entry).map(newReplies) ?? 0 }
+    func newReplies(_ thread: FeedThread) -> Int { repliesSeen.new(thread) }
 
     /// The timeline's cards with a new reply, in the order it shows them.
-    var withNewReplies: [FeedThread] { threads.filter { repliesSeen.new($0) > 0 } }
+    var withNewReplies: [FeedThread] { threads.filter { newReplies($0) > 0 } }
 
     /// The owner sees the entry's card as it is now.
     func seeReplies(_ entry: FeedEntry) {
-        guard let thread = thread(entry), repliesSeen.new(thread) > 0 else { return }
+        guard !entry.isOlder, let thread = thread(entry), newReplies(thread) > 0 else { return }
         repliesSeen.see(thread)
         // Read only now, so it does not vanish under the reader while read cards are hidden.
         readSinceSettled.insert(thread.head.id)
@@ -1351,7 +1473,8 @@ final class FeedStore: ObservableObject {
     func isStarred(_ entry: FeedEntry) -> Bool { starred.contains { $0.asking == entry.asking } }
 
     func setRead(_ entries: [FeedEntry], _ read: Bool) {
-        for entry in entries {
+        // An older card is read as it is, and its machine keeps no mark for it.
+        for entry in entries where !entry.isOlder {
             if read, !readIDs.contains(entry.id) {
                 readIDs.insert(entry.id)
                 readOrder.append(entry.id)
@@ -1601,7 +1724,7 @@ private struct FeedTimeline: View {
             }
         } else if !store.loaded {
             Spacer(); ProgressView().tint(Palette.textDim); Spacer()
-        } else if store.sources.isEmpty {
+        } else if store.sources.isEmpty, !store.hasOlder {
             emptyFeeds
         } else {
             timeline
@@ -1673,12 +1796,31 @@ private struct FeedTimeline: View {
             if store.showsBuckets ? buckets.isEmpty : entries.isEmpty {
                 Text(store.searching ? "没有匹配的卡片。"
                      : store.filter == .starred ? "Star an item to keep it here."
-                     : store.filter == .answered ? "A card you answer stays here for 30 days from your answer. Where its herdr keeps receipts it stays until its asker reports done, and 30 days from then."
+                     : store.filter == .answered ? "A card you answer stays here."
                      : store.hiddenReadCount > 0 ? "All caught up."
                      : "Nothing here yet.")
                     .font(Typography.app(15))
                     .foregroundStyle(Palette.textDim)
                     .feedRow(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
+            }
+            if store.hasOlder {
+                Button { Task { await store.loadOlder() } } label: {
+                    Group {
+                        if store.loadingOlder {
+                            ProgressView().tint(Palette.textDim)
+                        } else {
+                            Text(verbatim: "Show 50 older").font(Typography.app(15, .semibold))
+                        }
+                    }
+                    .foregroundStyle(Palette.brand)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.loadingOlder)
+                .feedRow(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
+                .accessibilityIdentifier("feed-show-older")
             }
             if !store.searching, store.filter.isTimeline, store.hiddenReadCount > 0 || (store.showRead && entries.contains(where: store.isRead)) {
                 Button { store.showRead.toggle() } label: {
@@ -1744,7 +1886,7 @@ private struct FeedTimeline: View {
     private func activeRow(_ thread: FeedThread, longest: Bool) -> some View {
         let entry = thread.head
         return FeedActiveRow(thread: thread, pending: entry.isPending(), read: store.isRead(entry),
-                             newReplies: store.repliesSeen.new(thread), sending: store.sending.contains(entry.asking),
+                             newReplies: store.newReplies(thread), sending: store.sending.contains(entry.asking),
                              longest: longest, starred: store.isStarred(entry), minute: store.clockDrawn, open: open)
     }
 
@@ -1790,7 +1932,7 @@ private struct FeedTimeline: View {
     }
 
     private func row(_ entry: FeedEntry, thread: FeedThread? = nil) -> some View {
-        let newReplies = thread.map(store.repliesSeen.new) ?? store.newReplies(entry)
+        let newReplies = thread.map(store.newReplies) ?? store.newReplies(entry)
         return FeedSettledRow(entry: entry, thread: thread, read: store.isRead(entry) && newReplies == 0,
                               starred: store.isStarred(entry), newReplies: newReplies, output: store.outputs[entry.asking],
                               minute: store.clockDrawn, open: open)
@@ -1935,8 +2077,8 @@ private struct FeedSettledRow: View, Equatable {
         .buttonStyle(.plain)
         .feedRow(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 16), line: true)
         .swipeActions(edge: .leading) {
-            // An answered card stays read.
-            if entry.reply == nil || newReplies > 0 {
+            // An answered card stays read, and so does an older one.
+            if (entry.reply == nil && !entry.isOlder) || newReplies > 0 {
                 Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
                     Label(read ? "Unread" : "Read", systemImage: read ? "circle.fill" : "checkmark")
                 }
@@ -1950,7 +2092,7 @@ private struct FeedSettledRow: View, Equatable {
             .tint(Palette.waiting)
         }
         .contextMenu {
-            if entry.reply == nil || newReplies > 0 {
+            if (entry.reply == nil && !entry.isOlder) || newReplies > 0 {
                 Button { if read { store.setRead([entry], false) } else { store.markRead([entry]) } } label: {
                     Label(read ? "Mark as unread" : "Mark as read", systemImage: read ? "circle" : "checkmark.circle")
                 }

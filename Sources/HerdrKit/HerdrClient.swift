@@ -423,6 +423,8 @@ public actor HerdrClient {
         /// `cards` are all there are) and the cards no longer listed.
         var since: String?
         var gone: [FeedCardKey]?
+        /// Where the page after this one starts (`feed.older`).
+        public internal(set) var before: String?
 
         struct FeedCardKey: Decodable, Sendable, Equatable { let source: String, id: String }
 
@@ -433,7 +435,7 @@ public actor HerdrClient {
         }
 
         enum CodingKeys: String, CodingKey {
-            case cards, messages, orders, requests, revision, since, gone
+            case cards, messages, orders, requests, revision, since, gone, before
             case messagesError = "messages_error", ordersError = "orders_error", requestsError = "requests_error"
         }
 
@@ -450,6 +452,7 @@ public actor HerdrClient {
             revision = try fields.decodeIfPresent(String.self, forKey: .revision)
             since = try fields.decodeIfPresent(String.self, forKey: .since)
             gone = try fields.decodeIfPresent([FeedCardKey].self, forKey: .gone)
+            before = try fields.decodeIfPresent(String.self, forKey: .before)
         }
     }
 
@@ -475,6 +478,17 @@ public actor HerdrClient {
         }
     }
     private struct FeedListSinceParams: Encodable { let revision: String? }
+
+    /// The next older cards, newest first, from where the last page ended; nil from a herdr
+    /// without `feed.older`.
+    public func feedOlder(before: String?) async throws -> FeedListing? {
+        do {
+            return try await call("feed.older", FeedOlderParams(before: before), as: FeedListing.self)
+        } catch let error as APIError where Self.isUnknownMethod(error, "feed.older") {
+            return nil
+        }
+    }
+    private struct FeedOlderParams: Encodable { let before: String? }
 
     /// The cards alone (`feedListing`).
     public func feedList() async throws -> [FeedCardFile]? {
